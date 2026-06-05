@@ -12,6 +12,7 @@ Refresh the active agent's schema cache, validate that agent's installed config 
 | Tool | Schema URL | Config File |
 |------|-----------|-------------|
 | Claude Code | `https://json.schemastore.org/claude-code-settings.json` | `~/.claude/settings.json`, `.claude/settings.json` |
+| Grok | (stub) | `~/.grok/config.toml`, `.grok/config.toml` |
 | Codex | `https://developers.openai.com/codex/config-schema.json` | `~/.codex/config.toml` |
 | OpenCode | `https://opencode.ai/config.json` | `~/.config/opencode/opencode.json` |
 | Pi | `bundled://schemas/pi-settings.schema.json` | `~/.pi/agent/settings.json`, `.pi/settings.json` |

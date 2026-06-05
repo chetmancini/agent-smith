@@ -88,7 +88,8 @@ restore_metrics_session_id() {
 		"${GEMINI_SESSION_ID:-}" \
 		"${CODEX_SESSION_ID:-}" \
 		"${OPENCODE_SESSION_ID:-}" \
-		"${PI_SESSION_ID:-}"; do
+		"${PI_SESSION_ID:-}" \
+		"${GROK_SESSION_ID:-}"; do
 		if [ -n "$env_session_id" ]; then
 			METRICS_SESSION_ID=$(derive_session_id "$env_session_id")
 			export METRICS_SESSION_ID
@@ -104,6 +105,9 @@ normalize_hook_tool_name() {
 	run_shell_command) printf '%s' "Bash" ;;
 	write_file) printf '%s' "Write" ;;
 	replace) printf '%s' "Edit" ;;
+	run_terminal_cmd) printf '%s' "Bash" ;;
+	search_replace) printf '%s' "Edit" ;;
+	read_file) printf '%s' "Read" ;;
 	*) printf '%s' "${1:-unknown}" ;;
 	esac
 }

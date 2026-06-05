@@ -782,4 +782,44 @@ printf '%s\n' '{"summary":"Use Codex-specific reasoning output.","recommendation
     expect(getStdout()).toContain("profiles");
     expect(getStdout()).toContain("agent-smith validate-agent-config --tool codex --refresh");
   });
+
+  test("install-grok registers the plugin via grok binary when present", async () => {
+    const testBinDir = join(metricsDir, "grok-install-bin");
+    mkdirSync(testBinDir, { recursive: true });
+    mkdirSync(join(repoDir, "grok-plugin"), { recursive: true });
+    writeFileSync(join(repoDir, "grok-plugin", "plugin.json"), '{ "name": "agent-smith", "version": "0.5.3" }\n');
+    mkdirSync(join(repoDir, "grok-plugin", "hooks"), { recursive: true });
+    writeFileSync(join(repoDir, "grok-plugin", "hooks", "hooks.json"), '{ "hooks": {} }\n');
+    mkdirSync(join(repoDir, "grok-plugin", "skills", "analyze-config"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "grok-plugin", "skills", "analyze-config", "SKILL.md"),
+      "---\nname: analyze-config\ndescription: test\n---\n",
+    );
+
+    // Stub grok binary that succeeds and prints expected message
+    const stubGrok = join(testBinDir, "grok");
+    writeFileSync(stubGrok, '#!/bin/sh\necho "Installed 1 plugin(s) from $2: agent-smith"\nexit 0\n');
+    // eslint-disable-next-line no-bitwise
+    const { chmodSync } = await import("node:fs");
+    chmodSync(stubGrok, 0o755);
+
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${testBinDir}:${previousPath ?? ""}`;
+
+    try {
+      const { io, getStdout } = createIo();
+      const exitCode = await runCli(["install-grok", "--repo-root", repoDir], io);
+      expect(exitCode).toBe(0);
+      const out = getStdout();
+      expect(out).toContain("Grok plugin install invoked");
+      expect(out).toContain("grok-plugin");
+      expect(out).toContain("plugin registration");
+    } finally {
+      if (previousPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = previousPath;
+      }
+    }
+  });
 });

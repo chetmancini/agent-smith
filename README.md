@@ -8,7 +8,7 @@
 
 Agent configuration is hard, fragile, and always changing. Agent Smith outsources that tuning work to your agent: it gathers empirical data from watching real sessions and recommends concrete changes to prompts, settings, and workflow.
 
-Get a feedback loop based on how Claude Code, Codex, Gemini CLI, OpenCode, or Pi actually behave on your real work instead of guessing what might help.
+Get a feedback loop based on how Claude Code, Codex, Gemini CLI, OpenCode, Pi, or Grok actually behave on your real work instead of guessing what might help.
 
 Agent Smith:
 
@@ -112,35 +112,65 @@ The installer adds this checkout to `~/.pi/agent/settings.json` so Pi can discov
 - `commands/` as prompt templates
 - `skills/` as Agent Skills
 
+### Grok
+
+Grok uses a plugin + project `.grok/` files for hooks (telemetry) and skills (analysis commands).
+
+Install from a local clone:
+
+```bash
+bun run ./agent-smith-app/src/cli.ts install-grok
+```
+
+Or:
+
+```bash
+make grok-install
+```
+
+Then:
+
+1. Start (or restart) Grok sessions.
+2. If hooks from this checkout are encountered for the first time, approve the trust prompt (or run `/hooks-trust` / use the hooks modal).
+3. Run `make app-doctor`.
+
+The installer runs `grok plugin install ./grok-plugin --trust` (or prints the equivalent if the `grok` binary is not on PATH). This registers:
+
+- Hooks under the plugin for `grok`-scoped session/tool events (reusing the shared shell emitters).
+- Bundled skills for `/analyze-config`, `/upgrade-settings`, etc. (also available via project `.grok/skills/` when your working directory is inside this checkout).
+
+The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for pure project-scoped use (no plugin registration required when `cwd` is the agent-smith tree).
+
 ## Comparison Matrix
 
 ### Workflow Surface
 
-| Surface | Claude Code | Gemini CLI | Codex | OpenCode | Pi |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| Install path in this repo | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `agent-smith doctor` coverage | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Slash commands | ✓ |  | ✓ | ✓ | ✓ |
-| Shared shell commands | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Surface | Claude Code | Gemini CLI | Codex | OpenCode | Pi | Grok |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Install path in this repo | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `agent-smith doctor` coverage | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Slash commands | ✓ |  | ✓ | ✓ | ✓ | (skills) |
+| Shared shell commands | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ### Telemetry Surface
 
-| Feature | Claude Code | Gemini CLI | Codex | OpenCode | Pi |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| Session lifecycle | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Bash failure tracking | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Vague prompt guidance | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Tool failures | ✓ | ✓ |  | ✓ | ✓ |
-| Permission denials | ✓ | ✓ |  | ✓ |  |
-| Permission grants |  |  |  | ✓ |  |
-| Session errors |  |  |  | ✓ |  |
-| File-edited telemetry |  |  |  | ✓ |  |
-| Context compression | ✓ | ✓ |  | ✓ | ✓ |
-| Edit-triggered test-loop detection | ✓ | ✓ |  | ✓ | ✓ |
+| Feature | Claude Code | Gemini CLI | Codex | OpenCode | Pi | Grok |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Session lifecycle | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Bash failure tracking | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Vague prompt guidance | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ | (stub) |
+| Tool failures | ✓ | ✓ |  | ✓ | ✓ | ✓ |
+| Permission denials | ✓ | ✓ |  | ✓ |  | (via PreToolUse) |
+| Permission grants |  |  |  | ✓ |  |  |
+| Session errors |  |  |  | ✓ |  | ✓ (Stop) |
+| File-edited telemetry |  |  |  | ✓ |  | ✓ (PostToolUse) |
+| Context compression | ✓ | ✓ |  | ✓ | ✓ | ✓ (PreCompact) |
+| Edit-triggered test-loop detection | ✓ | ✓ |  | ✓ | ✓ | ✓ |
+| Subagent lifecycle | ✓ | ✓ |  | ✓ |  | ✓ |
 
-As of April 22, 2026, Codex still exposes a narrower hook surface than Claude Code. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories; Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split because that reason is not exposed by Pi's extension events.
+As of April 22, 2026, Codex still exposes a narrower hook surface than Claude Code. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories; Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split because that reason is not exposed by Pi's extension events. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
 
 ## Using Agent Smith
 
@@ -152,7 +182,7 @@ Claude Code, Codex, OpenCode, and Pi currently expose these slash commands:
 /agent-smith:upgrade-settings
 ```
 
-Gemini currently ships the hook extension plus the shared shell commands below. Slash-command parity can come later. Pi provides the same command names through the installed package's prompt-template aliases.
+Gemini currently ships the hook extension plus the shared shell commands below. Slash-command parity can come later. Pi provides the same command names through the installed package's prompt-template aliases. Grok discovers the skills under `.grok/skills/` (or via plugin) and exposes them as `/analyze-config`, `/analyze-fast`, `/upgrade-settings` (or full `/agent-smith:analyze` via skill name). The hooks provide the telemetry surface.
 
 Useful commands:
 
@@ -173,6 +203,7 @@ bun run ./agent-smith-app/src/cli.ts doctor
 bun run ./agent-smith-app/src/cli.ts report
 bun run ./agent-smith-app/src/cli.ts improve --tool codex
 bun run ./agent-smith-app/src/cli.ts loop --tool codex
+bun run ./agent-smith-app/src/cli.ts install-grok
 ```
 
 ## How It Works
@@ -341,9 +372,12 @@ make agent-analyze TOOL=gemini
 make agent-validate-schemas TOOL=codex
 make agent-upgrade-settings TOOL=codex
 make agent-loop TOOL=opencode        # validate-schemas then analyze-config
+make agent-analyze TOOL=grok
+make agent-loop TOOL=grok
 
 # Override session window
 make agent-analyze TOOL=codex SESSIONS=100
+make grok-install
 
 # Local schema tools
 make refresh-schemas                  # Refresh all schema caches
@@ -355,7 +389,7 @@ make pre-push
 make install-git-hooks
 ```
 
-The Makefile keeps a single parameterized interface: use `TOOL=claude|gemini|codex|opencode|pi` for the agent-backed `agent-*`, `refresh-schemas`, and `validate-agent-config` targets.
+The Makefile keeps a single parameterized interface: use `TOOL=claude|gemini|codex|opencode|pi|grok` for the agent-backed `agent-*`, `refresh-schemas`, and `validate-agent-config` targets.
 
 ## License
 

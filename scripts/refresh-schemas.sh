@@ -17,7 +17,7 @@ while [ $# -gt 0 ]; do
 		;;
 	-h | --help)
 		cat <<'EOF'
-Usage: refresh-schemas.sh [--tool claude|gemini|codex|opencode|pi]
+Usage: refresh-schemas.sh [--tool claude|gemini|codex|opencode|pi|grok]
 
 Refresh cached JSON schemas for all supported agents by default.
 Use --tool to refresh only one schema.
@@ -41,8 +41,12 @@ refresh_schema() {
 	schema_dir="$(dirname "$schema_path")"
 
 	mkdir -p "$schema_dir"
-	if [ "$tool" = "pi" ]; then
-		cp "${SCRIPT_DIR}/../schemas/pi-settings.schema.json" "$schema_path"
+	if [ "$tool" = "pi" ] || [ "$tool" = "grok" ]; then
+		src_schema="pi-settings.schema.json"
+		if [ "$tool" = "grok" ]; then
+			src_schema="grok-config.schema.json"
+		fi
+		cp "${SCRIPT_DIR}/../schemas/${src_schema}" "$schema_path"
 		chmod 600 "$schema_path" 2>/dev/null || true
 	else
 		TMP_SCHEMA="$(mktemp "${TMPDIR:-/tmp}/agent-smith-schema.XXXXXX")"

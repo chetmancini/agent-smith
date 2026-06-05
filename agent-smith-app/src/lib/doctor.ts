@@ -17,7 +17,7 @@ export interface DoctorCheck {
 }
 
 export interface DoctorHostResult {
-  host: "claude" | "gemini" | "codex" | "opencode" | "pi";
+  host: "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok";
   binary: string;
   installed: boolean;
   binaryPath: string | null;
@@ -492,6 +492,57 @@ function detectGemini(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResul
   };
 }
 
+function detectGrok(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
+  const binary = "grok";
+  const binaryPath = findBinary(binary, env);
+  if (!binaryPath) {
+    return makeSkipHost("grok", binary);
+  }
+
+  const repoHooks = join(repoRoot, ".grok", "hooks", "hooks.json");
+  const repoPluginDir = join(repoRoot, "grok-plugin");
+  const repoPluginManifest = join(repoPluginDir, "plugin.json");
+
+  const checks: DoctorCheck[] = [
+    makeCheck(
+      "grok_repo_hooks",
+      "Repo Grok hooks file",
+      existsSync(repoHooks),
+      `${repoHooks} exists (project hooks for Grok)`,
+      `${repoHooks} is missing; run \`agent-smith install-grok\` (or \`make grok-install\`) or ensure .grok/hooks/hooks.json for telemetry`,
+    ),
+    makeCheck(
+      "grok_repo_plugin",
+      "Repo Grok plugin dir",
+      existsSync(repoPluginDir),
+      `${repoPluginDir} exists for grok plugin install`,
+      `${repoPluginDir} is missing (optional; .grok/hooks/ + .grok/skills/ suffice for project use; run install-grok for cross-project plugin)`,
+    ),
+  ];
+
+  // If plugin manifest exists, note it (optional for now)
+  if (existsSync(repoPluginManifest)) {
+    checks.push(
+      makeCheck("grok_repo_plugin_manifest", "Repo Grok plugin manifest", true, `${repoPluginManifest} exists`, ""),
+    );
+  }
+
+  const status = combineStatuses(checks.map((check) => check.status));
+  const hasHooks = existsSync(repoHooks);
+  return {
+    host: "grok",
+    binary,
+    installed: true,
+    binaryPath,
+    status,
+    summary:
+      status === "pass" || hasHooks
+        ? "Grok binary found and Agent Smith hooks available for project"
+        : "Grok binary found, but run `agent-smith install-grok` (or `make grok-install`) to register the plugin for hooks + skills",
+    checks,
+  };
+}
+
 function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
   const binary = "opencode";
   const binaryPath = findBinary(binary, env);
@@ -630,6 +681,7 @@ export function runDoctor(options?: { repoRoot?: string; env?: NodeJS.ProcessEnv
     detectCodex(repoRoot, env),
     detectOpenCode(repoRoot, env),
     detectPi(repoRoot, env),
+    detectGrok(repoRoot, env),
   ];
 
   const activeStatuses = hosts.filter((host) => host.installed).map((host) => host.status);

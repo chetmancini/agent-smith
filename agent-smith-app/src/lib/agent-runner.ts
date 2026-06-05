@@ -37,6 +37,8 @@ export function agentCommand(
       return [binary, "run", "--dir", repoRoot, prompt];
     case "pi":
       return [binary, "-p", prompt];
+    case "grok":
+      return [binary, "-p", prompt];
   }
 }
 

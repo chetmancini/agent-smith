@@ -1,0 +1,146 @@
+{
+  "description": "Agent Smith hooks for Grok (plugin bundle). For local dev checkouts, prefer the .grok/hooks/ registration or ensure the agent-smith tree is adjacent.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/session-start.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/session-start.sh",
+            "timeout": 10,
+            "description": "Record Grok session start telemetry."
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/tool-failure.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/tool-failure.sh",
+            "timeout": 3,
+            "description": "Record tool execution failures."
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/vague-prompt.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/vague-prompt.sh",
+            "timeout": 3,
+            "description": "Detect vague prompts."
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_terminal_cmd|search_replace",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/tool-attempt.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/tool-attempt.sh",
+            "timeout": 3,
+            "description": "Track tool attempts."
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "search_replace",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/test-result.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/test-result.sh",
+            "timeout": 60,
+            "description": "Run post-edit tests for loop detection."
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok AGENT_SMITH_DEFAULT_STOP_REASON=turn_complete bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/session-stop.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/session-stop.sh",
+            "timeout": 5,
+            "description": "Per-turn session stop snapshot."
+          }
+        ]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/analyze-trigger.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/analyze-trigger.sh",
+            "timeout": 10,
+            "description": "Auto-analysis trigger (opt-in)."
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "COMPACT_TRIGGER=auto AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/compact.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/compact.sh",
+            "timeout": 5,
+            "description": "Record compaction."
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/session-end.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/session-end.sh",
+            "timeout": 5,
+            "description": "Session end."
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/subagent-start.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/subagent-start.sh",
+            "timeout": 3,
+            "description": "Subagent start."
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash \"${GROK_PLUGIN_ROOT:-.}/../hooks/subagent-stop.sh\" 2>/dev/null || AGENT_SMITH_TOOL=grok bash ../../hooks/subagent-stop.sh",
+            "timeout": 5,
+            "description": "Subagent stop."
+          }
+        ]
+      }
+    ]
+  }
+}

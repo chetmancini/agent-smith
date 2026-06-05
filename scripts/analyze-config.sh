@@ -60,7 +60,7 @@ EOF
 done
 
 if [ -n "$TOOL_FILTER" ] && ! agent_smith_validate_tool_name "$TOOL_FILTER"; then
-	echo "Error: unsupported tool '$TOOL_FILTER' (expected claude, gemini, codex, opencode, or pi)" >&2
+	echo "Error: unsupported tool '$TOOL_FILTER' (expected claude, gemini, codex, opencode, pi, or grok)" >&2
 	exit 1
 fi
 
@@ -94,6 +94,7 @@ llm_cli_label() {
 	claude) printf '%s\n' 'Claude' ;;
 	gemini) printf '%s\n' 'Gemini CLI' ;;
 	codex) printf '%s\n' 'Codex' ;;
+	grok) printf '%s\n' 'Grok' ;;
 	opencode) printf '%s\n' 'OpenCode' ;;
 	pi) printf '%s\n' 'Pi' ;;
 	*) return 1 ;;
@@ -116,6 +117,9 @@ run_llm_prompt() {
 		;;
 	pi)
 		cd "$PLUGIN_ROOT"
+		"$LLM_BIN" -p "$prompt" >"$output_file" 2>/dev/null
+		;;
+	grok)
 		"$LLM_BIN" -p "$prompt" >"$output_file" 2>/dev/null
 		;;
 	*)
@@ -218,6 +222,13 @@ read_redacted_settings_snapshot() {
 		fi
 		return 1
 		;;
+	grok)
+		if settings_path=$(agent_smith_first_existing_tool_config grok); then
+			redact_settings_toml "$settings_path"
+			return $?
+		fi
+		return 1
+		;;
 	claude | "")
 		if settings_path=$(agent_smith_first_existing_tool_config claude); then
 			redact_settings_json "$settings_path"
@@ -275,6 +286,12 @@ EOF
 		cat <<'EOF'
 - Pi currently emits session lifecycle, vague prompt, context compression, and Bash/Edit/Write telemetry through the repo-local extension.
 - Permission prompts, explicit session-error events, and subagent signals are not surfaced by the current Pi integration.
+EOF
+		;;
+	grok)
+		cat <<'EOF'
+- Grok support uses native hooks (SessionStart/End, Pre/PostToolUse, UserPromptSubmit, Stop, PreCompact, Subagent*, etc.).
+- Config is TOML; telemetry surface aims to match Claude/Gemini parity via hooks.
 EOF
 		;;
 	*)
@@ -912,6 +929,31 @@ Use these mappings when suggesting changes:
 - Do not suggest Claude-specific or Codex-specific settings when the filtered tool is opencode
 EOF
 	)
+elif [ "$TOOL_FILTER" = "grok" ]; then
+	CONFIG_SECTION_TITLE="Grok Configuration"
+	CONFIG_LOCATIONS=$(
+		cat <<'EOF'
+Grok settings live in:
+- Global user config: ~/.grok/config.toml
+- Project config (MCP only): .grok/config.toml
+- Project rules: AGENTS.md (and .grok/AGENTS.md, ~/.grok/AGENTS.md)
+- Hooks: .grok/hooks/*.json (project) or ~/.grok/hooks/*.json (global)
+- Skills: .grok/skills/*/SKILL.md
+- Plugins: .grok/plugins/ or ~/.grok/plugins/
+EOF
+	)
+	CONFIG_FILE_MAPPING=$(
+		cat <<'EOF'
+Use these mappings when suggesting changes:
+- Hook changes -> .grok/hooks/hooks.json or plugin hooks
+- Permission / approval policy -> ~/.grok/config.toml ([ui] or [features] support_permission)
+- Prompt/instruction issues -> AGENTS.md , skills, or plugin prompts
+- Model selection -> ~/.grok/config.toml ([models] default, [model.*] sections)
+- High session costs or context -> [session] auto_compact_threshold_percent , model choice
+- Frequent compactions -> PreCompact hooks, task breakdown in instructions
+- Do not suggest Claude/Codex specific keys; Grok config is TOML with [cli], [ui], [tools], [mcp_servers], etc.
+EOF
+	)
 fi
 
 if [ "$INCLUDE_SETTINGS" -eq 1 ]; then
@@ -928,6 +970,8 @@ $SETTINGS_EXCERPT
 			SETTINGS_CONTEXT="Codex settings snapshot omitted because ~/.codex/config.toml is unavailable. Suggest Codex changes from metrics only and do not infer from Claude settings."
 		elif [ "$TOOL_FILTER" = "opencode" ]; then
 			SETTINGS_CONTEXT="OpenCode settings snapshot omitted because ~/.config/opencode/opencode.json is unavailable. Suggest OpenCode changes from metrics only and do not infer from Claude or Codex settings."
+		elif [ "$TOOL_FILTER" = "grok" ]; then
+			SETTINGS_CONTEXT="Grok settings snapshot omitted because ~/.grok/config.toml is unavailable. Suggest Grok changes from metrics only and do not infer from other agents' settings."
 		else
 			SETTINGS_CONTEXT="Settings snapshot omitted. Suggest any settings changes from metrics only and note when local inspection is required."
 		fi

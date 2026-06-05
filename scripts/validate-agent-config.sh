@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
 		;;
 	-h | --help)
 		cat <<'EOF'
-Usage: validate-agent-config.sh [--tool claude|gemini|codex|opencode|pi] [--refresh]
+Usage: validate-agent-config.sh [--tool claude|gemini|codex|opencode|pi|grok] [--refresh]
 
 Validate the active agent's installed config files against the cached schema.
 EOF

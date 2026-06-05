@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-export type SupportedAgentTool = "claude" | "gemini" | "codex" | "opencode" | "pi";
+export type SupportedAgentTool = "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok";
 
 export interface SchemaMetadata {
   tool: SupportedAgentTool;
@@ -14,7 +14,7 @@ export interface SchemaMetadata {
 
 type FetchLike = (input: string) => Promise<Response>;
 
-const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi"] as const;
+const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi", "grok"] as const;
 const PI_BUNDLED_SCHEMA_SOURCE = "bundled://schemas/pi-settings.schema.json";
 
 export function findAgentSmithRepoRoot(startDir: string): string | null {
@@ -105,6 +105,8 @@ export function toolConfigCandidates(
       return [join(home, ".config", "opencode", "opencode.json")];
     case "pi":
       return [join(home, ".pi", "agent", "settings.json"), join(cwd, ".pi", "settings.json")];
+    case "grok":
+      return [join(home, ".grok", "config.toml"), join(cwd, ".grok", "config.toml")];
   }
 }
 
@@ -155,7 +157,7 @@ export function detectTool(
   }
 
   throw new Error(
-    "unable to infer which agent to inspect. Set AGENT_SMITH_TOOL=claude, AGENT_SMITH_TOOL=gemini, AGENT_SMITH_TOOL=codex, AGENT_SMITH_TOOL=opencode, or AGENT_SMITH_TOOL=pi.",
+    "unable to infer which agent to inspect. Set AGENT_SMITH_TOOL=claude, AGENT_SMITH_TOOL=gemini, AGENT_SMITH_TOOL=codex, AGENT_SMITH_TOOL=opencode, AGENT_SMITH_TOOL=pi, or AGENT_SMITH_TOOL=grok.",
   );
 }
 
@@ -171,6 +173,10 @@ export function schemaUrl(tool: SupportedAgentTool): string {
       return "https://opencode.ai/config.json";
     case "pi":
       return PI_BUNDLED_SCHEMA_SOURCE;
+    case "grok":
+      // Grok uses TOML config; no public JSON schema published at time of integration.
+      // Schema-backed validation/upgrade can be added later if a schema becomes available.
+      return "bundled://schemas/grok-config.schema.json";
   }
 }
 
@@ -186,6 +192,8 @@ export function toolLabel(tool: SupportedAgentTool): string {
       return "OpenCode";
     case "pi":
       return "Pi";
+    case "grok":
+      return "Grok";
   }
 }
 
@@ -202,6 +210,8 @@ export function schemaCachePath(tool: SupportedAgentTool, env: NodeJS.ProcessEnv
       return join(base, "opencode-config.schema.json");
     case "pi":
       return join(base, "pi-settings.schema.json");
+    case "grok":
+      return join(base, "grok-config.schema.json");
   }
 }
 
@@ -222,6 +232,8 @@ export function schemaMetadataPath(tool: SupportedAgentTool, env: NodeJS.Process
       return join(base, "opencode-config.schema.metadata.json");
     case "pi":
       return join(base, "pi-settings.schema.metadata.json");
+    case "grok":
+      return join(base, "grok-config.schema.metadata.json");
   }
 }
 
@@ -285,6 +297,19 @@ export async function ensureSchemaCached(
   const url = schemaUrl(tool);
   if (tool === "pi") {
     writeFileSync(schemaPath, readFileSync(bundledPiSchemaPath(env), "utf8"), { mode: 0o600 });
+  } else if (tool === "grok") {
+    // Minimal permissive schema stub (Grok config schema not yet published publicly).
+    const stub = JSON.stringify(
+      {
+        $schema: "http://json-schema.org/draft-07/schema#",
+        type: "object",
+        additionalProperties: true,
+        properties: {},
+      },
+      null,
+      2,
+    );
+    writeFileSync(schemaPath, stub, { mode: 0o600 });
   } else {
     const fetchImpl = options.fetchImpl ?? fetch;
     const response = await fetchImpl(url);

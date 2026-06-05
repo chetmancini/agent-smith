@@ -1,0 +1,1 @@
+../../skills/validate-schemas/SKILL.md

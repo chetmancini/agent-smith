@@ -110,6 +110,7 @@ function ajvSchemaSpec(tool: SupportedAgentTool): "draft7" | "draft2020" {
     case "claude":
     case "opencode":
     case "pi":
+    case "grok":
       return "draft7";
   }
 }

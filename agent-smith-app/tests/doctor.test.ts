@@ -62,6 +62,8 @@ describe("doctor", () => {
     mkdirSync(join(repoRoot, "commands"), { recursive: true });
     mkdirSync(join(repoRoot, "schemas"), { recursive: true });
     mkdirSync(join(repoRoot, "skills"), { recursive: true });
+    mkdirSync(join(repoRoot, ".grok", "hooks"), { recursive: true });
+    mkdirSync(join(repoRoot, "grok-plugin", "hooks"), { recursive: true });
 
     writeJson(join(repoRoot, ".claude-plugin", "plugin.json"), {
       name: "agent-smith",
@@ -91,6 +93,8 @@ describe("doctor", () => {
     writeJson(join(repoRoot, "opencode-plugin", "package.json"), {
       name: "agent-smith-opencode",
     });
+    writeJson(join(repoRoot, ".grok", "hooks", "hooks.json"), { hooks: {} });
+    writeJson(join(repoRoot, "grok-plugin", "hooks", "hooks.json"), { hooks: {} });
     writeJson(join(repoRoot, "schemas", "pi-settings.schema.json"), {
       type: "object",
       properties: {},
@@ -111,7 +115,7 @@ describe("doctor", () => {
   test("skips hosts with no installed binaries", () => {
     const report = runDoctor({ repoRoot, env });
     expect(report.overallStatus).toBe("skip");
-    expect(report.hosts.map((host) => host.status)).toEqual(["skip", "skip", "skip", "skip", "skip"]);
+    expect(report.hosts.map((host) => host.status)).toEqual(["skip", "skip", "skip", "skip", "skip", "skip"]);
   });
 
   test("finds the repo root when invoked from a bundled dist directory", () => {
@@ -121,12 +125,13 @@ describe("doctor", () => {
     expect(findAgentSmithRepoRoot(distDir)).toBe(repoRoot);
   });
 
-  test("passes when Claude, Gemini, Codex, OpenCode, and Pi are configured", () => {
+  test("passes when Claude, Gemini, Codex, OpenCode, Pi, and Grok are configured", () => {
     writeExecutable(join(binDir, "claude"));
     writeExecutable(join(binDir, "gemini"));
     writeExecutable(join(binDir, "codex"));
     writeExecutable(join(binDir, "opencode"));
     writeExecutable(join(binDir, "pi"));
+    writeExecutable(join(binDir, "grok"));
 
     mkdirSync(join(home, ".claude", "plugins"), { recursive: true });
     writeJson(join(home, ".claude", "plugins", "installed_plugins.json"), {

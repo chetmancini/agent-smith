@@ -1,0 +1,25 @@
+{
+  "name": "agent-smith",
+  "version": "0.5.3",
+  "description": "Self-tuning feedback loop for Grok Build. Collects hook telemetry, rolls up metrics, and drives agent-led analysis + config tuning for Grok's TOML config and workflows.",
+  "author": {
+    "name": "Chet Mancini",
+    "url": "https://github.com/chetmancini"
+  },
+  "homepage": "https://github.com/chetmancini/agent-smith",
+  "repository": "https://github.com/chetmancini/agent-smith",
+  "license": "MIT",
+  "keywords": [
+    "agent-smith",
+    "metrics",
+    "telemetry",
+    "tuning",
+    "self-improvement",
+    "grok",
+    "xai",
+    "hooks",
+    "analysis"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json"
+}

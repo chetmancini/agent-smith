@@ -1,0 +1,1 @@
+../../skills/upgrade-settings/SKILL.md

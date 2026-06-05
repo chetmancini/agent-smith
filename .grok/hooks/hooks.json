@@ -1,0 +1,146 @@
+{
+  "description": "Agent Smith telemetry and analysis hooks for Grok. Registers lifecycle and tool events to feed the shared metrics + tuning loop.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/session-start.sh",
+            "timeout": 10,
+            "description": "Record Grok session start telemetry."
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/tool-failure.sh",
+            "timeout": 3,
+            "description": "Record tool execution failures."
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/vague-prompt.sh",
+            "timeout": 3,
+            "description": "Detect vague prompts and emit clarifying_question events."
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_terminal_cmd|search_replace|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/tool-attempt.sh",
+            "timeout": 3,
+            "description": "Track tool attempts for Bash/Edit/Read."
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "search_replace",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/test-result.sh",
+            "timeout": 60,
+            "description": "Run tests after edits to detect failure loops."
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok AGENT_SMITH_DEFAULT_STOP_REASON=turn_complete bash ../../hooks/session-stop.sh",
+            "timeout": 5,
+            "description": "Snapshot per-turn stop telemetry (cost, duration)."
+          }
+        ]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/analyze-trigger.sh",
+            "timeout": 10,
+            "description": "Opt-in auto analysis trigger on session end (if enabled)."
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "COMPACT_TRIGGER=auto AGENT_SMITH_TOOL=grok bash ../../hooks/compact.sh",
+            "timeout": 5,
+            "description": "Record auto context compression events."
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/session-end.sh",
+            "timeout": 5,
+            "description": "Record final session end."
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/subagent-start.sh",
+            "timeout": 3,
+            "description": "Record subagent start (via Cursor compat or native)."
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=grok bash ../../hooks/subagent-stop.sh",
+            "timeout": 5,
+            "description": "Record subagent stop and duration."
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -20,7 +20,8 @@
     "feedback-loop",
     "claude-code",
     "gemini-cli",
-    "codex"
+    "codex",
+    "grok"
   ],
   "skills": "./skills/"
 }

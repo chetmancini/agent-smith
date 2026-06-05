@@ -1,0 +1,7 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Grok config.toml (stub)",
+  "description": "Minimal permissive schema stub for Grok's TOML config until an official schema is published. All properties allowed.",
+  "type": "object",
+  "additionalProperties": true
+}

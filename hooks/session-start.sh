@@ -15,18 +15,18 @@ cwd=$(echo "$input" | jq -r '.cwd // empty')
 session_id=$(echo "$input" | jq -r '.session_id // empty')
 
 if [ -z "$cwd" ]; then
-	cwd="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+	cwd="${CLAUDE_PROJECT_DIR:-${GROK_WORKSPACE_ROOT:-$(pwd)}}"
 fi
 
 if [ -z "$session_id" ]; then
-	session_id="${CLAUDE_SESSION_ID:-}"
+	session_id="${CLAUDE_SESSION_ID:-${GROK_SESSION_ID:-}}"
 fi
 
 metrics_on_session_start "$cwd" "${PROJECT_TYPE:-unknown}" "$session_id" "$transcript_path"
 
 # Persist session_id + transcript_path so rollup can calculate session cost.
 # METRICS_SESSION_ID was set by metrics_on_session_start using derive_session_id
-# on CLAUDE_SESSION_ID. Rollup must use this exact ID (not re-derive from the
+# on CLAUDE_SESSION_ID or GROK_SESSION_ID. Rollup must use this exact ID (not re-derive from the
 # transcript path, which would produce a different hash).
 # Guard: when AGENT_METRICS_ENABLED=0, metrics_on_session_start returns before
 # setting METRICS_SESSION_ID, so skip this to avoid an unbound variable error.

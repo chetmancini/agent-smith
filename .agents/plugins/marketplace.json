@@ -15,7 +15,7 @@
         "authentication": "ON_INSTALL"
       },
       "category": "Coding",
-      "description": "Self-tuning feedback loop for Claude Code, Codex, and OpenCode. Collects session metrics, analyzes patterns, and produces tuning recommendations to improve agent reliability and autonomy.",
+      "description": "Self-tuning feedback loop for Claude Code, Codex, OpenCode, Pi, Gemini, and Grok. Collects session metrics via hooks/plugins, analyzes patterns, and produces tuning recommendations.",
       "version": "0.5.3",
       "author": {
         "name": "Chet Mancini",
@@ -35,6 +35,8 @@
         "feedback-loop",
         "codex",
         "claude-code",
+        "grok",
+        "xai",
         "plugin-marketplace"
       ]
     }

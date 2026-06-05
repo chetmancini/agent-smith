@@ -16,7 +16,7 @@ AUTO_MODE=0
 
 usage() {
 	cat <<'EOF'
-Usage: scripts/run-agent-skill.sh <analyze-config|validate-schemas|upgrade-settings|loop> [--tool claude|gemini|codex|opencode|pi] [--sessions N] [--include-settings] [--auto]
+Usage: scripts/run-agent-skill.sh <analyze-config|validate-schemas|upgrade-settings|loop> [--tool claude|gemini|codex|opencode|pi|grok] [--sessions N] [--include-settings] [--auto]
 EOF
 }
 
@@ -117,6 +117,9 @@ opencode)
 pi)
 	AGENT_BIN="${AGENT_CLI_BIN:-pi}"
 	;;
+grok)
+	AGENT_BIN="${AGENT_CLI_BIN:-grok}"
+	;;
 *)
 	echo "Error: unsupported tool '${TOOL}'" >&2
 	exit 1
@@ -150,5 +153,11 @@ pi)
 	# Pi uses print mode for one-shot execution and picks up the repo-local .pi extension automatically.
 	cd "${PLUGIN_ROOT}"
 	AGENT_SMITH_TOOL="${TOOL}" exec "${AGENT_BIN}" -p "${COMMON_PROMPT}"
+	;;
+grok)
+	# Grok uses -p for headless prompt mode. Use --plugin-dir to load skills/hooks
+	# from the grok-plugin subdir (skills declared there + shared hooks via the
+	# registration) without requiring a prior global `grok plugin install`.
+	AGENT_SMITH_TOOL="${TOOL}" exec "${AGENT_BIN}" --plugin-dir "${PLUGIN_ROOT}/grok-plugin" -p "${COMMON_PROMPT}"
 	;;
 esac

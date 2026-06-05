@@ -11,6 +11,7 @@ import { createEvent } from "./lib/events";
 import { type LoopRuntime, renderLoopReport, runImprovementLoop } from "./lib/loop";
 import { resolvePaths } from "./lib/paths";
 import { installPiPackage } from "./lib/pi-install";
+import { installGrokPlugin } from "./lib/grok-install";
 import { generateImprovementReport, renderImprovementReport } from "./lib/recommendations";
 import type { ImproveRuntime } from "./lib/recommendations";
 import { generateReport, renderTextReport } from "./lib/report";
@@ -69,6 +70,7 @@ function usage(theme: TerminalTheme = createTerminalTheme()): string {
   agent-smith update-settings [--tool TOOL] [--refresh] [--format text|json]
   agent-smith install-codex [--repo-root PATH] [--json]
   agent-smith install-pi [--repo-root PATH] [--json]
+  agent-smith install-grok [--repo-root PATH] [--json]
   agent-smith doctor [--json]
   agent-smith paths [--json]
 `;
@@ -723,6 +725,50 @@ function handleInstallPi(args: string[], io: CliIO, theme: TerminalTheme): numbe
   return 0;
 }
 
+function handleInstallGrok(args: string[], io: CliIO, theme: TerminalTheme): number {
+  let json = false;
+  let repoRoot: string | undefined;
+
+  while (args.length > 0) {
+    const flag = args.shift();
+    switch (flag) {
+      case "--json":
+        json = true;
+        break;
+      case "--repo-root":
+        repoRoot = shiftValue(args, "--repo-root");
+        break;
+      default:
+        throw new CliUsageError(`Unknown install-grok argument: ${flag}`);
+    }
+  }
+
+  const result = installGrokPlugin({ repoRoot });
+  if (json) {
+    writeJson(io, result);
+    return 0;
+  }
+
+  io.stdout(`${theme.bold(theme.accent("Grok plugin install invoked."))}\n`);
+  io.stdout(`${theme.dim("Repo root:")} ${result.paths.repoRoot}\n`);
+  io.stdout(`${theme.dim("Grok plugin path:")} ${result.paths.grokPluginPath}\n`);
+  if (result.paths.grokBinaryPath) {
+    io.stdout(`${theme.dim("grok binary:")} ${result.paths.grokBinaryPath}\n`);
+  }
+  if (result.output) {
+    io.stdout(`\n${theme.dim("Command output:")}\n${result.output}\n`);
+  }
+  io.stdout(`\n${theme.bold(theme.info("Changes"))}\n`);
+  io.stdout(
+    `- plugin registration: ${result.changed.pluginInstalled ? theme.success("installed/updated") : theme.muted("no change or manual step needed")}\n`,
+  );
+  io.stdout(`\n${theme.bold(theme.info("Next"))}\n`);
+  for (const step of result.manualSteps) {
+    io.stdout(`- ${step}\n`);
+  }
+  return result.installed || !result.paths.grokBinaryPath ? 0 : 1;
+}
+
 function handleDoctor(args: string[], io: CliIO, theme: TerminalTheme): number {
   let json = false;
   while (args.length > 0) {
@@ -812,6 +858,8 @@ export async function runCli(
       return handleInstallCodex(args, io, theme);
     case "install-pi":
       return handleInstallPi(args, io, theme);
+    case "install-grok":
+      return handleInstallGrok(args, io, theme);
     case "doctor":
       return handleDoctor(args, io, theme);
     case "paths":
