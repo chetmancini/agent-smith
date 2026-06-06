@@ -74,40 +74,6 @@
         ]
       }
     ],
-    "PostCompact": [
-      {
-        "matcher": "auto",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "COMPACT_TRIGGER=auto bash ${CLAUDE_PLUGIN_ROOT}/hooks/compact.sh",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "manual",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "COMPACT_TRIGGER=manual bash ${CLAUDE_PLUGIN_ROOT}/hooks/compact.sh",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "StopFailure": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/stop-failure.sh",
-            "timeout": 3
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "Bash|Edit|Write|Agent",
@@ -140,18 +106,6 @@
             "type": "command",
             "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/subagent-stop.sh",
             "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PermissionDenied": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/permission-auto-denied.sh",
-            "timeout": 3
           }
         ]
       }
