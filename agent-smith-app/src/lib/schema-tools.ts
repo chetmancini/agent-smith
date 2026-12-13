@@ -123,7 +123,7 @@ function schemaProperties(schema: SchemaDocument): Record<string, SchemaProperty
   return schema.properties as Record<string, SchemaProperty>;
 }
 
-function parseConfigFile(path: string): {
+export function parseConfigFile(path: string): {
   parseMode: SchemaConfigParseMode;
   value: Record<string, unknown>;
 } {
@@ -236,7 +236,7 @@ function buildSchemaDiff(
 
   return {
     currentTopLevelKeys,
-    unknownTopLevelKeys: currentTopLevelKeys.filter((key) => !(key in properties)),
+    unknownTopLevelKeys: topLevelKeys.length === 0 ? [] : currentTopLevelKeys.filter((key) => !(key in properties)),
     deprecatedTopLevelKeys: currentTopLevelKeys.filter((key) => properties[key]?.deprecated === true),
     availableTopLevelKeys: topLevelKeys.filter((key) => !(key in config)),
   };

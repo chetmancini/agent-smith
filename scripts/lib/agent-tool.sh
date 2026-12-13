@@ -16,6 +16,7 @@ agent_smith_claude_config_candidates() {
 ${HOME}/.claude/settings.json
 ${HOME}/.claude/settings.local.json
 $(pwd)/.claude/settings.json
+$(pwd)/.claude/settings.local.json
 EOF
 }
 
@@ -29,10 +30,10 @@ agent_smith_tool_config_candidates() {
 		printf '%s\n' "$(pwd)/.gemini/settings.json"
 		;;
 	codex)
-		printf '%s\n' "${HOME}/.codex/config.toml"
+		printf '%s\n' "${CODEX_HOME:-${HOME}/.codex}/config.toml" "$(pwd)/.codex/config.toml"
 		;;
 	opencode)
-		printf '%s\n' "${HOME}/.config/opencode/opencode.json"
+		printf '%s\n' "${HOME}/.config/opencode/opencode.json" "$(pwd)/opencode.json"
 		;;
 	pi)
 		printf '%s\n' "${HOME}/.pi/agent/settings.json"
@@ -93,7 +94,7 @@ agent_smith_detect_tool() {
 			printf '%s\n' "$explicit_tool"
 			return 0
 		fi
-		echo "Error: unsupported tool '$explicit_tool' (expected claude, gemini, codex, opencode, or pi)" >&2
+		echo "Error: unsupported tool '$explicit_tool' (expected claude, gemini, codex, opencode, pi, or grok)" >&2
 		return 1
 	fi
 

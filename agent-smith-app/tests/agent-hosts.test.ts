@@ -81,7 +81,13 @@ describe("agent hosts", () => {
     expect(schemaCachePath("gemini", env)).toBe(
       "/tmp/home/.config/agent-smith/schemas/gemini-cli-settings.schema.json",
     );
-    expect(agentCommand("gemini", "review config", "/tmp/repo", env)).toEqual([geminiPath, "-p", "review config"]);
+    expect(agentCommand("gemini", "review config", "/tmp/repo", env)).toEqual([
+      geminiPath,
+      "--approval-mode",
+      "plan",
+      "-p",
+      "review config",
+    ]);
   });
 
   test("pi uses the bundled schema cache path and prompt mode runner", () => {
@@ -100,6 +106,12 @@ describe("agent hosts", () => {
 
     expect(schemaUrl("pi")).toBe("bundled://schemas/pi-settings.schema.json");
     expect(schemaCachePath("pi", env)).toBe("/tmp/home/.config/agent-smith/schemas/pi-settings.schema.json");
-    expect(agentCommand("pi", "review config", "/tmp/repo", env)).toEqual([piPath, "-p", "review config"]);
+    expect(agentCommand("pi", "review config", "/tmp/repo", env)).toEqual([
+      piPath,
+      "--tools",
+      "read,grep,find,ls",
+      "-p",
+      "review config",
+    ]);
   });
 });

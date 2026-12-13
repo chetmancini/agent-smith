@@ -19,7 +19,7 @@ APP_ARGS ?=
 TOOL_ARG := $(if $(TOOL),--tool $(TOOL),)
 VERSION ?=
 
-.PHONY: help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop
+.PHONY: help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop
 
 help:
 	@$(MAKE) --no-print-directory _help HELP_MODE=full
@@ -71,12 +71,13 @@ _help:
 		print_row "make deps" "Install Bun dependencies for the local packages"; \
 		print_row "make app-doctor [APP_ARGS=--json]" "Run the standalone TS CLI doctor from the repo root"; \
 		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop demo"; \
-		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi"; \
+		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok"; \
 		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
-		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, or Pi"; \
-		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, or Pi"; \
-		print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, or Pi"; \
-		print_row "make agent-loop TOOL=codex [SESSIONS=100]" "Validate schemas, then analyze via Claude, Gemini, Codex, OpenCode, or Pi"; \
+		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
+		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
 		printf '\n%b%s%b\n' "$$note_on" "Run \`make help\` for the full maintainer target list." "$$title_off"; \
 	else \
 		print_section "Help"; \
@@ -89,12 +90,13 @@ _help:
 		print_row "make deps" "Install Bun dependencies for the local packages"; \
 		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop sandbox demo"; \
 		print_row "make app-doctor [APP_ARGS=--json]" "Run the standalone TS CLI doctor from the repo root"; \
-		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi"; \
+		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok"; \
 		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
-		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, or Pi"; \
-		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, or Pi"; \
-		print_row "make agent-analyze TOOL=codex" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, or Pi"; \
-		print_row "make agent-loop TOOL=codex" "Run validate-schemas then analyze-config via Claude, Gemini, Codex, OpenCode, or Pi"; \
+		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make agent-analyze TOOL=codex" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
+		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
 		print_section "Validation"; \
 		print_row "make shell-test" "Run the Bats suites for hooks, scripts, and metrics"; \
 		print_row "make test" "Run all tests (Bats + TypeScript packages)"; \
@@ -126,7 +128,7 @@ _help:
 		print_row "make opencode-install" "Install Bun dependencies for the OpenCode plugin"; \
 		print_row "make install-git-hooks" "Install the repo-managed pre-push hook dispatcher"; \
 		print_section "Variables"; \
-		print_var "TOOL" "$(if $(TOOL),$(TOOL),<auto>)" "(claude|gemini|codex|opencode|pi)"; \
+		print_var "TOOL" "$(if $(TOOL),$(TOOL),<auto>)" "(claude|gemini|codex|opencode|pi|grok)"; \
 		print_var "SESSIONS" "$(SESSIONS)" "(used by analyze and loop helpers)"; \
 		print_var "HELP_ASCII" "$(HELP_ASCII)" "(set to 0 to hide the full help header image)"; \
 		print_var "AGENT_CLI" "$(if $(AGENT_CLI),$(AGENT_CLI),<tool default>)" "(override the selected agent binary)"; \
@@ -289,5 +291,7 @@ agent-validate-schemas:
 agent-upgrade-settings:
 	AGENT_CLI="$(AGENT_CLI)" AGENT_SMITH_TOOL="$(TOOL)" "$(SHELL)" scripts/run-agent-skill.sh upgrade-settings $(TOOL_ARG)
 
-agent-loop:
-	AGENT_CLI="$(AGENT_CLI)" AGENT_SMITH_TOOL="$(TOOL)" SESSIONS="$(SESSIONS)" "$(SHELL)" scripts/run-agent-skill.sh loop $(TOOL_ARG)
+improve loop:
+	@AGENT_CLI="$(AGENT_CLI)" $(APP_BUN) run ./agent-smith-app/src/cli.ts $@ $(TOOL_ARG) --sessions "$(SESSIONS)" $(APP_ARGS)
+
+agent-loop: improve

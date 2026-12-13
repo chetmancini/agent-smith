@@ -3,12 +3,12 @@
 import { readFileSync } from "node:fs";
 import process from "node:process";
 
-import { type SupportedAgentTool, validateToolName } from "./lib/agent-hosts";
+import { type SupportedAgentTool, validateToolName, findBinary, SUPPORTED_AGENT_TOOLS } from "./lib/agent-hosts";
 import { installCodexPlugin } from "./lib/codex-install";
 import { renderFullLoopDemo, runFullLoopDemo } from "./lib/demo";
 import { renderDoctorReport, runDoctor } from "./lib/doctor";
 import { createEvent } from "./lib/events";
-import { type LoopRuntime, renderLoopReport, runImprovementLoop } from "./lib/loop";
+import { type LoopFilters, type LoopRuntime, renderLoopReport, runImprovementLoop } from "./lib/loop";
 import { resolvePaths } from "./lib/paths";
 import { installPiPackage } from "./lib/pi-install";
 import { installGrokPlugin } from "./lib/grok-install";
@@ -59,8 +59,8 @@ function usage(theme: TerminalTheme = createTerminalTheme()): string {
   agent-smith emit <event_type> [--tool TOOL] [--session-id ID] [--session-hint TEXT] [--metadata JSON|--metadata-file FILE|--metadata-stdin]
   agent-smith rollup [--json]
   agent-smith report [--tool TOOL] [--project NAME] [--limit N] [--format text|json]
-  agent-smith improve [--tool TOOL] [--project NAME] [--limit N] [--refresh-schema] [--format text|json]
-  agent-smith loop [--tool TOOL] [--project NAME] [--limit N] [--refresh-schema] [--iterations N] [--include-unsafe] [--format text|json]
+  agent-smith improve [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--format text|json]
+  agent-smith loop [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--iterations N] [--include-unsafe] [--format text|json]
   agent-smith watch [--tool TOOL] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
   agent-smith demo [--demo-dir PATH] [--delay-ms N] [--no-watch] [--json]
   agent-smith refresh-schemas [--tool TOOL] [--json]
@@ -285,129 +285,109 @@ function handleReport(args: string[], io: CliIO, theme: TerminalTheme): number {
   return 0;
 }
 
-async function handleImprove(
+async function handleImprovement(
+  mode: "improve" | "loop",
   args: string[],
   io: CliIO,
   theme: TerminalTheme,
   runtime: ImproveRuntime = {},
 ): Promise<number> {
-  let tool: SupportedAgentTool | undefined;
-  let project: string | undefined;
-  let limit = 5;
-  let refreshSchema = false;
-  let format: "text" | "json" = "text";
-
-  while (args.length > 0) {
-    const flag = args.shift();
+  let tool: SupportedAgentTool | "all" | undefined;
+  let json = false;
+  const filters: LoopFilters = {};
+  const env = runtime.env ?? process.env;
+  let repoRoot = runtime.repoRoot;
+  while (args.length) {
+    const flag = args.shift() as string;
     switch (flag) {
-      case "--tool":
-        tool = shiftSupportedToolValue(args, "--tool");
-        break;
-      case "--project":
-        project = shiftValue(args, "--project");
-        break;
-      case "--limit":
-        limit = parseInteger(shiftValue(args, "--limit"), "--limit");
-        break;
-      case "--refresh-schema":
-        refreshSchema = true;
-        break;
-      case "--format": {
-        const value = shiftValue(args, "--format");
-        if (value !== "text" && value !== "json") {
-          throw new CliUsageError(`Unsupported improve format: ${value}`);
-        }
-        format = value;
+      case "--tool": {
+        const value = shiftValue(args, flag);
+        if (value !== "all" && !validateToolName(value))
+          throw new CliUsageError(`Unsupported tool for ${flag}: ${value}`);
+        tool = value;
         break;
       }
-      default:
-        throw new CliUsageError(`Unknown improve argument: ${flag}`);
-    }
-  }
-
-  const report = await generateImprovementReport(
-    resolvePaths(),
-    {
-      tool,
-      project,
-      limit,
-      refreshSchema,
-    },
-    runtime,
-  );
-  if (format === "json") {
-    writeJson(io, report);
-  } else {
-    io.stdout(renderImprovementReport(report, theme));
-  }
-  return 0;
-}
-
-async function handleLoop(args: string[], io: CliIO, theme: TerminalTheme, runtime: LoopRuntime = {}): Promise<number> {
-  let tool: SupportedAgentTool | undefined;
-  let project: string | undefined;
-  let limit = 5;
-  let iterations = 3;
-  let refreshSchema = false;
-  let includeUnsafe = false;
-  let format: "text" | "json" = "text";
-
-  while (args.length > 0) {
-    const flag = args.shift();
-    switch (flag) {
-      case "--tool":
-        tool = shiftSupportedToolValue(args, "--tool");
+      case "--repo-root":
+        repoRoot = shiftValue(args, flag);
         break;
       case "--project":
-        project = shiftValue(args, "--project");
+        filters.project = shiftValue(args, flag);
         break;
       case "--limit":
-        limit = parseInteger(shiftValue(args, "--limit"), "--limit");
+      case "--sessions":
+      case "--iterations": {
+        if (flag === "--iterations" && mode !== "loop") throw new CliUsageError(`Unknown improve argument: ${flag}`);
+        const value = Number(shiftValue(args, flag));
+        if (!Number.isSafeInteger(value) || value < 1) throw new CliUsageError(`${flag} must be a positive integer`);
+        if (flag === "--sessions") filters.sessions = value;
+        if (flag === "--limit") filters.limit = value;
+        if (flag === "--iterations") filters.iterations = value;
         break;
-      case "--iterations":
-        iterations = parseInteger(shiftValue(args, "--iterations"), "--iterations");
-        if (iterations < 1) {
-          throw new CliUsageError("--iterations must be >= 1");
-        }
-        break;
+      }
       case "--refresh-schema":
-        refreshSchema = true;
+        filters.refreshSchema = true;
+        break;
+      case "--include-settings":
+        filters.includeSettings = true;
         break;
       case "--include-unsafe":
-        includeUnsafe = true;
+        if (mode !== "loop") throw new CliUsageError(`Unknown improve argument: ${flag}`);
+        filters.includeUnsafe = true;
         break;
       case "--format": {
-        const value = shiftValue(args, "--format");
-        if (value !== "text" && value !== "json") {
-          throw new CliUsageError(`Unsupported loop format: ${value}`);
-        }
-        format = value;
+        const value = shiftValue(args, flag);
+        if (value !== "text" && value !== "json") throw new CliUsageError(`Unsupported ${mode} format: ${value}`);
+        json = value === "json";
         break;
       }
       default:
-        throw new CliUsageError(`Unknown loop argument: ${flag}`);
+        throw new CliUsageError(`Unknown ${mode} argument: ${flag}`);
     }
   }
 
-  const report = await runImprovementLoop(
-    {
-      tool,
-      project,
-      limit,
-      iterations,
-      refreshSchema,
-      includeUnsafe,
-    },
-    runtime,
-  );
+  const run = async (selected?: SupportedAgentTool) => {
+    const options = { ...filters, tool: selected };
+    const context = { ...runtime, repoRoot };
+    const report =
+      mode === "loop"
+        ? await runImprovementLoop(options, context)
+        : await generateImprovementReport(resolvePaths(env), options, context);
+    if (!json)
+      io.stdout("stopReason" in report ? renderLoopReport(report, theme) : renderImprovementReport(report, theme));
+    return report;
+  };
 
-  if (format === "json") {
-    writeJson(io, report);
-  } else {
-    io.stdout(renderLoopReport(report, theme));
+  if (tool !== "all") {
+    const report = await run(tool);
+    if (json) writeJson(io, report);
+    return "stopReason" in report && report.stopReason === "blocked" ? 1 : 0;
   }
 
-  return 0;
+  // Each agent sees its own evidence and edits sequentially in the same workspace.
+  const reports = [];
+  const skipped = [];
+  const errors = [];
+  let blocked = false;
+  for (const host of SUPPORTED_AGENT_TOOLS) {
+    if (blocked || (!runtime.runAgent && !env.AGENT_CLI && !findBinary(host, env))) {
+      skipped.push(host);
+      if (!json) io.stdout(`${host} skipped (${blocked ? "previous loop blocked" : "CLI not installed"})\n`);
+      continue;
+    }
+    try {
+      const report = await run(host);
+      reports.push(report);
+      blocked = "stopReason" in report && report.stopReason === "blocked";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push({ tool: host, message });
+      // An interrupted apply may have left unverified edits in the shared checkout.
+      if (mode === "loop") blocked = true;
+      if (!json) io.stderr(`${host}: ${message}\n`);
+    }
+  }
+  if (json) writeJson(io, { reports, skipped, errors });
+  return blocked || errors.length || !reports.length ? 1 : 0;
 }
 
 async function handleWatch(args: string[], io: CliIO, theme: TerminalTheme): Promise<number> {
@@ -839,9 +819,9 @@ export async function runCli(
     case "report":
       return handleReport(args, io, theme);
     case "improve":
-      return await handleImprove(args, io, theme, runtime.improve);
+      return await handleImprovement(command, args, io, theme, runtime.improve);
     case "loop":
-      return await handleLoop(args, io, theme, runtime.loop);
+      return await handleImprovement(command, args, io, theme, runtime.loop);
     case "watch":
       return await handleWatch(args, io, theme);
     case "demo":
@@ -882,7 +862,8 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw error;
+    process.stderr.write(`Agent Smith: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
   }
 }
 

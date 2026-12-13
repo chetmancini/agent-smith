@@ -163,13 +163,13 @@ EOF
         bash "$HOOKS_DIR/session-start.sh"
 
     [ -f "$METRICS_DIR/.transcript_paths" ]
-    # Format: <session_id>\t<transcript_path>
+    # Format: <session_id>\t<transcript_path>\t<tool>
     grep -q "$transcript" "$METRICS_DIR/.transcript_paths"
     grep -q "$expected_sid" "$METRICS_DIR/.transcript_paths"
     # Verify tab-separated format
     local line
     line=$(cat "$METRICS_DIR/.transcript_paths")
-    [ "$line" = "${expected_sid}	${transcript}" ]
+    [ "$line" = "${expected_sid}	${transcript}	claude" ]
 }
 
 @test "session-start handles missing transcript_path gracefully" {
@@ -1206,4 +1206,30 @@ JSONL
     echo '{}' | env METRICS_DIR="$METRICS_DIR" \
         bash "$HOOKS_DIR/permission-auto-denied.sh"
     [ $? -eq 0 ]
+}
+
+@test "nested hosts keep lifecycle and tool events with their own session" {
+    export AGENT_SMITH_TOOL=pi CLAUDE_SESSION_ID=parent CODEX_SESSION_ID=other
+    echo '{"sessionId":"child","cwd":"/tmp/pi"}' | bash "$HOOKS_DIR/session-start.sh"
+    echo '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bash "$HOOKS_DIR/tool-attempt.sh"
+    echo '{}' | bash "$HOOKS_DIR/compact.sh"
+    echo '{}' | bash "$HOOKS_DIR/session-stop.sh"
+    echo '{}' | bash "$HOOKS_DIR/session-end.sh"
+    [ "$(wc -l < "$METRICS_FILE")" -eq 5 ]
+    assert_metrics_file_has_only_session_id "$(expected_session_id child)"
+}
+
+@test "cost rollup separates transcripts from hosts sharing a session id" {
+    local host tokens
+    for host in claude grok; do
+        tokens=12
+        if [ "$host" = grok ]; then tokens=42; fi
+        printf '{"type":"assistant","message":{"model":"test","usage":{"input_tokens":%s}}}\n' "$tokens" > "$TEST_TMPDIR/$host.jsonl"
+        printf '{"session_id":"shared","transcript_path":"%s"}' "$TEST_TMPDIR/$host.jsonl" |
+            env AGENT_SMITH_TOOL="$host" bash "$HOOKS_DIR/session-start.sh"
+    done
+    run bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    assert_success
+    run sqlite3 "$METRICS_DIR/rollup.db" "SELECT tool, input_tokens FROM sessions ORDER BY tool;"
+    [ "$output" = $'claude|12\ngrok|42' ]
 }

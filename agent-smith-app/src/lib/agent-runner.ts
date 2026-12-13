@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { type SupportedAgentTool, findBinary } from "./agent-hosts";
 
 export interface AgentRunInput {
@@ -5,6 +6,7 @@ export interface AgentRunInput {
   prompt: string;
   repoRoot: string;
   env: NodeJS.ProcessEnv;
+  phase?: "analysis" | "apply" | "evaluation";
 }
 
 export interface AgentRunResult {
@@ -20,36 +22,40 @@ export function agentCommand(
   prompt: string,
   repoRoot: string,
   env: NodeJS.ProcessEnv,
+  phase: AgentRunInput["phase"] = "analysis",
 ): string[] {
-  const binary = findBinary(tool, env);
-  if (!binary) {
-    throw new Error(`${tool} CLI not found in PATH`);
-  }
+  const name = env.AGENT_CLI || tool;
+  const binary = name.includes("/") ? resolve(name) : findBinary(name, env);
+  if (!binary) throw new Error(`${name} CLI not found in PATH`);
 
+  const apply = phase === "apply";
   switch (tool) {
     case "claude":
-      return [binary, "--plugin-dir", repoRoot, "-p", prompt];
-    case "gemini":
-      return [binary, "-p", prompt];
-    case "codex":
-      return [binary, "exec", "-C", repoRoot, prompt];
-    case "opencode":
-      return [binary, "run", "--dir", repoRoot, prompt];
-    case "pi":
-      return [binary, "-p", prompt];
     case "grok":
-      return [binary, "-p", prompt];
+      return [binary, "--permission-mode", apply ? "acceptEdits" : "plan", "-p", prompt];
+    case "gemini":
+      return [binary, "--approval-mode", apply ? "auto_edit" : "plan", "-p", prompt];
+    case "codex":
+      return [binary, "exec", "-C", repoRoot, "--sandbox", apply ? "workspace-write" : "read-only", prompt];
+    case "opencode":
+      return [binary, "run", ...(apply ? [] : ["--agent", "plan"]), prompt];
+    case "pi":
+      return [binary, ...(apply ? [] : ["--tools", "read,grep,find,ls"]), "-p", prompt];
   }
 }
 
 export const defaultRunAgent: AgentRunner = (input) => {
-  const command = agentCommand(input.tool, input.prompt, input.repoRoot, input.env);
+  const command = agentCommand(input.tool, input.prompt, input.repoRoot, input.env, input.phase);
   const proc = Bun.spawnSync(command, {
     env: {
       ...input.env,
       AGENT_SMITH_TOOL: input.tool,
+      AGENT_METRICS_ENABLED: "0",
+      AUTO_ANALYZE_ENABLED: "0",
+      NO_COLOR: "1",
     },
     cwd: input.repoRoot,
+    stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -60,3 +66,19 @@ export const defaultRunAgent: AgentRunner = (input) => {
     stderr: proc.stderr.toString(),
   };
 };
+
+// Some hosts include progress messages, tool-call JSON or Markdown fences before the answer.
+export function extractJsonObject(output: string): Record<string, unknown> {
+  const text = Bun.stripANSI(output);
+  const starts = [...text.matchAll(/^\s*\{/gm)].reverse();
+  const end = text.lastIndexOf("}");
+  for (const start of starts) {
+    try {
+      const value = JSON.parse(text.slice(start.index, end + 1));
+      if (value && typeof value === "object" && !Array.isArray(value)) return value;
+    } catch {
+      // A nested object or a log line is not the final response.
+    }
+  }
+  throw new Error("agent output did not include a valid JSON object");
+}

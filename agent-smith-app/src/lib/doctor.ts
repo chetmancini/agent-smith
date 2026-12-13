@@ -130,8 +130,12 @@ function findBinary(binary: string, env: NodeJS.ProcessEnv): string | null {
 }
 
 function codexHooksEnabled(configText: string): boolean {
-  const section = extractTomlSection(configText, /^\[features\]$/m);
-  return section ? /\bcodex_hooks\s*=\s*true\b/.test(section) : false;
+  try {
+    const { features } = Bun.TOML.parse(configText) as { features?: { hooks?: boolean; codex_hooks?: boolean } };
+    return features?.hooks ?? features?.codex_hooks ?? true;
+  } catch {
+    return false;
+  }
 }
 
 function codexRepoTrusted(configText: string, repoRoot: string): boolean {
@@ -373,10 +377,10 @@ function detectCodex(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult
     ),
     makeCheck(
       "codex_hooks_enabled",
-      "codex_hooks feature",
+      "Codex hooks feature",
       configText.length > 0 && codexHooksEnabled(configText),
-      "codex_hooks = true is enabled in ~/.codex/config.toml",
-      "codex_hooks = true is not enabled in ~/.codex/config.toml",
+      "Hooks enabled by configuration or default. Check /hooks for trust status.",
+      "Check [features].hooks and TOML syntax in ~/.codex/config.toml",
     ),
     makeCheck(
       "codex_repo_trusted",

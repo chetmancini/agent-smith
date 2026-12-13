@@ -556,3 +556,21 @@ EOF
 	grep -F -- "--spec=draft2020" "$TEST_TMPDIR/agent-smith-ajv-args.txt"
 	[[ "$output" == *"Schema check: valid (ajv)"* ]]
 }
+
+@test "Grok validates both TOML scopes without labeling arbitrary keys unknown" {
+    local home="$TEST_TMPDIR/home" repo="$TEST_TMPDIR/repo"
+    mkdir -p "$home/.grok" "$repo/.grok"
+    printf 'model = "example"\n' > "$home/.grok/config.toml"
+    printf '[mcp_servers]\n' > "$repo/.grok/config.toml"
+    cd "$repo"
+    run env HOME="$home" bash "$PROJECT_ROOT/scripts/validate-agent-config.sh" --tool grok
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$home/.grok/config.toml"* ]]
+    [[ "$output" == *"$repo/.grok/config.toml"* ]]
+    [[ "$output" == *'Schema diff: unavailable (permissive schema stub)'* ]]
+    [[ "$output" != *'Unknown top-level keys: model'* ]]
+    printf '[bad\n' > "$repo/.grok/config.toml"
+    run env HOME="$home" bash "$PROJECT_ROOT/scripts/validate-agent-config.sh" --tool grok
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'Result: invalid TOML'* ]]
+}

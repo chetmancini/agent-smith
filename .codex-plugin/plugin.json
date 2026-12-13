@@ -24,7 +24,7 @@
     "plugin-marketplace"
   ],
   "skills": "./skills/",
-  "hooks": "./hooks.json",
+  "hooks": "./.codex/hooks.json",
   "interface": {
     "displayName": "Agent Smith",
     "shortDescription": "Local session telemetry and tuning loop for coding agents",

@@ -1,1 +1,1 @@
-../../skills/analyze-config/SKILL.md
+../../../skills/analyze-config/SKILL.md

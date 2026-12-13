@@ -259,4 +259,35 @@ describe("recommendations", () => {
     expect(capturedPrompt).toContain("[resolved] tighten-request-contract");
     expect(capturedPrompt).toContain("do not repeat it");
   });
+
+  test("uses the same project session window for counts, rates and examples and keeps settings opt-in", async () => {
+    const paths = resolvePaths(process.env);
+    seedSession("older", [{ eventType: "command_failure", metadata: { command: "old-failure" } }]);
+    seedSession("recent", [{ eventType: "permission_auto_denied", metadata: { tool_name: "Bash" } }]);
+    seedSession("other", [{ eventType: "session_error", metadata: { cwd: "/tmp/unrelated", error: "elsewhere" } }]);
+    mkdirSync(join(repoRoot, ".codex"));
+    writeFileSync(join(repoRoot, ".codex/config.toml"), 'model = "private-model"\n[env]\nAPI_KEY = "secret-value"\n');
+    const prompts: string[] = [];
+    const runtime = {
+      repoRoot,
+      runAgent: ({ prompt }: { prompt: string }) => {
+        prompts.push(prompt);
+        return { exitCode: 0, stdout: '{"summary":"ok","recommendations":[]}', stderr: "" };
+      },
+    };
+    const filters = { tool: "codex" as const, project: "agent-smith", sessions: 2 };
+    const { evidence } = await generateImprovementReport(paths, filters, runtime);
+    expect(evidence.totalSessions).toBe(2);
+    expect(evidence.signalRates.permissionDenials.rate).toBe(0.5);
+    expect(evidence.signalRates.failures.eventCount).toBe(0);
+    expect(evidence.recentExamples.failures).toEqual([]);
+    expect(evidence.config.files).toHaveLength(2);
+    expect(prompts[0]).not.toContain("private-model");
+    expect(prompts[0]).not.toContain("old-failure");
+    expect(prompts[0]).not.toContain("elsewhere");
+    await generateImprovementReport(paths, { ...filters, includeSettings: true }, runtime);
+    expect(prompts[1]).toContain("private-model");
+    expect(prompts[1]).toContain("[REDACTED]");
+    expect(prompts[1]).not.toContain("secret-value");
+  });
 });

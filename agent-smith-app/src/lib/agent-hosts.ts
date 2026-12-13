@@ -3,7 +3,10 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-export type SupportedAgentTool = "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok";
+import piSchema from "../../../schemas/pi-settings.schema.json";
+import grokSchema from "../../../schemas/grok-config.schema.json";
+
+export type SupportedAgentTool = (typeof SUPPORTED_AGENT_TOOLS)[number];
 
 export interface SchemaMetadata {
   tool: SupportedAgentTool;
@@ -14,7 +17,7 @@ export interface SchemaMetadata {
 
 type FetchLike = (input: string) => Promise<Response>;
 
-const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi", "grok"] as const;
+export const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi", "grok"] as const;
 const PI_BUNDLED_SCHEMA_SOURCE = "bundled://schemas/pi-settings.schema.json";
 
 export function findAgentSmithRepoRoot(startDir: string): string | null {
@@ -46,6 +49,10 @@ export function repoRootFromHere(env: NodeJS.ProcessEnv = process.env): string {
   }
 
   return resolve(dirname(currentFile), "..", "..", "..");
+}
+
+export function improvementRoot(env: NodeJS.ProcessEnv, override?: string): string {
+  return resolve(override || env.AGENT_SMITH_REPO_ROOT || process.cwd());
 }
 
 export function homeDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -96,13 +103,14 @@ export function toolConfigCandidates(
         join(home, ".claude", "settings.json"),
         join(home, ".claude", "settings.local.json"),
         join(cwd, ".claude", "settings.json"),
+        join(cwd, ".claude", "settings.local.json"),
       ];
     case "gemini":
       return [join(geminiHomeDir(env), "settings.json"), join(cwd, ".gemini", "settings.json")];
     case "codex":
-      return [join(home, ".codex", "config.toml")];
+      return [join(env.CODEX_HOME || join(home, ".codex"), "config.toml"), join(cwd, ".codex", "config.toml")];
     case "opencode":
-      return [join(home, ".config", "opencode", "opencode.json")];
+      return [join(home, ".config", "opencode", "opencode.json"), join(cwd, "opencode.json")];
     case "pi":
       return [join(home, ".pi", "agent", "settings.json"), join(cwd, ".pi", "settings.json")];
     case "grok":
@@ -237,10 +245,6 @@ export function schemaMetadataPath(tool: SupportedAgentTool, env: NodeJS.Process
   }
 }
 
-function bundledPiSchemaPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(repoRootFromHere(env), "schemas", "pi-settings.schema.json");
-}
-
 export function readJsonFile(path: string): unknown | null {
   if (!existsSync(path)) {
     return null;
@@ -275,6 +279,16 @@ export function readSchemaMetadata(
   return candidate as SchemaMetadata;
 }
 
+function validateSchemaBody(body: string, name: string): void {
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return;
+  } catch {
+    // Keep the previous cache intact on an invalid response.
+  }
+  throw new Error(`invalid schema response for ${name}`);
+}
+
 export async function ensureSchemaCached(
   tool: SupportedAgentTool,
   options: {
@@ -295,21 +309,9 @@ export async function ensureSchemaCached(
   }
 
   const url = schemaUrl(tool);
-  if (tool === "pi") {
-    writeFileSync(schemaPath, readFileSync(bundledPiSchemaPath(env), "utf8"), { mode: 0o600 });
-  } else if (tool === "grok") {
-    // Minimal permissive schema stub (Grok config schema not yet published publicly).
-    const stub = JSON.stringify(
-      {
-        $schema: "http://json-schema.org/draft-07/schema#",
-        type: "object",
-        additionalProperties: true,
-        properties: {},
-      },
-      null,
-      2,
-    );
-    writeFileSync(schemaPath, stub, { mode: 0o600 });
+  if (tool === "pi" || tool === "grok") {
+    const schema = tool === "pi" ? piSchema : grokSchema;
+    writeFileSync(schemaPath, JSON.stringify(schema, null, 2), { mode: 0o600 });
   } else {
     const fetchImpl = options.fetchImpl ?? fetch;
     const response = await fetchImpl(url);
@@ -318,19 +320,20 @@ export async function ensureSchemaCached(
     }
 
     const body = await response.text();
-    writeFileSync(schemaPath, body, { mode: 0o600 });
-  }
+    validateSchemaBody(body, tool);
+    if (tool === "opencode") {
+      const modelsResponse = await fetchImpl("https://models.dev/model-schema.json");
+      if (!modelsResponse.ok) {
+        throw new Error(
+          `failed to fetch models.dev schema for ${tool}: ${modelsResponse.status} ${modelsResponse.statusText}`,
+        );
+      }
 
-  if (tool === "opencode") {
-    const fetchImpl = options.fetchImpl ?? fetch;
-    const modelsResponse = await fetchImpl("https://models.dev/model-schema.json");
-    if (!modelsResponse.ok) {
-      throw new Error(
-        `failed to fetch models.dev schema for ${tool}: ${modelsResponse.status} ${modelsResponse.statusText}`,
-      );
+      const models = await modelsResponse.text();
+      validateSchemaBody(models, "models.dev");
+      writeFileSync(modelsDevPath, models, { mode: 0o600 });
     }
-
-    writeFileSync(modelsDevPath, await modelsResponse.text(), { mode: 0o600 });
+    writeFileSync(schemaPath, body, { mode: 0o600 });
   }
 
   writeFileSync(

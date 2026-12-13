@@ -29,7 +29,8 @@ export function readEventsSince(eventsFile: string, offset = 0): EventChunk {
   }
 
   const buffer = readFileSync(eventsFile);
-  if (offset >= buffer.length) {
+  if (offset > buffer.length) offset = 0;
+  if (offset === buffer.length) {
     return { events: [], nextOffset: buffer.length, skippedLines: 0 };
   }
 

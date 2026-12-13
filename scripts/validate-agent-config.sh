@@ -48,47 +48,38 @@ if command -v ajv >/dev/null 2>&1; then
 	AJV_BIN="ajv"
 fi
 
+parse_toml() {
+	python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            "python3 with tomllib support or the tomli package is required for TOML config validation"
+        ) from exc
+
+config_path, output_path = sys.argv[1:3]
+with open(config_path, "rb") as fh:
+    payload = tomllib.load(fh)
+with open(output_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+PY
+}
+
 gather_config_files() {
-	case "$TOOL" in
-	claude)
-		while IFS= read -r candidate; do
-			[ -n "$candidate" ] || continue
-			if [ -f "$candidate" ]; then
-				printf '%s\n' "$candidate"
-			fi
-		done <<EOF
-$(agent_smith_claude_config_candidates)
+	while IFS= read -r candidate; do
+		if [ -f "$candidate" ]; then
+			printf '%s\n' "$candidate"
+		fi
+	done <<EOF
+$(agent_smith_tool_config_candidates "$TOOL")
 EOF
-		;;
-	gemini)
-		while IFS= read -r candidate; do
-			[ -n "$candidate" ] || continue
-			if [ -f "$candidate" ]; then
-				printf '%s\n' "$candidate"
-			fi
-		done <<EOF
-$(agent_smith_tool_config_candidates gemini)
-EOF
-		;;
-	codex)
-		if [ -f "${HOME}/.codex/config.toml" ]; then
-			printf '%s\n' "${HOME}/.codex/config.toml"
-		fi
-		;;
-	opencode)
-		if [ -f "${HOME}/.config/opencode/opencode.json" ]; then
-			printf '%s\n' "${HOME}/.config/opencode/opencode.json"
-		fi
-		;;
-	pi)
-		if [ -f "${HOME}/.pi/agent/settings.json" ]; then
-			printf '%s\n' "${HOME}/.pi/agent/settings.json"
-		fi
-		if [ -f "$(pwd)/.pi/settings.json" ]; then
-			printf '%s\n' "$(pwd)/.pi/settings.json"
-		fi
-		;;
-	esac
 }
 
 CONFIG_FILES="$(gather_config_files)"
@@ -123,35 +114,14 @@ while IFS= read -r config_path; do
 	tmp_json=""
 	parse_mode="json"
 	ajv_spec="draft7"
-	if [ "$TOOL" = "gemini" ]; then
+	if [ "$TOOL" = "gemini" ] || [ "$TOOL" = "codex" ]; then
 		ajv_spec="draft2020"
 	fi
 
-	if [ "$TOOL" = "codex" ] && [[ "$config_path" == *.toml ]]; then
+	if [[ "$config_path" == *.toml ]]; then
 		parse_mode="toml"
-		ajv_spec="draft2020"
 		tmp_json="$(mktemp "${TMPDIR:-/tmp}/agent-smith-config.XXXXXX.json")"
-		if ! python3 - "$config_path" "$tmp_json" <<'PY'; then
-import json
-import sys
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    try:
-        import tomli as tomllib
-    except ModuleNotFoundError as exc:
-        raise SystemExit(
-            "python3 with tomllib support or the tomli package is required for Codex config validation"
-        ) from exc
-
-config_path, output_path = sys.argv[1:3]
-with open(config_path, "rb") as fh:
-    payload = tomllib.load(fh)
-with open(output_path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2, sort_keys=True)
-    fh.write("\n")
-PY
+		if ! parse_toml "$config_path" "$tmp_json"; then
 			printf '\nConfig: %s\n' "$config_path"
 			printf 'Result: invalid TOML\n'
 			VALIDATION_STATUS=1
@@ -201,6 +171,10 @@ with open(config_path, "r", encoding="utf-8") as fh:
 schema_props = schema.get("properties", {})
 if not isinstance(schema_props, dict) or not isinstance(config, dict):
     print("Schema diff: unavailable (non-object root)")
+    raise SystemExit(0)
+
+if not schema_props and schema.get("additionalProperties") is True:
+    print("Schema diff: unavailable (permissive schema stub)")
     raise SystemExit(0)
 
 config_keys = set(config.keys())

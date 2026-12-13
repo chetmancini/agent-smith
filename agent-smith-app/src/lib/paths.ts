@@ -10,7 +10,7 @@ export interface AgentSmithPaths {
 }
 
 export function resolvePaths(env: NodeJS.ProcessEnv = process.env): AgentSmithPaths {
-  const metricsDir = env.METRICS_DIR ?? join(homedir(), ".config", "agent-smith");
+  const metricsDir = env.METRICS_DIR ?? join(env.HOME ?? homedir(), ".config", "agent-smith");
 
   return {
     metricsDir,

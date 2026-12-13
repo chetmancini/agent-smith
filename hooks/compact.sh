@@ -11,17 +11,17 @@ source "${SCRIPT_DIR}/lib/metrics.sh"
 
 input=$(cat)
 transcript_path=$(echo "$input" | jq -r '.transcript_path // ""')
-session_id=$(echo "$input" | jq -r '.session_id // ""')
+session_id=$(echo "$input" | jq -r '.session_id // .sessionId // ""')
 
-# Each hook runs in a separate process, so METRICS_SESSION_ID from session-start
-# is not inherited. Re-derive it from the same session_id to stay consistent.
-METRICS_SESSION_ID=$(derive_session_id "$session_id")
-export METRICS_SESSION_ID
+if ! restore_metrics_session_id "$session_id"; then
+	METRICS_SESSION_ID=$(derive_session_id "")
+	export METRICS_SESSION_ID
+fi
 
 # The matcher value tells us whether this was auto or manual compact.
 # We receive it via COMPACT_TRIGGER env var set by the hook registration,
 # or default to "unknown".
-trigger="${COMPACT_TRIGGER:-unknown}"
+trigger=$(jq -r --arg fallback "${COMPACT_TRIGGER:-unknown}" '.trigger // $fallback' <<<"$input")
 
 metrics_on_context_compression "$trigger" "$transcript_path"
 

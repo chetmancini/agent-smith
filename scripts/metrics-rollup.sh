@@ -7,60 +7,15 @@
 set -euo pipefail
 
 METRICS_DIR="${METRICS_DIR:-${HOME}/.config/agent-smith}"
-EVENTS_FILE="${METRICS_DIR}/events.jsonl"
 DB_FILE="${METRICS_DIR}/rollup.db"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/metrics-db.sh
 source "${SCRIPT_DIR}/lib/metrics-db.sh"
 
-ensure_private_dir() {
-	local path="$1"
-	local old_umask
-	old_umask=$(umask)
-	umask 077
-	mkdir -p "$path" 2>/dev/null || true
-	umask "$old_umask"
-	chmod 700 "$path" 2>/dev/null || true
-}
-
 harden_private_file() {
 	local path="$1"
 	[ -e "$path" ] || return 0
 	chmod 600 "$path" 2>/dev/null || true
-}
-
-create_private_file() {
-	local path="$1"
-	local old_umask
-	old_umask=$(umask)
-	umask 077
-	: >"$path"
-	umask "$old_umask"
-	harden_private_file "$path"
-}
-
-file_size_bytes() {
-	local path="$1"
-	stat -f%z "$path" 2>/dev/null || stat -c%s "$path" 2>/dev/null || echo "0"
-}
-
-claim_events_batch() {
-	if [ ! -f "$EVENTS_FILE" ]; then
-		return 1
-	fi
-
-	local current_size
-	current_size=$(file_size_bytes "$EVENTS_FILE")
-	current_size="${current_size:-0}"
-	if [ "$current_size" -le 0 ]; then
-		return 1
-	fi
-
-	local claimed_file
-	claimed_file="${EVENTS_FILE}.processing.$(date +%Y%m%d%H%M%S).$$"
-	mv "$EVENTS_FILE" "$claimed_file"
-	create_private_file "$EVENTS_FILE"
-	printf '%s\n' "$claimed_file"
 }
 
 # Parse args
@@ -87,168 +42,9 @@ if ! command -v jq >/dev/null 2>&1; then
 	exit 1
 fi
 
-ensure_private_dir "$METRICS_DIR"
-if [ ! -f "$EVENTS_FILE" ]; then
-	create_private_file "$EVENTS_FILE"
-fi
-
-# Initialize DB schema
-sqlite3 "$DB_FILE" <<'SCHEMA'
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    tool TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    metadata TEXT NOT NULL,
-    ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-CREATE INDEX IF NOT EXISTS idx_events_tool ON events(tool);
-CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);
-CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
-
-CREATE TABLE IF NOT EXISTS daily_rollup (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date TEXT NOT NULL,
-    tool TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    count INTEGER NOT NULL DEFAULT 0,
-    session_count INTEGER NOT NULL DEFAULT 0,
-    sample_metadata TEXT,
-    UNIQUE(date, tool, event_type)
-);
-
-CREATE INDEX IF NOT EXISTS idx_daily_date ON daily_rollup(date);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL UNIQUE,
-    tool TEXT NOT NULL,
-    started_at TEXT,
-    stopped_at TEXT,
-    duration_seconds INTEGER,
-    stop_reason TEXT,
-    event_count INTEGER NOT NULL DEFAULT 0,
-    failure_count INTEGER NOT NULL DEFAULT 0,
-    test_loop_count INTEGER NOT NULL DEFAULT 0,
-    clarification_count INTEGER NOT NULL DEFAULT 0,
-    denial_count INTEGER NOT NULL DEFAULT 0,
-    auto_denial_count INTEGER NOT NULL DEFAULT 0,
-    ended_at TEXT,
-    end_reason TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_sessions_tool ON sessions(tool);
-CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at);
-
-CREATE TABLE IF NOT EXISTS ingestion_state (
-    file_path TEXT PRIMARY KEY,
-    byte_offset INTEGER NOT NULL DEFAULT 0,
-    last_ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-SCHEMA
-
+# Use the same ingestion transaction and byte cursor as report, improve and loop.
+METRICS_DIR="$METRICS_DIR" bun "$SCRIPT_DIR/../agent-smith-app/src/rollup-batch.ts"
 agent_smith_metrics_apply_reporting_views "$DB_FILE"
-
-# Atomically move the current live file out of the way so concurrent hook
-# writes land in a fresh events.jsonl instead of racing with this ingest pass.
-claim_events_batch >/dev/null 2>&1 || true
-if [ "${AGENT_SMITH_ROLLUP_AFTER_CLAIM_DELAY:-0}" != "0" ]; then
-	sleep "${AGENT_SMITH_ROLLUP_AFTER_CLAIM_DELAY}"
-fi
-
-processed_bytes=0
-while IFS= read -r batch_file; do
-	[ -n "$batch_file" ] || continue
-	[ -f "$batch_file" ] || continue
-
-	batch_size=$(file_size_bytes "$batch_file")
-	batch_size="${batch_size:-0}"
-	if [ "$batch_size" -le 0 ]; then
-		rm -f "$batch_file" 2>/dev/null || true
-		continue
-	fi
-
-	{
-		echo "BEGIN TRANSACTION;"
-
-		jq -R -r '
-        # -R reads each line as a raw string; fromjson? parses it as JSON
-        # and silently skips lines that are malformed (truncated writes,
-        # control-char corruption, or partial lines from interrupted writes.
-        # Without this, a single bad line aborts the jq stream and all
-        # subsequent valid events in the batch are silently lost.
-        fromjson? // empty |
-        select(.ts != null and .tool != null and .event_type != null) |
-
-        # Escape single quotes for SQL
-        def sq: gsub("'\''"; "'\'''\''");
-
-        # Generate INSERT for events table
-        "INSERT INTO events (ts, tool, session_id, event_type, metadata) VALUES ('\''" + (.ts | sq) + "'\'', '\''" + (.tool | sq) + "'\'', '\''" + (.session_id | sq) + "'\'', '\''" + (.event_type | sq) + "'\'', '\''" + (.metadata | tostring | sq) + "'\'');",
-
-        # Generate UPSERT for daily_rollup
-        "INSERT INTO daily_rollup (date, tool, event_type, count, session_count, sample_metadata) VALUES ('\''" + (.ts[0:10]) + "'\'', '\''" + (.tool | sq) + "'\'', '\''" + (.event_type | sq) + "'\'', 1, 1, '\''" + (.metadata | tostring | sq) + "'\'') ON CONFLICT(date, tool, event_type) DO UPDATE SET count = count + 1;",
-
-        # Generate UPSERT for sessions
-        "INSERT INTO sessions (session_id, tool, event_count" +
-            (if .event_type == "session_start" then ", started_at, cwd" else "" end) +
-            (if .event_type == "session_stop" then ", stopped_at, stop_reason, duration_seconds" else "" end) +
-            (if .event_type == "session_end" then ", ended_at, end_reason, duration_seconds" else "" end) +
-            (if .event_type == "tool_failure" or .event_type == "command_failure" then ", failure_count" else "" end) +
-            (if .event_type == "test_failure_loop" then ", test_loop_count" else "" end) +
-            (if .event_type == "clarifying_question" then ", clarification_count" else "" end) +
-            (if .event_type == "permission_denied" then ", denial_count" else "" end) +
-            (if .event_type == "permission_auto_denied" then ", auto_denial_count" else "" end) +
-            (if .event_type == "context_compression" then ", compression_count" else "" end) +
-        ") VALUES ('\''" + (.session_id | sq) + "'\'', '\''" + (.tool | sq) + "'\'', 1" +
-            (if .event_type == "session_start" then ", '\''" + (.ts | sq) + "'\'', '\''" + ((.metadata.cwd // "") | sq) + "'\''" else "" end) +
-            (if .event_type == "session_stop" then ", '\''" + (.ts | sq) + "'\'', '\''" + ((.metadata.stop_reason // "unknown") | sq) + "'\'', " + ((.metadata.duration_seconds // 0) | tostring) else "" end) +
-            (if .event_type == "session_end" then ", '\''" + (.ts | sq) + "'\'', '\''" + ((.metadata.reason // "unknown") | sq) + "'\'', " + ((.metadata.duration_seconds // 0) | tostring) else "" end) +
-            (if .event_type == "tool_failure" or .event_type == "command_failure" then ", 1" else "" end) +
-            (if .event_type == "test_failure_loop" then ", 1" else "" end) +
-            (if .event_type == "clarifying_question" then ", 1" else "" end) +
-            (if .event_type == "permission_denied" then ", 1" else "" end) +
-            (if .event_type == "permission_auto_denied" then ", 1" else "" end) +
-            (if .event_type == "context_compression" then ", 1" else "" end) +
-        ") ON CONFLICT(session_id) DO UPDATE SET event_count = event_count + 1" +
-            (if .event_type == "session_start" then ", started_at = COALESCE(sessions.started_at, excluded.started_at), cwd = COALESCE(sessions.cwd, excluded.cwd)" else "" end) +
-            (if .event_type == "session_stop" then ", stopped_at = excluded.stopped_at, stop_reason = excluded.stop_reason, duration_seconds = excluded.duration_seconds" else "" end) +
-            (if .event_type == "session_end" then ", ended_at = excluded.ended_at, end_reason = excluded.end_reason, duration_seconds = excluded.duration_seconds" else "" end) +
-            (if .event_type == "tool_failure" or .event_type == "command_failure" then ", failure_count = failure_count + 1" else "" end) +
-            (if .event_type == "test_failure_loop" then ", test_loop_count = test_loop_count + 1" else "" end) +
-            (if .event_type == "clarifying_question" then ", clarification_count = clarification_count + 1" else "" end) +
-            (if .event_type == "permission_denied" then ", denial_count = denial_count + 1" else "" end) +
-            (if .event_type == "permission_auto_denied" then ", auto_denial_count = auto_denial_count + 1" else "" end) +
-            (if .event_type == "context_compression" then ", compression_count = compression_count + 1" else "" end) +
-        ";"
-    ' "$batch_file" 2>/dev/null || true
-
-		echo "COMMIT;"
-	} | sqlite3 "$DB_FILE" 2>/dev/null
-
-	harden_private_file "$DB_FILE"
-	rm -f "$batch_file" 2>/dev/null || true
-	processed_bytes=$((processed_bytes + batch_size))
-done <<EOF
-$(find "$METRICS_DIR" -maxdepth 1 -type f -name "$(basename "$EVENTS_FILE").processing.*" -print | LC_ALL=C sort)
-EOF
-
-# Keep daily_rollup.session_count accurate even when multiple events for the
-# same bucket come from the same session. Distinct-session counts are easier to
-# recompute from the source events than to maintain incrementally.
-sqlite3 "$DB_FILE" "
-	UPDATE daily_rollup
-	SET session_count = COALESCE((
-		SELECT COUNT(DISTINCT events.session_id)
-		FROM events
-		WHERE substr(events.ts, 1, 10) = daily_rollup.date
-		  AND events.tool = daily_rollup.tool
-		  AND events.event_type = daily_rollup.event_type
-	), 0);
-" 2>/dev/null || true
 
 # --- Session cost calculation from transcripts ---
 # Cost is calculated here (not in hooks) because the Stop hook fires on every
@@ -286,15 +82,22 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 		KEEP_FILE="${TRANSCRIPT_PATHS_FILE}.keep"
 		: >"$KEEP_FILE" 2>/dev/null || true
 
-		# File format: <session_id>\t<transcript_path> (one per session)
-		while IFS=$'\t' read -r sid tp; do
+		# Older rows omit the tool. Only attribute those when the id is unambiguous.
+		while IFS=$'\t' read -r sid tp host; do
 			[ -n "$sid" ] && [ -n "$tp" ] || continue
+			[[ "$sid" =~ ^[a-zA-Z0-9_-]+$ && "$host" =~ ^[a-zA-Z0-9_-]*$ ]] || continue
+			cost_key=$(metrics_cost_key "$sid" "$host")
+			if [ -n "$host" ]; then
+				session_match="session_id = '${sid}' AND tool = '${host}'"
+			else
+				session_match="session_id = '${sid}' AND (SELECT count(*) FROM sessions WHERE session_id = '${sid}') = 1"
+			fi
 
 			# If the transcript is gone, check for a cost snapshot written by
 			# the Stop hook. This covers sessions where rollup never ran while
 			# the transcript existed (short sessions, cleanup races).
 			if [ ! -f "$tp" ]; then
-				snapshot="${METRICS_DIR}/.cost_snapshot_${sid}"
+				snapshot="${METRICS_DIR}/.cost_snapshot_${cost_key}"
 				if [ -f "$snapshot" ]; then
 					IFS=$'\t' read -r s_in s_out s_cr s_cc s_model s_turns s_cost <"$snapshot"
 					sqlite3 "$DB_FILE" "
@@ -306,7 +109,7 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 						estimated_cost_usd = ${s_cost:-0},
 						model = '${s_model//\'/\'\'}',
 						assistant_turns = ${s_turns:-0}
-					WHERE session_id = '${sid}';
+					WHERE ${session_match};
 				" 2>/dev/null || true
 					rm -f "$snapshot" 2>/dev/null || true
 				fi
@@ -333,14 +136,14 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 				}]
 			}
 		' "$tp" 2>/dev/null) || {
-				printf '%s\t%s\n' "$sid" "$tp" >>"$KEEP_FILE"
+				printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
 				continue
 			}
 
 			turns=$(printf '%s' "$aggregated" | jq -r '.assistant_turns')
 			if [ "$turns" -le 0 ] 2>/dev/null; then
 				# No assistant turns yet — keep entry for next rollup
-				printf '%s\t%s\n' "$sid" "$tp" >>"$KEEP_FILE"
+				printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
 				continue
 			fi
 
@@ -367,15 +170,15 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 				estimated_cost_usd = ${cost},
 				model = '${model//\'/\'\'}',
 				assistant_turns = ${turns}
-			WHERE session_id = '${sid}';
+			WHERE ${session_match};
 		" 2>/dev/null || true
 
 			# Cost is now durable in the DB. Clean up snapshot and cursor if they exist
 			# (redundant now that DB has fresh transcript-based data).
-			rm -f "${METRICS_DIR}/.cost_snapshot_${sid}" "${METRICS_DIR}/.cost_cursor_${sid}" 2>/dev/null || true
+			rm -f "${METRICS_DIR}/.cost_snapshot_${cost_key}" "${METRICS_DIR}/.cost_cursor_${cost_key}" 2>/dev/null || true
 
 			# Keep entry while transcript still exists (for recalculation as session grows).
-			printf '%s\t%s\n' "$sid" "$tp" >>"$KEEP_FILE"
+			printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
 		done <"$WORK_FILE"
 		rm -f "$WORK_FILE" 2>/dev/null || true
 
@@ -389,5 +192,3 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 
 	fi # WORK_FILE claimed successfully
 fi
-
-echo "Rollup complete: processed ${processed_bytes} bytes"

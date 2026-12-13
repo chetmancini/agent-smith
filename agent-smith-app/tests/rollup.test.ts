@@ -225,4 +225,62 @@ describe("rollup and report", () => {
     expect(report.recentSessions).toHaveLength(1);
     expect(report.stopReasons).toEqual([{ stopReason: "end_turn", sessions: 1 }]);
   });
+
+  test("upgrades a shell database, preserves session costs and shares one incremental cursor", () => {
+    const paths = resolvePaths(process.env);
+    const legacy = new Database(paths.dbFile, { create: true });
+    legacy.exec(`
+      CREATE TABLE events(id INTEGER PRIMARY KEY, tool TEXT,session_id TEXT,ts TEXT,event_type TEXT, metadata TEXT);
+      CREATE TABLE sessions(id INTEGER PRIMARY KEY, session_id TEXT UNIQUE, tool TEXT, started_at TEXT, stopped_at TEXT, event_count INTEGER, estimated_cost_usd REAL, cwd TEXT);
+      CREATE VIEW reporting_sessions AS SELECT session_id, estimated_cost_usd FROM sessions;
+      INSERT INTO sessions VALUES (1,'first','claude','2026-01-01T00:00:00Z',NULL,2,1.25,'/tmp/site');
+      INSERT INTO events VALUES (1,'claude','first','2026-01-01T00:00:00Z','session_start','{"cwd":"/tmp/site"}'),
+        (2,'claude','first','2026-01-01T00:00:02Z','tool_failure','{"command":"npm test"}');
+    `);
+    legacy.close();
+    const report = generateReport(paths, { project: "site" });
+    expect(report.totalEvents).toBe(2);
+    expect(report.recentFailures[0]?.snippet).toBe("npm test");
+    appendEvent(paths, createEvent({ tool: "claude", sessionId: "first", eventType: "permission_auto_denied" }));
+    expect(rollupEvents(paths).ingestedEvents).toBe(1);
+    appendEvent(
+      paths,
+      createEvent({ tool: "claude", sessionId: "first", eventType: "session_end", metadata: { reason: "exit" } }),
+    );
+    expect(rollupEvents(paths, { drain: true }).ingestedEvents).toBe(1);
+    expect(readFileSync(paths.eventsFile, "utf8")).toBe("");
+    expect(rollupEvents(paths).ingestedEvents).toBe(0);
+    const current = generateReport(paths);
+    expect(current.health.permissionDenials).toEqual({ events: 1, sessions: 1 });
+    expect(current.health.activeSessions).toBe(0);
+    expect(current.totalEvents).toBe(4);
+    const db = new Database(paths.dbFile, { readonly: true });
+    try {
+      expect(db.query("SELECT estimated_cost_usd FROM reporting_sessions").get()).toEqual({ estimated_cost_usd: 1.25 });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("keeps partial writes across a shell drain and separates reused ids across hosts", () => {
+    const paths = resolvePaths(process.env);
+    const event = createEvent({
+      tool: "codex",
+      sessionId: "shared",
+      eventType: "command_failure",
+      metadata: { cwd: "/tmp/site", command: "codex-only" },
+    });
+    appendEvent(paths, event);
+    const line = JSON.stringify({ ...event, tool: "pi", event_type: "session_start", metadata: { cwd: "/tmp/site" } });
+    const original = readFileSync(paths.eventsFile, "utf8");
+    writeFileSync(paths.eventsFile, original + line.slice(0, -2));
+    expect(rollupEvents(paths, { drain: true }).ingestedEvents).toBe(1);
+    expect(readFileSync(paths.eventsFile, "utf8")).toBe(original + line.slice(0, -2));
+    writeFileSync(paths.eventsFile, `${original}${line}\n`);
+    expect(rollupEvents(paths, { drain: true }).ingestedEvents).toBe(1);
+    const report = generateReport(paths, { project: "site" });
+    expect(report.totalSessions).toBe(2);
+    expect(report.attentionSessions.map((row) => row.tool)).toEqual(["codex"]);
+    expect(generateReport(paths, { tool: "pi" }).recentSessions[0]?.lastSnippet).toBeNull();
+  });
 });

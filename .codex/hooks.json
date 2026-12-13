@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "AGENT_SMITH_TOOL=codex bash ./hooks/session-start.sh",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/session-start.sh\"",
             "timeout": 10,
             "statusMessage": "Recording Agent Smith session start..."
           }
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "AGENT_SMITH_TOOL=codex bash ./hooks/tool-failure.sh",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/tool-failure.sh\"",
             "timeout": 3
           }
         ]
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "AGENT_SMITH_TOOL=codex bash ./hooks/vague-prompt.sh",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/vague-prompt.sh\"",
             "timeout": 3
           }
         ]
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "AGENT_SMITH_TOOL=codex AGENT_SMITH_DEFAULT_STOP_REASON=turn_complete bash ./hooks/session-stop.sh",
+            "command": "AGENT_SMITH_TOOL=codex AGENT_SMITH_DEFAULT_STOP_REASON=turn_complete bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/session-stop.sh\"",
             "timeout": 5
           }
         ]
@@ -53,8 +53,52 @@
         "hooks": [
           {
             "type": "command",
-            "command": "AGENT_SMITH_TOOL=codex bash ./hooks/analyze-trigger.sh",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/analyze-trigger.sh\"",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/session-end.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/compact.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/subagent-start.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_SMITH_TOOL=codex bash \"${PLUGIN_ROOT:-$(git rev-parse --show-toplevel)}/hooks/subagent-stop.sh\"",
+            "timeout": 3
           }
         ]
       }

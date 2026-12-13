@@ -456,7 +456,7 @@ printf '%s\n' '{"summary":"Use Codex-specific reasoning output.","recommendation
 
       const configText = readFileSync(join(homeDir, ".codex", "config.toml"), "utf8");
       expect(configText).toContain("[features]");
-      expect(configText).toContain("codex_hooks = true");
+      expect(configText).toContain("\nhooks = true");
       expect(configText).toContain(`[projects."${repoDir}"]`);
       expect(configText).toContain('trust_level = "trusted"');
     } finally {

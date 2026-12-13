@@ -16,14 +16,16 @@ Before running any scripts, resolve `AGENT_SMITH_ROOT`:
 
 ## Process
 
-1. Resolve the initiating agent: use `claude` inside Claude Code, `codex` inside Codex, `opencode` inside OpenCode, and `pi` inside Pi. Unless the user explicitly asks for cross-agent planning, only inspect that agent family.
+1. Resolve the initiating agent: use `claude` inside Claude Code, `gemini` inside Gemini CLI, `codex` inside Codex, `opencode` inside OpenCode, `pi` inside Pi, and `grok` inside Grok. Unless the user explicitly asks for cross-agent planning, only inspect that agent family.
 2. Export `AGENT_SMITH_TOOL=<initiating-agent>` before invoking the helper scripts so they do not guess when multiple agents are installed.
 3. Refresh the latest schema with `bash "${AGENT_SMITH_ROOT}/scripts/refresh-schemas.sh" --tool <initiating-agent>`.
 4. Validate the installed config with `bash "${AGENT_SMITH_ROOT}/scripts/validate-agent-config.sh" --tool <initiating-agent> --refresh` and capture the output.
 5. Read the cached schema file from `~/.config/agent-smith/schemas/` for the initiating agent. Use the metadata file beside it to mention when the schema was fetched.
 6. Read the initiating agent's installed config file:
    - Claude Code: `~/.claude/settings.json`, `~/.claude/settings.local.json`, and repo-local `.claude/settings.json` when present
-   - Codex: `~/.codex/config.toml`
+   - Gemini CLI uses `~/.gemini/settings.json` and `.gemini/settings.json`
+   - Grok uses `~/.grok/config.toml` and `.grok/config.toml`. Its permissive stub supports syntax checks only.
+   - Codex uses `~/.codex/config.toml` and `.codex/config.toml`
    - OpenCode: `~/.config/opencode/opencode.json`
    - Pi: `~/.pi/agent/settings.json` and repo-local `.pi/settings.json` when present
 7. Compare the current config against the latest schema and focus on:

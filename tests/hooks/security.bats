@@ -269,7 +269,7 @@ EOF
 
     [ "$status" -eq 0 ]
     [ -f "$marker" ]
-    grep -q '^run --dir ' "$prompt_capture"
+    grep -q '^run You are an AI agent configuration tuner' "$prompt_capture"
     ! grep -q "super-secret-token" "$prompt_capture"
     ! grep -q "another-secret" "$prompt_capture"
     grep -q '"apiKey": "\[REDACTED\]"' "$prompt_capture"
@@ -616,6 +616,8 @@ EOF
     create_fake_llm_cli "$fakebin" codex "$TEST_TMPDIR/codex_binary_checked" "$TEST_TMPDIR/codex_unused.txt"
     create_fake_nohup "$fakebin"
     create_fake_background_bash "$fakebin" "$PROJECT_ROOT/scripts/run-agent-skill.sh" "$marker" "$prompt_capture"
+    ln -s "$(command -v bun)" "$fakebin/bun"
+    ln -s "$(command -v jq)" "$fakebin/jq"
 
     run env PATH="$fakebin:/usr/bin:/bin" METRICS_DIR="$metrics_dir" \
         AGENT_SMITH_TOOL=codex AUTO_ANALYZE_ENABLED=1 AUTO_ANALYZE_MODE=llm AUTO_ANALYZE_INCLUDE_SETTINGS=1 ANALYZE_THRESHOLD=1 \

@@ -13,12 +13,12 @@ source "${SCRIPT_DIR}/lib/metrics.sh"
 input=$(cat)
 reason=$(echo "$input" | jq -r '.reason // "unknown"')
 transcript_path=$(echo "$input" | jq -r '.transcript_path // ""')
-session_id=$(echo "$input" | jq -r '.session_id // ""')
+session_id=$(echo "$input" | jq -r '.session_id // .sessionId // ""')
 
-# Each hook runs in a separate process, so METRICS_SESSION_ID from session-start
-# is not inherited. Re-derive it from the same session_id to stay consistent.
-METRICS_SESSION_ID=$(derive_session_id "$session_id")
-export METRICS_SESSION_ID
+if ! restore_metrics_session_id "$session_id"; then
+	METRICS_SESSION_ID=$(derive_session_id "")
+	export METRICS_SESSION_ID
+fi
 
 # Calculate duration from persisted start timestamp (same pattern as session-stop.sh)
 duration_seconds=0

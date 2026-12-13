@@ -1,6 +1,6 @@
 #!/bin/bash
 # Config analyzer: gather metrics and optionally invoke the active agent for tuning suggestions
-# Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi] [--llm] [--include-settings] [--auto]
+# Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi|grok] [--llm] [--include-settings] [--auto]
 
 set -euo pipefail
 
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
 		;;
 	-h | --help)
 		cat <<'EOF'
-Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi] [--llm] [--include-settings] [--auto]
+Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi|grok] [--llm] [--include-settings] [--auto]
 
 Generate a local Agent Smith metrics report, optionally followed by active-agent recommendations.
 EOF
@@ -58,6 +58,11 @@ EOF
 	*) shift ;;
 	esac
 done
+
+if ! [[ "$SESSIONS" =~ ^[1-9][0-9]*$ ]]; then
+	echo "Error: --sessions must be a positive integer" >&2
+	exit 1
+fi
 
 if [ -n "$TOOL_FILTER" ] && ! agent_smith_validate_tool_name "$TOOL_FILTER"; then
 	echo "Error: unsupported tool '$TOOL_FILTER' (expected claude, gemini, codex, opencode, pi, or grok)" >&2
@@ -113,7 +118,7 @@ run_llm_prompt() {
 		"$LLM_BIN" exec -C "$PLUGIN_ROOT" "$prompt" >"$output_file" 2>/dev/null
 		;;
 	opencode)
-		"$LLM_BIN" run --dir "$PLUGIN_ROOT" "$prompt" >"$output_file" 2>/dev/null
+		"$LLM_BIN" run "$prompt" >"$output_file" 2>/dev/null
 		;;
 	pi)
 		cd "$PLUGIN_ROOT"
@@ -272,8 +277,8 @@ tool_capability_notes() {
 		;;
 	codex)
 		cat <<'EOF'
-- `API Errors`, `Tool Success Rates`, and `Subagent*` sections are not collected for Codex with the current hook surface.
-- Codex metrics currently emphasize session lifecycle, vague prompts, and Bash failure tracking.
+- `API Errors` and `Tool Success Rates` are not collected for Codex.
+- Codex records session and subagent lifecycle, compaction, vague prompts and Bash failures.
 EOF
 		;;
 	opencode)
@@ -326,7 +331,7 @@ tool_supports_tool_success_rates() {
 
 tool_supports_subagent_metrics() {
 	case "$1" in
-	"" | claude) return 0 ;;
+	"" | claude | codex | gemini | grok) return 0 ;;
 	*) return 1 ;;
 	esac
 }
@@ -334,7 +339,7 @@ tool_supports_subagent_metrics() {
 # Build the session-filter subquery used by all metric queries.
 # When --project is set, restrict to sessions whose cwd basename matches.
 session_filter_subquery() {
-	local sql="SELECT session_id FROM reporting_sessions WHERE started_at IS NOT NULL"
+	local sql="SELECT tool, session_id FROM reporting_sessions WHERE started_at IS NOT NULL"
 	if [ -n "$TOOL_FILTER" ]; then
 		local escaped_tool
 		escaped_tool=$(escaped_tool_filter "$TOOL_FILTER")
@@ -360,7 +365,7 @@ query_tool_failures() {
         FROM reporting_events
         WHERE event_type = 'tool_failure'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY tool_name
@@ -383,7 +388,7 @@ query_recent_failure_examples() {
         FROM reporting_events
         WHERE event_type = 'tool_failure'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         ORDER BY ts DESC
@@ -400,7 +405,7 @@ query_permission_denials() {
         FROM reporting_events
         WHERE event_type = 'permission_denied'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY tool_name
@@ -418,7 +423,7 @@ query_auto_permission_denials() {
         FROM events
         WHERE event_type = 'permission_auto_denied'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY tool_name, reason
@@ -435,7 +440,7 @@ query_permission_grants() {
         FROM reporting_events
         WHERE event_type = 'permission_granted'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY tool_name
@@ -453,7 +458,7 @@ query_test_loops() {
         FROM reporting_events
         WHERE event_type = 'test_failure_loop'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY session_id
@@ -471,7 +476,7 @@ query_clarifying_questions() {
         FROM reporting_events
         WHERE event_type = 'clarifying_question'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           );
     " 2>/dev/null || echo "(no data)"
@@ -485,7 +490,7 @@ query_session_outcomes() {
             ROUND(AVG(duration_seconds), 0) as avg_duration_s,
             ROUND(MAX(duration_seconds), 0) as max_duration_s
         FROM reporting_sessions
-        WHERE session_id IN (
+        WHERE (tool, session_id) IN (
             $(session_filter_subquery)
         )
         AND reason IS NOT NULL
@@ -503,7 +508,7 @@ query_session_errors() {
         FROM reporting_events
         WHERE event_type = 'session_error'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY error
@@ -523,7 +528,7 @@ query_overview() {
             SUM(denial_count) as denials,
             SUM(auto_denial_count) as auto_denials
         FROM reporting_sessions
-        WHERE session_id IN (
+        WHERE (tool, session_id) IN (
             $(session_filter_subquery)
         )
         GROUP BY tool
@@ -544,7 +549,7 @@ query_project_breakdown() {
             ROUND(AVG(duration_seconds), 0) as avg_duration_s
         FROM reporting_sessions
         WHERE project IS NOT NULL
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY project
@@ -562,7 +567,7 @@ query_session_costs() {
             ROUND(MAX(estimated_cost_usd), 4) as max_cost_usd,
             ROUND(SUM(input_tokens + output_tokens + cache_read_tokens + cache_create_tokens), 0) as total_tokens
         FROM reporting_sessions
-        WHERE session_id IN (
+        WHERE (tool, session_id) IN (
             $(session_filter_subquery)
         )
         AND estimated_cost_usd > 0;
@@ -580,7 +585,7 @@ query_compressions() {
         FROM reporting_events
         WHERE event_type = 'context_compression'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           );
     " 2>/dev/null || echo "(no data)"
@@ -596,7 +601,7 @@ query_file_edits() {
         FROM reporting_events
         WHERE event_type = 'file_edited'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY file_path
@@ -614,7 +619,7 @@ query_stop_failures() {
         FROM reporting_events
         WHERE event_type = 'stop_failure'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY error_type
@@ -636,7 +641,7 @@ query_tool_success_rates() {
             FROM reporting_events
             WHERE event_type = 'tool_attempt'
               $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-              AND session_id IN ($(session_filter_subquery))
+              AND (tool, session_id) IN ($(session_filter_subquery))
             GROUP BY tool_name
         ) a
         LEFT JOIN (
@@ -646,7 +651,7 @@ query_tool_success_rates() {
             FROM reporting_events
             WHERE event_type = 'tool_failure'
               $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-              AND session_id IN ($(session_filter_subquery))
+              AND (tool, session_id) IN ($(session_filter_subquery))
             GROUP BY tool_name
         ) f ON a.tool_name = f.tool_name
         ORDER BY a.attempts DESC;
@@ -662,7 +667,7 @@ query_subagent_usage() {
         FROM reporting_events
         WHERE event_type = 'subagent_start'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY agent_type
@@ -680,7 +685,7 @@ query_subagent_durations() {
         FROM reporting_events
         WHERE event_type = 'subagent_stop'
           $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND session_id IN (
+          AND (tool, session_id) IN (
               $(session_filter_subquery)
           )
         GROUP BY agent_type
@@ -929,6 +934,10 @@ Use these mappings when suggesting changes:
 - Do not suggest Claude-specific or Codex-specific settings when the filtered tool is opencode
 EOF
 	)
+elif [ "$TOOL_FILTER" = "gemini" ] || [ "$TOOL_FILTER" = "pi" ]; then
+	CONFIG_SECTION_TITLE="${LLM_LABEL} Configuration"
+	CONFIG_LOCATIONS="$(agent_smith_tool_config_candidates "$TOOL_FILTER")"
+	CONFIG_FILE_MAPPING="Use the $LLM_LABEL settings schema for configuration changes. Review repository instructions for prompt and workflow changes. Only suggest settings supported by $LLM_LABEL."
 elif [ "$TOOL_FILTER" = "grok" ]; then
 	CONFIG_SECTION_TITLE="Grok Configuration"
 	CONFIG_LOCATIONS=$(
@@ -1098,6 +1107,7 @@ echo "Running analysis with $LLM_LABEL..."
 echo "  -> Building prompt ($(echo "$prompt" | wc -c | tr -d ' ') bytes)..."
 echo "  -> Sending to ${LLM_LABEL} CLI (this may take 30-60s)..."
 
+export AGENT_METRICS_ENABLED=0 AUTO_ANALYZE_ENABLED=0
 if run_llm_prompt; then
 	harden_private_file "$output_file"
 	echo "  Analysis complete."

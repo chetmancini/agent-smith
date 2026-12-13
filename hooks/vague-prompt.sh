@@ -30,7 +30,7 @@ if [ "$word_count" -gt 10 ]; then
 	exit 0
 fi
 
-if echo "$trimmed" | grep -qE '(/[a-zA-Z]|```|\.ts|\.tsx|\.py|\.go|\.rs|\.rb|\.js|\.jsx|\$[A-Z_]+|https?://)'; then
+if grep -qE '(/[a-zA-Z]|```|\.ts|\.tsx|\.py|\.go|\.rs|\.rb|\.js|\.jsx|\$[A-Z_]+|https?://)' <<<"$trimmed"; then
 	exit 0
 fi
 
@@ -51,7 +51,7 @@ VAGUE_PATTERNS=(
 
 is_vague=0
 for pattern in "${VAGUE_PATTERNS[@]}"; do
-	if echo "$trimmed" | grep -qiE "$pattern"; then
+	if grep -qiE "$pattern" <<<"$trimmed"; then
 		is_vague=1
 		break
 	fi
@@ -59,7 +59,7 @@ done
 
 # Also flag very short action-only prompts (<=4 words starting with a verb, no file/symbol)
 if [ "$is_vague" -eq 0 ] && [ "$word_count" -le 4 ]; then
-	if echo "$trimmed" | grep -qiE '^(fix|update|improve|refactor|rewrite|clean|debug|check|test|review|add|remove|change|edit|run|build|deploy) '; then
+	if grep -qiE '^(fix|update|improve|refactor|rewrite|clean|debug|check|test|review|add|remove|change|edit|run|build|deploy) ' <<<"$trimmed"; then
 		is_vague=1
 	fi
 fi

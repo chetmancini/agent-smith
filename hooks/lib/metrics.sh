@@ -72,32 +72,31 @@ load_active_session_id() {
 	return 0
 }
 
-restore_metrics_session_id() {
-	local session_hint="${1:-}"
-	local env_session_id=""
-
-	if [ -n "$session_hint" ]; then
-		METRICS_SESSION_ID=$(derive_session_id "$session_hint")
-		export METRICS_SESSION_ID
-		return 0
+# Nested agents may inherit another host's session id.
+metrics_session_hint() {
+	if [ -n "${1:-}" ] || [ -n "${AGENT_SMITH_SESSION_ID:-}" ]; then
+		printf '%s' "${1:-${AGENT_SMITH_SESSION_ID:-}}"
+		return
 	fi
+	case "$(metrics_tool_name)" in
+	claude) printf '%s' "${CLAUDE_SESSION_ID:-}" ;;
+	gemini) printf '%s' "${GEMINI_SESSION_ID:-}" ;;
+	codex) printf '%s' "${CODEX_SESSION_ID:-}" ;;
+	opencode) printf '%s' "${OPENCODE_SESSION_ID:-}" ;;
+	pi) printf '%s' "${PI_SESSION_ID:-}" ;;
+	grok) printf '%s' "${GROK_SESSION_ID:-}" ;;
+	esac
+}
 
-	for env_session_id in \
-		"${AGENT_SMITH_SESSION_ID:-}" \
-		"${CLAUDE_SESSION_ID:-}" \
-		"${GEMINI_SESSION_ID:-}" \
-		"${CODEX_SESSION_ID:-}" \
-		"${OPENCODE_SESSION_ID:-}" \
-		"${PI_SESSION_ID:-}" \
-		"${GROK_SESSION_ID:-}"; do
-		if [ -n "$env_session_id" ]; then
-			METRICS_SESSION_ID=$(derive_session_id "$env_session_id")
-			export METRICS_SESSION_ID
-			return 0
-		fi
-	done
-
-	load_active_session_id
+restore_metrics_session_id() {
+	local session_hint
+	session_hint=$(metrics_session_hint "${1:-}")
+	if [ -z "$session_hint" ]; then
+		load_active_session_id
+		return
+	fi
+	METRICS_SESSION_ID=$(derive_session_id "$session_hint")
+	export METRICS_SESSION_ID
 }
 
 normalize_hook_tool_name() {
@@ -611,6 +610,14 @@ metrics_on_subagent_stop() {
 	emit_metric "$(metrics_tool_name)" "subagent_stop" "${metadata_json}"
 }
 
+# Preserve the original Claude and legacy filenames.
+metrics_cost_key() {
+	case "$2" in
+	"" | claude) printf '%s' "$1" ;;
+	*) printf '%s_%s' "$2" "$1" ;;
+	esac
+}
+
 # Call from: hooks/session-stop.sh (per-turn, writes a durable cost snapshot)
 # Args: <transcript_path>
 # Writes a session-scoped snapshot file so rollup has cost data even if
@@ -627,8 +634,10 @@ snapshot_session_cost() {
 	[ -n "${METRICS_SESSION_ID:-}" ] || return 0
 
 	_ensure_metrics_dir
-	local snapshot="${METRICS_DIR}/.cost_snapshot_${METRICS_SESSION_ID}"
-	local cursor_file="${METRICS_DIR}/.cost_cursor_${METRICS_SESSION_ID}"
+	local cost_key
+	cost_key=$(metrics_cost_key "$METRICS_SESSION_ID" "$(metrics_tool_name)")
+	local snapshot="${METRICS_DIR}/.cost_snapshot_${cost_key}"
+	local cursor_file="${METRICS_DIR}/.cost_cursor_${cost_key}"
 
 	# Read previous cursor (lines + byte size already processed) and snapshot totals.
 	# Cursor format: <line_count>\t<byte_size>

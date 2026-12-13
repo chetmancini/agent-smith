@@ -202,7 +202,7 @@ function upsertTomlValue(text: string, header: string, key: string, value: strin
 function ensureCodexConfig(paths: CodexInstallPaths): boolean {
   ensureDirectory(dirname(paths.codexConfigPath));
   const original = existsSync(paths.codexConfigPath) ? readFileSync(paths.codexConfigPath, "utf8") : "";
-  let next = upsertTomlValue(original, "[features]", "codex_hooks", "true");
+  let next = upsertTomlValue(original, "[features]", "hooks", "true");
   next = upsertTomlValue(next, `[projects.${serializeTomlString(paths.repoRoot)}]`, "trust_level", '"trusted"');
 
   if (next === original) {
@@ -379,11 +379,13 @@ export function installCodexPlugin(
   const manualSteps = codexPluginInstalledInCache(options.env)
     ? [
         "Restart Codex so the updated marketplace and config are reloaded.",
+        "Review the Agent Smith plugin hooks in /hooks before using them.",
         "Run `agent-smith doctor` to verify the Codex checks.",
       ]
     : [
         "Restart Codex so the new marketplace is discovered.",
         "Open the Plugin Directory, choose your personal marketplace, and install Agent Smith.",
+        "Review the Agent Smith plugin hooks in /hooks before using them.",
         "Run `agent-smith doctor` after install to verify the Codex checks.",
       ];
 

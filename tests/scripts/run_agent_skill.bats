@@ -67,7 +67,7 @@ EOF
 	[[ "$output" == *"25 sessions"* ]]
 }
 
-@test "run-agent-skill dispatches OpenCode via opencode run with dir" {
+@test "run-agent-skill dispatches OpenCode via opencode run from the plugin directory" {
 	local fakebin
 	fakebin="$TEST_TMPDIR/fakebin"
 	create_fake_agent "$fakebin" fake-opencode
@@ -76,7 +76,7 @@ EOF
 		bash "$PROJECT_ROOT/scripts/run-agent-skill.sh" validate-schemas --tool opencode
 
 	[ "$status" -eq 0 ]
-	[[ "$output" == run\ --dir\ "$PROJECT_ROOT"* ]]
+	[[ "$output" == run\ Use* ]]
 	[[ "$output" == *"validate the current opencode configuration files only"* ]]
 }
 

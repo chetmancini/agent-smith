@@ -162,7 +162,7 @@ describe("doctor", () => {
       join(home, ".codex", "config.toml"),
       `
 [features]
-codex_hooks = true
+hooks = true
 
 [projects."${resolve(repoRoot)}"]
 trust_level = "trusted"
@@ -309,6 +309,7 @@ trust_level = "trusted"
       `
 [features]
 memories = true
+hooks = false
 
 [projects."${resolve(repoRoot)}"]
 trust_level = "trusted"

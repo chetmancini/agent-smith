@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,8 +127,9 @@ async function runLoopCli(repoRoot: string, runAgent: AgentRunner, iterations = 
     },
   );
 
-  expect(exitCode).toBe(0);
-  return JSON.parse(getStdout()) as ImprovementLoopReport;
+  const report = JSON.parse(getStdout()) as ImprovementLoopReport;
+  expect(exitCode).toBe(report.stopReason === "blocked" ? 1 : 0);
+  return report;
 }
 
 function makeRecommendation(repoRoot: string, id: string, targetFile: string): ImprovementRecommendation {
@@ -443,6 +444,7 @@ describe("loop", () => {
 
     expect(firstPayload.stopReason).toBe("completed");
 
+    writeFileSync(join(repoRoot, "AGENTS.md"), "# Agent instructions\n");
     let secondAnalysisCalls = 0;
     const secondPayload = await runLoopCli(
       repoRoot,
@@ -1076,7 +1078,7 @@ describe("loop", () => {
     expect(evaluationCalled).toBe(false);
   });
 
-  test("loop preserves failed validation entries and ignores malformed ones", async () => {
+  test("failed validation blocks resolution and ignores malformed entries", async () => {
     const payload = await runLoopCli(repoRoot, ({ prompt }) => {
       if (prompt.includes("You are Agent Smith's reasoning engine.")) {
         return {
@@ -1159,7 +1161,9 @@ describe("loop", () => {
       };
     });
 
-    expect(payload.stopReason).toBe("completed");
+    expect(payload.stopReason).toBe("blocked");
+    expect(payload.completedRecommendationIds).toEqual([]);
+    expect(readHistoryRow()?.last_state).toBe("blocked");
     expect(payload.iterations).toHaveLength(1);
     expect(payload.iterations[0]?.apply.validation).toEqual([
       {
@@ -1341,5 +1345,40 @@ describe("loop", () => {
       "tighten-readme-loop-guidance",
       "tighten-readme-loop-guidance",
     ]);
+  });
+
+  test("keeps structural and out-of-tree actions for review and detects a falsely claimed edit", async () => {
+    const recommendation = makeRecommendation(repoRoot, "wording", "README.md");
+    const action = recommendation.actions[0];
+    recommendation.actions.push(
+      { ...action, description: "outside", targetFiles: ["../outside.md"] },
+      { ...action, description: "configuration", type: "config_change", targetFiles: [".codex/config.toml"] },
+      { ...action, description: "requires consent", safeToAutoApply: false },
+      { ...action, description: "escaped", targetFiles: ["linked/settings.md"] },
+    );
+    symlinkSync(home, join(repoRoot, "linked"));
+    const result = await runLoopCli(repoRoot, ({ prompt, phase }) => {
+      if (phase === "analysis")
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ summary: "review", recommendations: [recommendation] }),
+          stderr: "",
+        };
+      expect(phase).toBe("apply");
+      expect(prompt).not.toContain("outside.md");
+      expect(prompt).not.toContain("config.toml");
+      expect(prompt).not.toContain("requires consent");
+      expect(prompt).not.toContain("linked/settings.md");
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ summary: "claimed edit", changedFiles: ["README.md"], followUps: ["inspect"] }),
+        stderr: "",
+      };
+    });
+    expect(result.stopReason).toBe("no_changes_applied");
+    expect(result.noChange?.followUps).toEqual(["inspect"]);
+    expect(result.review[0]?.actions).toHaveLength(4);
+    expect(result.review[0]?.actions.every((action) => !action.safeToAutoApply)).toBe(true);
+    expect(result.completedRecommendationIds).toEqual([]);
   });
 });

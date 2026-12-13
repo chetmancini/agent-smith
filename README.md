@@ -18,6 +18,29 @@ Agent Smith:
 - Generates agent-backed analysis reports by agent or project
 - Helps apply safe config improvements and surfaces larger changes for review
 
+## Improvement loop
+
+From this checkout, run `make deps` once. Start with a local report or a review before requesting edits.
+
+```bash
+bun run ./agent-smith-app/src/cli.ts report
+make improve TOOL=all
+make loop TOOL=codex SESSIONS=25 APP_ARGS='--repo-root /path/to/site --project site --iterations 2'
+```
+
+- `report` summarizes local telemetry without calling a model.
+- `improve` asks the selected CLI to review telemetry and schema checks. It requests recommendations only.
+- `loop` analyzes, applies one eligible recommendation, and evaluates the result. It runs up to three iterations per host. Use `make improve` or its alias `make agent-loop` for a review without edits.
+- Set `TOOL` to `claude`, `gemini`, `codex`, `opencode`, `pi`, or `grok`. For `improve` and `loop`, `TOOL=all` runs installed CLIs sequentially with separate evidence and history. Each CLI may incur usage charges. Empty histories skip model calls.
+
+The target directory defaults to the working directory. Use `--repo-root PATH` to choose where agents inspect local config and make edits. The independent `--project NAME` filter selects telemetry by directory basename. Without it, evidence covers the host's most recent 50 sessions across projects. `SESSIONS` changes this window and `--limit` controls the number of examples.
+
+The default loop selects only Markdown prompt or workflow edits marked safe with explicit targets inside the repository. It lists other proposals for review. `--include-unsafe` opts into additional local edits. Agent Smith checks target contents before and after applying changes and stops on reported validation failures. A blocked loop exits with a nonzero status and stops subsequent agents. The host CLI still controls filesystem access. Review your working tree after each run.
+
+The selected model receives examples such as commands, errors and prompt snippets, plus config paths, key names and validation status. Config values are omitted unless you pass `--include-settings`, which masks common secret-bearing keys. Review sensitive telemetry before using an agent-backed command.
+
+For a simulated run with isolated data and no model calls, run `make demo APP_ARGS='--no-watch'`.
+
 ## Installation
 
 ### Prerequisites
@@ -54,9 +77,9 @@ Then:
 2. Open the Plugin Directory.
 3. Choose your personal marketplace.
 4. Install `Agent Smith`.
-5. Run `make app-doctor`.
+5. Review the plugin hooks using `/hooks`, then run `make app-doctor`.
 
-The installer enables `features.codex_hooks = true`, links the plugin into `~/.codex/plugins/agent-smith`, and configures the personal marketplace entry. The checkout still needs to stay trusted so Codex can load the repo-local [`.codex/hooks.json`](.codex/hooks.json).
+The installer enables `features.hooks = true`, links the plugin into `~/.codex/plugins/agent-smith`, and configures the personal marketplace entry. The plugin and checkout share [`.codex/hooks.json`](.codex/hooks.json). When working in this checkout, enable only one copy to avoid duplicate events. [Codex requires review](https://developers.openai.com/codex/hooks) when a hook or bundled script changes.
 
 ### Gemini CLI
 
@@ -166,11 +189,11 @@ The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for
 | Permission grants |  |  |  | ✓ |  |  |
 | Session errors |  |  |  | ✓ |  | ✓ (Stop) |
 | File-edited telemetry |  |  |  | ✓ |  | ✓ (PostToolUse) |
-| Context compression | ✓ | ✓ |  | ✓ | ✓ | ✓ (PreCompact) |
+| Context compression | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (PreCompact) |
 | Edit-triggered test-loop detection | ✓ | ✓ |  | ✓ | ✓ | ✓ |
-| Subagent lifecycle | ✓ | ✓ |  | ✓ |  | ✓ |
+| Subagent lifecycle | ✓ | ✓ | ✓ | ✓ |  | ✓ |
 
-As of April 22, 2026, Codex still exposes a narrower hook surface than Claude Code. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories; Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split because that reason is not exposed by Pi's extension events. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
+The Codex hooks capture session and subagent lifecycle, compaction, vague prompts and Bash failures. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories; Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split because that reason is not exposed by Pi's extension events. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
 
 ## Using Agent Smith
 
@@ -196,7 +219,7 @@ make agent-upgrade-settings TOOL=codex
 make app-doctor
 ```
 
-The standalone TypeScript CLI is the migration path for the shared runtime:
+The standalone TypeScript CLI also runs directly from a checkout.
 
 ```bash
 bun run ./agent-smith-app/src/cli.ts doctor
@@ -245,8 +268,8 @@ bun run ./agent-smith-app/src/cli.ts install-grok
 ```
 
 - Collect: hooks or plugins emit structured events into `~/.config/agent-smith/events.jsonl`.
-- Roll up: the event stream is ingested into `~/.config/agent-smith/rollup.db`.
-- Analyze: Agent Smith generates a raw local report or an agent-backed report in `~/.config/agent-smith/reports/`.
+- Roll up events into `~/.config/agent-smith/rollup.db`. Shell and CLI rollups share the same cursor. The shell command also drains complete batches and calculates transcript costs. Existing databases migrate on first use.
+- The shell analyzer saves reports under `~/.config/agent-smith/reports/`. The CLI prints text or JSON and stores loop history in SQLite.
 - Apply: safe changes can be applied automatically; larger configuration or workflow changes stay reviewable.
 
 The default CLI path produces a local raw report. The slash command `/agent-smith:analyze` defaults to the smarter agent-backed path. Automatic analysis is disabled by default.
@@ -371,9 +394,9 @@ make agent-analyze TOOL=claude
 make agent-analyze TOOL=gemini
 make agent-validate-schemas TOOL=codex
 make agent-upgrade-settings TOOL=codex
-make agent-loop TOOL=opencode        # validate-schemas then analyze-config
+make agent-loop TOOL=opencode        # review schema and telemetry
 make agent-analyze TOOL=grok
-make agent-loop TOOL=grok
+make improve TOOL=grok
 
 # Override session window
 make agent-analyze TOOL=codex SESSIONS=100

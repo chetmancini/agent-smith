@@ -34,7 +34,7 @@ fi
 
 # Run rollup first to ensure DB is current
 if [ -f "${PLUGIN_ROOT}/scripts/metrics-rollup.sh" ]; then
-	bash "${PLUGIN_ROOT}/scripts/metrics-rollup.sh" 2>/dev/null || true
+	bash "${PLUGIN_ROOT}/scripts/metrics-rollup.sh" >/dev/null 2>&1 || exit 0
 fi
 
 if [ ! -f "$METRICS_DB" ]; then

@@ -8,6 +8,7 @@ export interface ReportFilters {
   tool?: string;
   project?: string;
   limit?: number;
+  sessions?: number;
 }
 
 export interface ToolSummary {
@@ -117,21 +118,10 @@ interface SessionHealthRow {
 const failureEventTypesSql = "('tool_failure', 'command_failure', 'session_error', 'stop_failure')";
 
 function openDatabase(paths: AgentSmithPaths): Database {
-  return new Database(paths.dbFile, { create: true, readonly: true });
+  return new Database(paths.dbFile, { readonly: true });
 }
 
-function buildWhere(filters: ReportFilters): {
-  where: string;
-  params: string[];
-};
-function buildWhere(
-  filters: ReportFilters,
-  fieldPrefix: string,
-): {
-  where: string;
-  params: string[];
-};
-function buildWhere(
+export function buildWhere(
   filters: ReportFilters,
   fieldPrefix = "",
 ): {
@@ -149,6 +139,15 @@ function buildWhere(
   if (filters.project) {
     clauses.push(`${fieldPrefix}project = ?`);
     params.push(filters.project);
+  }
+
+  if (filters.sessions !== undefined) {
+    const scope = buildWhere({ tool: filters.tool, project: filters.project });
+    clauses.push(`(${fieldPrefix}tool, ${fieldPrefix}session_id) IN (
+      SELECT tool, session_id FROM events ${scope.where}
+      GROUP BY tool, session_id ORDER BY MAX(ts) DESC, MAX(id) DESC LIMIT ?
+    )`);
+    params.push(...scope.params, String(filters.sessions));
   }
 
   return {
@@ -179,17 +178,17 @@ function buildScopedSessionAggregate(filters: ReportFilters): {
   return {
     sql: `
       SELECT
-        e.session_id AS sessionId,
+        e.tool, e.session_id AS sessionId,
         MIN(e.project) AS project,
         COUNT(*) AS eventCount,
         COALESCE(SUM(CASE WHEN e.event_type IN ${failureEventTypesSql} THEN 1 ELSE 0 END), 0) AS failureCount,
-        COALESCE(SUM(CASE WHEN e.event_type = 'permission_denied' THEN 1 ELSE 0 END), 0) AS denialCount,
+        COALESCE(SUM(CASE WHEN e.event_type IN ('permission_denied', 'permission_auto_denied') THEN 1 ELSE 0 END), 0) AS denialCount,
         COALESCE(SUM(CASE WHEN e.event_type = 'clarifying_question' THEN 1 ELSE 0 END), 0) AS clarificationCount,
         COALESCE(SUM(CASE WHEN e.event_type = 'test_failure_loop' THEN 1 ELSE 0 END), 0) AS testLoopCount,
         COALESCE(SUM(CASE WHEN e.event_type = 'context_compression' THEN 1 ELSE 0 END), 0) AS compressionCount
       FROM events e
       ${where}
-      GROUP BY e.session_id
+      GROUP BY e.tool, e.session_id
     `,
     params,
   };
@@ -203,7 +202,10 @@ function buildSessionEventClause(
   clause: string;
   params: string[];
 } {
-  const clauses = [`${eventAlias}.session_id = ${sessionAlias}.session_id`];
+  const clauses = [
+    `${eventAlias}.tool = ${sessionAlias}.tool`,
+    `${eventAlias}.session_id = ${sessionAlias}.session_id`,
+  ];
   const params: string[] = [];
 
   if (filters.tool) {
@@ -234,7 +236,7 @@ function queryTotalSessions(db: Database, filters: ReportFilters): number {
   const { where, params } = buildWhere(filters);
   return (
     (
-      db.query(`SELECT COUNT(DISTINCT session_id) AS count FROM events ${where}`).get(...params) as {
+      db.query(`SELECT COUNT(DISTINCT json_array(tool, session_id)) AS count FROM events ${where}`).get(...params) as {
         count: number;
       } | null
     )?.count ?? 0
@@ -268,7 +270,7 @@ function queryHealth(db: Database, filters: ReportFilters): SessionHealthRow {
               COALESCE(
                 SUM(
                   CASE
-                    WHEN failure_count > 0 OR denial_count > 0 OR test_loop_count > 0 OR compression_count > 0
+                    WHEN failure_count > 0 OR denial_count + auto_denial_count > 0 OR test_loop_count > 0 OR compression_count > 0
                     THEN 1
                     ELSE 0
                   END
@@ -277,8 +279,8 @@ function queryHealth(db: Database, filters: ReportFilters): SessionHealthRow {
               ) AS attentionSessions,
               COALESCE(SUM(CASE WHEN failure_count > 0 THEN 1 ELSE 0 END), 0) AS failureSessions,
               COALESCE(SUM(failure_count), 0) AS failureEvents,
-              COALESCE(SUM(CASE WHEN denial_count > 0 THEN 1 ELSE 0 END), 0) AS denialSessions,
-              COALESCE(SUM(denial_count), 0) AS denialEvents,
+              COALESCE(SUM(CASE WHEN denial_count + auto_denial_count > 0 THEN 1 ELSE 0 END), 0) AS denialSessions,
+              COALESCE(SUM(denial_count + auto_denial_count), 0) AS denialEvents,
               COALESCE(SUM(CASE WHEN clarification_count > 0 THEN 1 ELSE 0 END), 0) AS clarificationSessions,
               COALESCE(SUM(clarification_count), 0) AS clarificationEvents,
               COALESCE(SUM(CASE WHEN test_loop_count > 0 THEN 1 ELSE 0 END), 0) AS testLoopSessions,
@@ -325,7 +327,7 @@ function queryHealth(db: Database, filters: ReportFilters): SessionHealthRow {
             COALESCE(SUM(CASE WHEN scoped.compressionCount > 0 THEN 1 ELSE 0 END), 0) AS compressionSessions,
             COALESCE(SUM(scoped.compressionCount), 0) AS compressionEvents
           FROM scoped
-          JOIN sessions s ON s.session_id = scoped.sessionId
+          JOIN sessions s ON s.tool = scoped.tool AND s.session_id = scoped.sessionId
         `,
       )
       .get(...params) as SessionHealthRow | null) ?? emptyHealth
@@ -390,7 +392,7 @@ function querySessionRows(
                 )
               ) AS lastSnippet
             FROM scoped
-            JOIN sessions s ON s.session_id = scoped.sessionId
+            JOIN sessions s ON s.tool = scoped.tool AND s.session_id = scoped.sessionId
           ) session_rows
           ${finalWhere("", extraClauses)}
           ORDER BY ${orderBy}
@@ -415,7 +417,7 @@ function querySessionRows(
               s.stop_reason AS stopReason,
               s.event_count AS eventCount,
               s.failure_count AS failureCount,
-              s.denial_count AS denialCount,
+              s.denial_count + s.auto_denial_count AS denialCount,
               s.clarification_count AS clarificationCount,
               s.test_loop_count AS testLoopCount,
               s.compression_count AS compressionCount,
@@ -423,7 +425,7 @@ function querySessionRows(
                 (
                   SELECT e.snippet
                   FROM events e
-                  WHERE e.session_id = s.session_id
+                  WHERE e.tool = s.tool AND e.session_id = s.session_id
                     AND e.snippet IS NOT NULL
                     AND e.event_type <> 'session_stop'
                   ORDER BY e.ts DESC, e.id DESC
@@ -432,7 +434,7 @@ function querySessionRows(
                 (
                   SELECT e.snippet
                   FROM events e
-                  WHERE e.session_id = s.session_id
+                  WHERE e.tool = s.tool AND e.session_id = s.session_id
                     AND e.snippet IS NOT NULL
                   ORDER BY e.ts DESC, e.id DESC
                   LIMIT 1
@@ -476,7 +478,7 @@ function queryStopReasons(db: Database, filters: ReportFilters, limit: number): 
       WITH scoped AS (${sql})
       SELECT s.stop_reason AS stopReason, COUNT(*) AS sessions
       FROM scoped
-      JOIN sessions s ON s.session_id = scoped.sessionId
+      JOIN sessions s ON s.tool = scoped.tool AND s.session_id = scoped.sessionId
       WHERE s.stop_reason IS NOT NULL
       GROUP BY s.stop_reason
       ORDER BY sessions DESC, s.stop_reason ASC
@@ -632,7 +634,7 @@ export function generateReport(paths = resolvePaths(), filters: ReportFilters = 
         SELECT
           COALESCE(snippet, event_type) AS snippet,
           COUNT(*) AS count,
-          COUNT(DISTINCT session_id) AS sessions
+          COUNT(DISTINCT json_array(tool, session_id)) AS sessions
         FROM events
         ${finalWhere(where, ["event_type IN ('tool_failure', 'command_failure', 'session_error', 'stop_failure')"])}
         GROUP BY COALESCE(snippet, event_type)
@@ -643,7 +645,7 @@ export function generateReport(paths = resolvePaths(), filters: ReportFilters = 
 
     const tools = db
       .query(`
-        SELECT tool, COUNT(*) AS events, COUNT(DISTINCT session_id) AS sessions
+        SELECT tool, COUNT(*) AS events, COUNT(DISTINCT json_array(tool, session_id)) AS sessions
         FROM events
         ${where}
         GROUP BY tool
@@ -653,7 +655,7 @@ export function generateReport(paths = resolvePaths(), filters: ReportFilters = 
 
     const eventTypes = db
       .query(`
-        SELECT event_type AS eventType, COUNT(*) AS count, COUNT(DISTINCT session_id) AS sessions
+        SELECT event_type AS eventType, COUNT(*) AS count, COUNT(DISTINCT json_array(tool, session_id)) AS sessions
         FROM events
         ${where}
         GROUP BY event_type
@@ -668,7 +670,7 @@ export function generateReport(paths = resolvePaths(), filters: ReportFilters = 
 
     const projects = db
       .query(`
-        SELECT project, COUNT(*) AS events, COUNT(DISTINCT session_id) AS sessions
+        SELECT project, COUNT(*) AS events, COUNT(DISTINCT json_array(tool, session_id)) AS sessions
         FROM events
         ${projectWhere}
         GROUP BY project
