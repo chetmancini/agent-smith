@@ -4,6 +4,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import type { AgentRunner } from "./agent-runner";
 import { repoRootFromHere } from "./agent-hosts";
+import { collectDashboard } from "./dashboard/data";
+import { renderHtml } from "./dashboard/html";
 import { createEvent } from "./events";
 import { generateImprovementReport, type ImprovementReport, renderImprovementReport } from "./recommendations";
 import { ensureMetricsLayout, resolvePaths, type AgentSmithPaths } from "./paths";
@@ -21,6 +23,7 @@ export interface FullLoopDemoOptions {
 }
 
 export interface FullLoopDemoArtifacts {
+  dashboard: string;
   initialReport: string;
   improveReport: string;
   loopReport: string;
@@ -567,6 +570,7 @@ function writeReportArtifacts(
   },
 ): FullLoopDemoArtifacts {
   const artifacts: FullLoopDemoArtifacts = {
+    dashboard: join(sandbox.paths.reportsDir, "dashboard.html"),
     initialReport: join(sandbox.paths.reportsDir, "demo-initial-report.txt"),
     improveReport: join(sandbox.paths.reportsDir, "demo-improve-report.txt"),
     loopReport: join(sandbox.paths.reportsDir, "demo-loop-report.txt"),
@@ -575,6 +579,7 @@ function writeReportArtifacts(
     workingLog: demoWorkingLogPath(sandbox.paths),
   };
 
+  writeFileSync(artifacts.dashboard, renderHtml(collectDashboard(sandbox.paths)), { mode: 0o600 });
   writeFileSync(artifacts.initialReport, renderTextReport(reports.initialReport, theme));
   writeFileSync(artifacts.improveReport, renderImprovementReport(reports.improvementReport, theme));
   writeFileSync(artifacts.loopReport, renderLoopReport(reports.loopReport, theme));
@@ -874,6 +879,7 @@ export function renderFullLoopDemo(result: FullLoopDemoResult): string {
     `  Files changed: ${changedFiles}`,
     "",
     `${theme.bold(theme.info("Artifacts"))}`,
+    `  dashboard: ${result.artifacts.dashboard}`,
     `  initial report: ${result.artifacts.initialReport}`,
     `  improve report: ${result.artifacts.improveReport}`,
     `  loop report: ${result.artifacts.loopReport}`,

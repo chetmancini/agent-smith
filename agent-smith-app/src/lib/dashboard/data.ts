@@ -1,0 +1,150 @@
+import { Database } from "bun:sqlite";
+import { basename } from "node:path";
+import { resolvePaths } from "../paths";
+import { buildWhere } from "../report";
+import { rollupEvents } from "../rollup";
+import { type Activity, type Entry, type Fix, type Issue, type Scope, type Snapshot, summarize } from "./model";
+
+interface EventRow extends Entry {
+  id: number;
+  kind: string;
+  operation: string | null;
+  invocation: string | null;
+  detail: string | null;
+}
+
+const categories = new Map([
+  ["tool_failure", "Tool failure"],
+  ["command_failure", "Command failure"],
+  ["session_error", "Session error"],
+  ["stop_failure", "Stop failure"],
+  ["test_failure_loop", "Test loop"],
+  ["permission_denied", "Permission denied"],
+  ["permission_auto_denied", "Auto-denial"],
+]);
+
+function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_attempts'").get()) return [];
+  const rows = db
+    .query(`
+    SELECT tool, repo_root AS root, recorded_at AS at, state, title,
+      CASE WHEN json_valid(changed_files_json) THEN json_array_length(changed_files_json) ELSE 0 END AS files,
+      CASE WHEN ? THEN COALESCE(evaluation_summary,apply_summary) END AS summary
+    FROM recommendation_attempts ORDER BY recorded_at DESC, id DESC
+  `)
+    .all(Number(details)) as (Omit<Fix, "project"> & { root: string; summary: string | null })[];
+  return rows.flatMap(({ root, summary, ...fix }) => {
+    const project = basename(root);
+    if ((scope.tool && fix.tool !== scope.tool) || (scope.project && scope.project !== project)) return [];
+    return [{ ...fix, project, detail: summary?.slice(0, 320) }];
+  });
+}
+
+function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
+  const { where, params } = buildWhere(scope, "e.");
+  const rows = db
+    .query(`
+    SELECT s.id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
+      CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_name') END AS operation,
+      CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_use_id') END AS invocation,
+      CASE WHEN ? AND json_valid(e.metadata) THEN COALESCE(json_extract(e.metadata,'$.error'),
+        json_extract(e.metadata,'$.stderr_snippet'),e.snippet) END AS detail
+    FROM events e JOIN sessions s ON s.tool=e.tool AND s.session_id=e.session_id
+    ${where} ORDER BY e.ts, e.id
+  `)
+    .iterate(Number(details), ...params) as Iterable<EventRow>;
+  const first = new Map<number, Activity>();
+  const activity = new Map<string, Activity>();
+  const issues: Issue[] = [];
+  const failures = new Set<string>();
+  for (const row of rows) {
+    const { tool, project, at, kind } = row;
+    if (kind === "demo_note" || kind === "analysis_run") continue;
+    const id = first.get(row.id)?.id ?? first.size + 1;
+    const key = JSON.stringify([id, project, at.slice(0, 10)]);
+    let item = activity.get(key);
+    if (!item) {
+      item = {
+        tool,
+        project,
+        at,
+        id,
+        events: 0,
+        calls: 0,
+        issues: 0,
+        subagents: 0,
+        clarifications: 0,
+        compressions: 0,
+        tools: Object.create(null),
+      };
+      activity.set(key, item);
+      if (!first.has(row.id)) first.set(row.id, item);
+    }
+    item.at = at;
+    item.events++;
+    const operation = typeof row.operation === "string" ? row.operation.trim().slice(0, 80) : "";
+    if (kind === "tool_attempt") {
+      item.calls++;
+      const label = operation || "Unknown tool";
+      item.tools[label] = (item.tools[label] ?? 0) + 1;
+    }
+    if (kind === "subagent_start") item.subagents++;
+    if (kind === "context_compression") item.compressions++;
+    if (kind === "clarifying_question") item.clarifications++;
+    const category = categories.get(kind);
+    if (!category) continue;
+    // A failed shell call can produce both command_failure and tool_failure.
+    if (row.invocation && (kind === "tool_failure" || kind === "command_failure")) {
+      const failure = JSON.stringify([id, project, row.invocation]);
+      if (failures.has(failure)) continue;
+      failures.add(failure);
+    }
+    item.issues++;
+    issues.push({
+      tool,
+      project,
+      id,
+      at,
+      kind: category,
+      operation: operation || category,
+      detail: typeof row.detail === "string" ? row.detail.slice(0, 320) : undefined,
+    });
+  }
+  // Costs are session totals. Only count single-project sessions and attach the total
+  // to their first activity day so shorter windows omit partial sessions.
+  const usage = db
+    .query(`
+    SELECT s.id, COALESCE(s.input_tokens,0) AS input, COALESCE(s.output_tokens,0) AS output,
+           COALESCE(s.estimated_cost_usd,0) AS cost
+    FROM sessions s
+    WHERE (s.assistant_turns > 0 OR s.input_tokens > 0 OR s.output_tokens > 0 OR s.estimated_cost_usd > 0)
+      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.tool=s.tool AND e.session_id=s.session_id
+                      AND e.project IS NOT s.project)
+  `)
+    .iterate() as Iterable<{ id: number } & NonNullable<Activity["usage"]>>;
+  for (const { id, ...totals } of usage) {
+    const item = first.get(id);
+    if (item) item.usage = totals;
+  }
+  const snapshot: Snapshot = {
+    scope,
+    generatedAt: new Date().toISOString(),
+    activity: [...activity.values()],
+    issues: issues.reverse(),
+    fixes: attempts(db, scope, details),
+  };
+  // CLI restrictions remove excluded data from the exported file, including its embedded JSON.
+  if (!scope.days) return snapshot;
+  const window = summarize(snapshot, scope);
+  return { ...snapshot, activity: window.activity, issues: window.issues, fixes: window.fixes };
+}
+
+export function collectDashboard(paths = resolvePaths(), scope: Scope = {}, details = false): Snapshot {
+  rollupEvents(paths);
+  const db = new Database(paths.dbFile, { readonly: true });
+  try {
+    return db.transaction(() => readSnapshot(db, scope, details))();
+  } finally {
+    db.close();
+  }
+}

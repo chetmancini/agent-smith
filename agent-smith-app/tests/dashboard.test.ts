@@ -1,0 +1,172 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli";
+import { collectDashboard } from "../src/lib/dashboard/data";
+import { renderHtml } from "../src/lib/dashboard/html";
+import { summarize } from "../src/lib/dashboard/model";
+import { createEvent } from "../src/lib/events";
+import { resolvePaths } from "../src/lib/paths";
+import { recordRecommendationOutcome } from "../src/lib/recommendation-history";
+import { appendEvent } from "../src/lib/store";
+
+describe("dashboard", () => {
+  let root: string;
+  const previous = process.env.METRICS_DIR;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "smith-dashboard-"));
+    process.env.METRICS_DIR = root;
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.METRICS_DIR;
+    else process.env.METRICS_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const emit = (eventType: string, tool = "claude", day = "01", metadata: Record<string, unknown> = {}) =>
+    appendEvent(
+      resolvePaths(),
+      createEvent({ tool, eventType, sessionId: "sensitive-session", timestamp: `2026-05-${day}T19:00:00Z`, metadata }),
+    );
+  async function cli(...args: string[]) {
+    let stdout = "";
+    await runCli(args, {
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: (text) => {
+        throw new Error(text);
+      },
+      readStdin: async () => "",
+      isTTY: false,
+    });
+    return stdout;
+  }
+  test("deduplicates a failed invocation within its own project and agent, preserving events and session totals", () => {
+    for (const tool of ["claude", "codex"]) {
+      emit("session_start", tool, "01", { cwd: "/home/work/site" });
+      emit("tool_attempt", tool, "01", { tool_name: "Bash" });
+      emit("tool_failure", tool, "01", { tool_name: "Bash", tool_use_id: "call" });
+      emit("command_failure", tool, "01", { tool_use_id: "call" });
+    }
+    emit("permission_auto_denied", "claude", "02");
+    emit("test_failure_loop", "claude", "03", { cwd: "/work/docs" });
+    emit("context_compression", "claude", "03");
+    emit("subagent_start", "claude", "03");
+    emit("clarifying_question", "claude", "03");
+    const data = collectDashboard();
+    const all = summarize(data);
+    expect(all.sessions).toHaveLength(2);
+    expect(all.issues).toHaveLength(4);
+    expect(all.events).toBe(13);
+    expect(all.tools).toEqual([["Bash", 2]]);
+    expect(all.affected).toBe(2);
+    expect(all.mostAffected?.name).toBe("site");
+    expect(all.subagents).toBe(1);
+    expect(all.compressions).toBe(1);
+    expect(all.clarifications).toBe(1);
+    expect(all.buckets.map((b) => b.sessions)).toEqual([2, 1, 1]);
+    const selection = { tool: "claude", project: "site" };
+    expect(summarize(data, selection).issues).toHaveLength(2);
+    expect(summarize(collectDashboard(resolvePaths(), selection)).issues).toHaveLength(2);
+    expect(summarize(collectDashboard()).events).toBe(all.events);
+  });
+  test("uses a fixed UTC window, includes quiet days and removes older rows before embedding", () => {
+    emit("command_failure", "claude", "01", { cwd: "/project/older" });
+    emit("command_failure", "claude", "09", { cwd: "/project/current" });
+    emit("session_start", "codex", "11");
+    const data = collectDashboard(resolvePaths(), { days: 3 });
+    const result = summarize(data);
+    expect(result.from).toBe("2026-05-09");
+    expect(result.end).toBe("2026-05-11");
+    expect(result.buckets.map((b) => b.issues)).toEqual([1, 0, 0]);
+    expect(summarize(data, { tool: "claude", days: 1 }).sessions).toHaveLength(0);
+    expect(renderHtml(data)).not.toContain('"older"');
+    expect(summarize(collectDashboard(resolvePaths(), { days: 3650 })).buckets.length).toBeLessThan(60);
+  });
+  test("limits usage to sessions entirely in scope with recorded totals", () => {
+    emit("session_start", "claude", "01", { cwd: "/work/site" });
+    emit("session_stop", "claude", "02");
+    emit("session_start", "codex", "02", { cwd: "/work/site" });
+    collectDashboard();
+    const db = new Database(resolvePaths().dbFile);
+    db.exec("UPDATE sessions SET input_tokens=10,output_tokens=15,estimated_cost_usd=0.5 WHERE tool='claude'");
+    db.close();
+    const data = collectDashboard();
+    expect(summarize(data).usage).toEqual({ sessions: 1, input: 10, output: 15, cost: 0.5 });
+    expect(summarize(data, { days: 1 }).usage.sessions).toBe(0);
+    expect(summarize(data, { tool: "codex" }).usage.sessions).toBe(0);
+    emit("session_start", "claude", "03", { cwd: "/work/docs" });
+    expect(summarize(collectDashboard(resolvePaths(), { project: "site" })).usage.sessions).toBe(0);
+  });
+  test("counts actual loop outcomes separately even without event history", () => {
+    for (const state of ["blocked", "no_changes", "partial", "resolved"] as const) {
+      recordRecommendationOutcome({
+        paths: resolvePaths(),
+        repoRoot: "/private/location/site",
+        tool: "codex",
+        runId: state,
+        iterationIndex: 1,
+        state,
+        applySummary: "internal summary",
+        changedFiles: state === "resolved" ? ["hidden.md"] : [],
+        recommendation: {
+          id: "wording",
+          title: "Clarify steps",
+          priority: "medium",
+          category: "prompt",
+          rationale: "example",
+          evidence: [],
+          actions: [],
+        },
+      });
+    }
+    const data = collectDashboard();
+    const result = summarize(data);
+    expect(result.sessions).toHaveLength(0);
+    expect(result.fixes).toHaveLength(4);
+    expect(result.resolved).toBe(1);
+    expect(result.fixes[0]).toMatchObject({ files: 1, state: "resolved", project: "site" });
+    expect(summarize(data, { project: "elsewhere" }).fixes).toHaveLength(0);
+    expect(summarize(data, { tool: "claude" }).resolved).toBe(0);
+    expect(JSON.stringify(data)).not.toMatch(/internal summary|hidden.md|private\/location/);
+    expect(collectDashboard(resolvePaths(), {}, true).fixes[0].detail).toBe("internal summary");
+  });
+  test("exports an offline private HTML file and protects existing files and raw telemetry", async () => {
+    const path = join(root, "report.html");
+    const malicious = '</script><script>alert("injected")</script>';
+    emit("tool_failure", "custom", "01", {
+      cwd: "/private/root/site",
+      command: "private command",
+      error: "sensitive error",
+      tool_name: malicious,
+    });
+    emit("clarifying_question", "custom", "01", { prompt_snippet: "private prompt" });
+    await cli("dashboard", "--output", path);
+    const html = readFileSync(path, "utf8");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(html).toContain("Activity overview");
+    expect(html).not.toContain(malicious);
+    expect(html).not.toMatch(/sensitive-session|private command|sensitive error|private prompt|private\/root/);
+    expect(html).not.toContain("<script src=");
+    const payload = JSON.parse(html.match(/id="snapshot" type="application\/json">(.+?)<\/script>/)?.[1] ?? "");
+    expect(payload.issues[0].operation).toBe(malicious);
+    await expect(cli("dashboard", "--output", path)).rejects.toThrow("EEXIST");
+    const json = JSON.parse(await cli("dashboard", "--include-details", "--format", "json"));
+    expect(json.issues[0].detail).toBe("sensitive error");
+    expect(await cli("report", "--format", "html")).toContain("<!doctype html>");
+  });
+  test("supports empty stores, rejects invalid options and emits plain terminal text when piped", async () => {
+    expect(await cli("dashboard")).toContain("No activity");
+    await expect(cli("dashboard", "--days", "0")).rejects.toThrow("--days");
+    await expect(cli("dashboard", "--days", "2abc")).rejects.toThrow("--days");
+    await expect(cli("dashboard", "--format", "pdf")).rejects.toThrow("Unsupported");
+    emit("permission_denied", "custom", "01", { tool_name: "\u001b[31mexample" });
+    const text = await cli("dashboard");
+    expect(text).toContain("Permission denied");
+    expect(text).toContain("custom");
+    expect(text).not.toContain("\u001b");
+    expect(JSON.parse(await cli("dashboard", "--tool", "missing", "--format", "json")).sessions).toEqual([]);
+  });
+});

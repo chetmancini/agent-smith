@@ -1,0 +1,359 @@
+import type { Snapshot, Summary, summarize } from "./model";
+
+// This function runs in the browser, inside the generated file. No external resources or imports.
+export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
+  const get = (id: string) => document.getElementById(id) as HTMLElement;
+  const esc = (value: unknown) =>
+    String(value)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  const num = (n: number) => n.toLocaleString("en-US");
+  const pct = (n: number, total: number) => (total ? `${Number(((n / total) * 100).toFixed(1))}%` : "—");
+  const date = (value: string, year = false) =>
+    new Date(value).toLocaleDateString("en-US", {
+      timeZone: "UTC",
+      month: "short",
+      day: "numeric",
+      year: year ? "numeric" : undefined,
+    });
+  const time = (value: string) => `${date(value)} · ${value.slice(11, 16)}`;
+  const paths: Record<string, string> = {
+    Overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    Sessions: "M3 6h18M3 12h18M3 18h18",
+    Issues: "M12 3 1.8 21h20.4zM12 9v5m0 3v.2",
+    Fixes: "M22 11a10 10 0 1 1-6-8M8 11l4 4 9-11",
+    calls: "M8 6 2 12l6 6m8-12 6 6-6 6M14 3l-4 18",
+    activity: "M2 12h5l3-9 4 18 3-9h5",
+    calendar: "M3 5h18v16H3zM7 3v4m10-4v4M3 10h18",
+    agents: "M4 7h16v13H4zM12 7V3H9M2 12v4m20-4v4M9 12v3m6-3v3",
+    folder: "M2 5h8l2 3h10v12H2z",
+    down: "M6 9l6 6 6-6",
+    right: "M5 12h14m-6-6 6 6-6 6",
+    print: "M6 8V3h12v5M6 17H3V8h18v9h-3M6 14h12v7H6zm11-3h1",
+  };
+  const icon = (name: string, size = 16) =>
+    `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[name]}"/></svg>`;
+  const colors = ["#64e5af", "#72b5ff", "#b69afc", "#ffae74", "#f27fa7", "#6cd6e8"];
+  const names = new Map(
+    ["Claude", "OpenCode", "Codex", "Gemini", "Pi", "Grok"].map((name) => [name.toLowerCase(), name]),
+  );
+  const agent = (key: string) => esc(names.get(key) ?? key);
+  const project = (key: string | null) => esc(key ?? "Unassigned");
+  const empty = (name: string, title: string, note: string) =>
+    `<div class="empty">${icon(name, 27)}<h3>${title}</h3><p>${note}</p></div>`;
+  const tabs = ["Overview", "Issues", "Fixes", "Sessions"];
+  const entries = [...data.activity, ...data.fixes];
+  const agents = [...new Set(entries.map((item) => item.tool))].sort();
+  const projects = [...new Set(entries.flatMap((item) => (item.project ? [item.project] : [])))].sort();
+  const color = (name: string) => colors[agents.indexOf(name) % colors.length];
+  const dot = (tone: string) => `<i class="dot" style="--tone:${tone}"></i>`;
+  const label = (key: string) => `<span class="key">${dot(color(key))}${agent(key)}</span>`;
+  const link = (tab: string) =>
+    `<button class="link" data-tab="${tab}">View ${tab.toLowerCase()} ${icon("right", 14)}</button>`;
+  let tab = "Overview",
+    tool = "",
+    repo = "",
+    days = 0,
+    page = 0,
+    category = "",
+    state = "",
+    session = 0;
+  const metrics = { sessions: "Sessions", calls: "Tool calls", issues: "Issues" };
+  type Metric = keyof typeof metrics;
+  let metric: Metric = "sessions";
+  const size = 15;
+  let printing = false;
+  const range = [7, 30, 90].filter((n) => !data.scope.days || n < data.scope.days);
+  function select(key: string, name: string, title: string, options: string[], current: string) {
+    return `<label class="filter">${icon(name)}<select aria-label="${key}" id="${key}"><option value="">${title}</option>${options.map((value) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${key === "Agent" ? agent(value) : key === "Period" ? `Last ${value} days` : esc(value)}</option>`).join("")}</select>${icon("down", 14)}</label>`;
+  }
+  function spark(model: Summary, key: Metric | "resolved" | "affected") {
+    const values = model.buckets.map((b) => b[key]);
+    const max = Math.max(1, ...values);
+    if (values.length < 2) return "";
+    const pts = values.map((v, i) => [(i / (values.length - 1)) * 106, 34 - (v / max) * 30]);
+    const path = pts
+      .map(([x, y], i) => {
+        if (!i) return `M${x} ${y}`;
+        const [prev, py] = pts[i - 1];
+        const mid = (prev + x) / 2;
+        return `C${mid} ${py} ${mid} ${y} ${x} ${y}`;
+      })
+      .join(" ");
+    return `<svg class="spark" aria-hidden="true" viewBox="0 0 106 40" preserveAspectRatio="none"><defs><linearGradient id="${key}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="var(--tone)" stop-opacity=".24"/><stop offset="1" stop-color="var(--tone)" stop-opacity="0"/></linearGradient></defs><path fill="url(#${key})" d="${path}V40H0Z"/><path fill="none" stroke="var(--tone)" stroke-width="1.8" vector-effect="non-scaling-stroke" d="${path}"/></svg>`;
+  }
+  function stats(m: Summary) {
+    const count = m.sessions.length;
+    const n = m.projects.filter((p) => p.name !== null).length;
+    const stat = (
+      key: Parameters<typeof spark>[1],
+      symbol: string,
+      title: string,
+      value: number,
+      detail: string,
+      tone: string,
+    ) =>
+      `<div class="card stat" style="--tone:${tone}"><h3>${icon(symbol, 17)}${title}</h3><strong>${num(value)}</strong>${spark(m, key)}<p>${detail}</p></div>`;
+    return `<section class="stats">
+      ${stat("sessions", "activity", "Sessions", count, `${n} project${n === 1 ? "" : "s"} · ${m.agents.length} agent${m.agents.length === 1 ? "" : "s"}`, colors[0])}
+      ${stat("calls", "calls", "Tool calls", m.calls, `${num(m.events)} total events`, colors[1])}
+      ${stat("affected", "Issues", "Sessions with issues", m.affected, count ? `${pct(m.affected, count)} of sessions` : "No sessions", colors[3])}
+      ${stat("resolved", "Fixes", "Fixes resolved", m.resolved, m.fixes.length ? `${num(m.fixes.length)} attempted · ${pct(m.resolved, m.fixes.length)} resolved` : "No recorded attempts", colors[2])}
+    </section>`;
+  }
+  function trend(m: Summary) {
+    const tone = { sessions: colors[0], calls: colors[1], issues: colors[3] }[metric];
+    const values = m.buckets.map((b) => b[metric]);
+    const peak = Math.max(...values);
+    const factor = 10 ** Math.max(0, Math.floor(Math.log10(Math.max(1, peak) / 4)));
+    const tick = Math.max(1, Math.ceil(peak / (4 * factor))) * factor;
+    const peakDay = m.buckets[values.indexOf(peak)];
+    const formatDay = (b: Summary["buckets"][number]) =>
+      b.at === b.until ? date(b.at) : `${date(b.at)} – ${date(b.until)}`;
+    const ticks = Array.from(
+      { length: 5 },
+      (_, i) =>
+        `<div class="tick" style="bottom:${i * 25}%"><span>${(i * tick).toLocaleString("en-US", { notation: "compact" })}</span></div>`,
+    ).join("");
+    const columns = m.buckets
+      .map((b, i) => {
+        const text = `${formatDay(b)}\n${num(b.sessions)} sessions · ${num(b.calls)} calls\n${num(b.issues)} issues · ${num(b.resolved)} resolved fixes`;
+        return `<span class="column" role="img" tabindex="0" aria-label="${text}" style="--x:${(100 * (i + 0.5)) / values.length}%"><i style="height:${(values[i] / tick) * 25}%"></i></span>`;
+      })
+      .join("");
+    const labels = Math.min(window.innerWidth < 600 ? 4 : 7, values.length);
+    return `<section class="card"><div class="row"><h2>Activity over time</h2><div class="segment">${Object.entries(
+      metrics,
+    )
+      .map(([key, name]) => `<button data-metric="${key}" aria-pressed="${key === metric}">${name}</button>`)
+      .join("")}</div></div>
+      <div class="plot">${ticks}<div class="columns" style="--tone:${tone}">${columns}</div></div>
+      <div class="axis" style="justify-content:${labels === 1 ? "center" : "space-between"}">${Array.from({ length: labels }, (_, i) => `<span>${date(m.buckets[Math.round((i * (values.length - 1)) / Math.max(1, labels - 1))].at)}</span>`).join("")}</div>
+      <div class="caption">${dot(tone)}${m.step === 1 ? "Daily" : `${m.step}-day`} ${metric === "sessions" ? "unique sessions" : metrics[metric].toLowerCase()} <span>·</span> ${peak ? `Peak of ${num(peak)} on ${formatDay(peakDay)}` : "None recorded"}</div></section>`;
+  }
+  function distribution(m: Summary) {
+    let offset = 0;
+    const total = m.sessions.length;
+    const arcs = m.agents
+      .map((a) => {
+        const part = (a.sessions / total) * 100;
+        const gap = m.agents.length === 1 ? 0 : Math.min(0.8, part * 0.2);
+        const arc = `<circle cx="80" cy="80" r="67" fill="none" stroke="${color(a.name)}" stroke-width="16" pathLength="100" stroke-dasharray="${part - gap} 100" stroke-dashoffset="${-offset}" transform="rotate(-90 80 80)"/>`;
+        offset += part;
+        return arc;
+      })
+      .join("");
+    return `<section class="card"><h2>Sessions by agent</h2>${
+      total
+        ? `<div class="ring"><svg aria-hidden="true" viewBox="0 0 160 160">${arcs}</svg><div><b>${num(total)}</b><small>Sessions</small></div></div>
+      ${m.agents.map((a) => `<button class="rank" data-agent="${esc(a.name)}">${label(a.name)}<span>${num(a.sessions)}</span><span>${pct(a.sessions, total)}</span></button>`).join("")}`
+        : empty("agents", "No sessions", "Only fix history matches this scope.")
+    }</section>`;
+  }
+  function table(columns: string[], rows: string) {
+    return `<div class="scroll"><table><thead><tr>${columns.map((col) => `<th>${col}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  const bar = (value: number, max: number, tone: string) =>
+    `<div class="bar"><i style="width:${(100 * value) / Math.max(max, 1)}%;--tone:${tone}"></i></div>`;
+  function projectTable(m: Summary) {
+    return `<section class="card"><div class="row"><h2>Top projects</h2>${link("Sessions")}</div>${
+      m.projects.length
+        ? table(
+            ["Project", "Sessions", "Tool calls", "With issues"],
+            m.projects
+              .slice(0, 6)
+              .map(
+                (p) => `<tr>
+      <td>${p.name ? `<button data-project="${esc(p.name)}">${icon("folder", 15)}<span class="trunc">${project(p.name)}</span></button>` : "Unassigned"}</td>
+      <td>${num(p.sessions)}</td><td>${num(p.calls)}</td><td>${pct(p.affected, p.sessions)}</td></tr>`,
+              )
+              .join(""),
+          )
+        : empty("folder", "No projects", "No sessions recorded.")
+    }</section>`;
+  }
+  function ranks(title: string, rows: [string, number][], tone: string, links = false, note = "") {
+    return `<section class="card"><div class="row"><h2>${title}</h2>${links && tab === "Overview" ? link("Issues") : ""}</div>
+      ${
+        rows.length
+          ? `<div class="log">${rows
+              .slice(0, 7)
+              .map(
+                ([name, n]) => `<div class="rank" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto">
+        ${links ? `<button class="trunc" data-kind="${esc(name)}">${esc(name)}</button>` : `<span class="trunc">${esc(name)}</span>`}
+        ${bar(n, rows[0][1], tone)}<span>${num(n)}</span></div>`,
+              )
+              .join("")}</div>`
+          : empty(links ? "Fixes" : "activity", "None recorded", "No matching events in this period.")
+      }${note}</section>`;
+  }
+  function insight(m: Summary) {
+    const top = m.mostAffected;
+    if (!top?.name) return "";
+    return `<div class="insight"><h3>${icon("Issues", 15)} Most affected project</h3>
+      <p><strong>${project(top.name)}</strong> recorded ${num(top.issues)} issue${top.issues === 1 ? "" : "s"} across ${num(top.affected)} of ${num(top.sessions)} sessions (${pct(top.affected, top.sessions)}).</p>
+      <button class="link" data-tab="Issues" data-project="${esc(top.name)}">Inspect issues ${icon("right", 14)}</button></div>`;
+  }
+  function fixRows(rows: Summary["fixes"]) {
+    return rows.length
+      ? `<div class="log">${rows
+          .map(
+            (f) => `<article class="fix"><div><h3>${esc(f.title)}</h3>
+        <small>${agent(f.tool)} · ${project(f.project)} · ${time(f.at)} · ${num(f.files)} file${f.files === 1 ? "" : "s"}</small>
+        ${f.detail ? `<p class="detail">${esc(f.detail)}</p>` : ""}</div>
+        <span class="badge" style="--tone:${f.state === "resolved" ? colors[0] : colors[3]}">${esc(f.state.replaceAll("_", " "))}</span>
+      </article>`,
+          )
+          .join("")}</div>`
+      : empty("Fixes", "No fix attempts recorded", "This view shows outcomes saved by <code>agent-smith loop</code>.");
+  }
+  function pager(count: number) {
+    return printing || count <= size
+      ? ""
+      : `<div class="row pager"><span>${num(page * size + 1)}–${num(Math.min(count, (page + 1) * size))} of ${num(count)}</span><div class="tools"><button data-page="-1" ${!page ? "disabled" : ""}>Previous</button><button data-page="1" ${(page + 1) * size >= count ? "disabled" : ""}>Next</button></div></div>`;
+  }
+  function details(m: Summary) {
+    const first = printing ? 0 : page * size;
+    const last = printing ? undefined : first + size;
+    if (tab === "Fixes") {
+      const fixes = m.fixes.filter((f) => !state || f.state === state);
+      return `<section class="card"><div class="row"><h2>Loop attempts · ${num(fixes.length)}</h2>
+        ${select("Outcome", "Fixes", "All outcomes", [...new Set(m.fixes.map((f) => f.state))], state)}</div>
+        <p>Each row is one attempt. Resolved means the loop evaluator accepted the change.</p>
+        ${fixRows(fixes.slice(first, last))}${pager(fixes.length)}</section>`;
+    }
+    if (tab === "Issues") {
+      const issues = m.issues.filter((i) => (!category || i.kind === category) && (!session || i.id === session));
+      return `<div class="grid even">${ranks("Issues by type", m.kinds, colors[3], true)}${ranks("Affected tools and operations", m.hotspots, colors[1])}</div>
+        <section class="card"><div class="row"><h2>Issue log · ${num(issues.length)}</h2><div class="tools">${session ? `<button class="link" data-session="0">Session #${session} ×</button>` : ""}${select(
+          "Type",
+          "Issues",
+          "All types",
+          m.kinds.map(([key]) => key),
+          category,
+        )}</div></div>
+        <p>Failures with the same tool call ID count once per session and project.</p>
+        ${
+          issues.length
+            ? table(
+                ["Issue", "Operation", "Session", "Agent", "Project", "Time · UTC"],
+                issues
+                  .slice(first, last)
+                  .map(
+                    (i) =>
+                      `<tr><td class="wraptext">${esc(i.kind)}${i.detail ? `<small class="detail">${esc(i.detail)}</small>` : ""}</td><td>${esc(i.operation)}</td><td>#${i.id}</td><td>${agent(i.tool)}</td><td>${project(i.project)}</td><td>${time(i.at)}</td></tr>`,
+                  )
+                  .join(""),
+              )
+            : empty("Issues", "No matching issues", "Try a broader filter or a different session.")
+        }${pager(issues.length)}</section>`;
+    }
+    return `<section class="card"><h2>Session log · ${num(m.sessions.length)}</h2><p>Most recent activity first. Session numbers are specific to this report.</p>
+      ${
+        m.sessions.length
+          ? table(
+              ["Agent", "Session", "Project", "Events", "Tool calls", "Issues", "Last event · UTC"],
+              m.sessions
+                .slice(first, last)
+                .map(
+                  (
+                    s,
+                  ) => `<tr><td>${label(s.tool)}</td><td>#${s.name}</td><td>${s.projects.map(project).join(", ")}</td><td>${num(s.events)}</td><td>${num(s.calls)}</td>
+        <td>${s.issues ? `<button class="link" style="margin-left:auto;color:var(--amber)" data-session="${s.name}">${num(s.issues)} ${icon("right", 13)}</button>` : "0"}</td><td>${time(s.at)}</td></tr>`,
+                )
+                .join(""),
+            )
+          : empty("Sessions", "No matching sessions", "Try a broader filter.")
+      }${pager(m.sessions.length)}</section>`;
+  }
+  function render() {
+    const m = calculate(data, { tool, project: repo, days });
+    get("nav").innerHTML = tabs
+      .map(
+        (name) =>
+          `<button data-tab="${name}" ${tab === name ? 'aria-current="page"' : ""}>${icon(name)}${name}</button>`,
+      )
+      .join("");
+    const heading = tab === "Overview" ? "Activity overview" : tab === "Fixes" ? "Fix history" : tab;
+    const period = m.end
+      ? `${date(m.from, true)}${m.from === m.end ? "" : ` – ${date(m.end, true)}`} · UTC`
+      : "No matching records";
+    const title = `<div class="row title"><div><h1>${heading}</h1><p>${period}</p></div>
+      <div class="tools">
+      ${select("Agent", "agents", data.scope.tool ? agent(data.scope.tool) : "All agents", data.scope.tool ? [] : agents, tool)}
+      ${select("Project", "folder", data.scope.project ? project(data.scope.project) : "All projects", data.scope.project ? [] : projects, repo)}
+      ${select("Period", "calendar", data.scope.days ? `${data.scope.days} day${data.scope.days === 1 ? "" : "s"}` : "All time", range.map(String), String(days))}
+      </div></div>`;
+    const overview = () => `<div class="grid">${trend(m)}${distribution(m)}</div>
+      <div class="grid even">${projectTable(m)}${ranks("Issues by type", m.kinds, colors[3], true, insight(m))}</div>
+      <div class="grid even"><section class="card"><div class="row"><h2>Recent fixes</h2>${link("Fixes")}</div>${fixRows(m.fixes.slice(0, 4))}</section>${ranks("Most used tools", m.tools, colors[1])}</div>
+      ${
+        m.usage.sessions
+          ? `<section class="card row" style="margin-bottom:16px"><div><h2>Recorded usage</h2><p>${num(m.usage.sessions)} of ${num(m.sessions.length)} sessions with usage in scope</p></div>
+        <span>${num(m.usage.input)} input tokens</span><span>${num(m.usage.output)} output tokens</span>
+        <span>$${m.usage.cost.toFixed(2)} estimated cost</span></section>`
+          : ""
+      }
+      <div class="card row"><h2>Other activity</h2><span>${num(m.subagents)} subagents started</span><span>${num(m.clarifications)} clarifications</span><span>${num(m.compressions)} context compactions</span></div>`;
+    get("content").innerHTML =
+      title +
+      (m.end
+        ? stats(m) + (tab === "Overview" ? overview() : details(m))
+        : `<section class="card">${empty("activity", "No matching activity", entries.length ? "Try a different project or agent." : "Check the report filters or run <code>agent-smith doctor</code> to verify collection.")}</section>`);
+  }
+  get("print").innerHTML = `${icon("print")}Print report`;
+  get("print").onclick = () => window.print();
+  for (const event of ["beforeprint", "afterprint"])
+    window.addEventListener(event, () => {
+      printing = event === "beforeprint";
+      render();
+    });
+  get("stamp").textContent = `Generated ${date(data.generatedAt, true)} · ${data.generatedAt.slice(11, 16)} UTC`;
+  function reset() {
+    category = "";
+    state = "";
+    session = 0;
+    page = 0;
+  }
+  document.addEventListener("change", (event) => {
+    const el = event.target as HTMLSelectElement;
+    page = 0;
+    if (el.id === "Type") category = el.value;
+    else if (el.id === "Outcome") state = el.value;
+    else {
+      reset();
+      if (el.id === "Agent") tool = el.value;
+      if (el.id === "Project") repo = el.value;
+      if (el.id === "Period") days = Number(el.value);
+    }
+    render();
+    get(el.id)?.focus({ preventScroll: true });
+  });
+  document.addEventListener("click", (event) => {
+    const button = (event.target as Element).closest("button");
+    if (!button || button.id === "print") return;
+    const attrs = button.dataset;
+    if (attrs.metric) metric = attrs.metric as Metric;
+    else if (attrs.page) page += Number(attrs.page);
+    else {
+      reset();
+      if (attrs.tab) tab = attrs.tab;
+      if (attrs.agent) tool = data.scope.tool ? "" : attrs.agent;
+      if (attrs.project) repo = data.scope.project ? "" : attrs.project;
+      if (attrs.kind || attrs.session) {
+        tab = "Issues";
+        category = attrs.kind ?? "";
+        session = Number(attrs.session ?? 0);
+      }
+    }
+    render();
+    if (attrs.metric)
+      document.querySelector<HTMLButtonElement>(`[data-metric="${metric}"]`)?.focus({ preventScroll: true });
+    else if (attrs.page) document.querySelector(".pager")?.closest("section")?.scrollIntoView();
+    else window.scrollTo(0, 0);
+  });
+  render();
+}

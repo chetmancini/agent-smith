@@ -33,6 +33,7 @@ bun run build:compile
 bun run src/cli.ts emit session_start --tool codex --session-id abc123 --metadata '{"cwd":"/tmp/project"}'
 bun run src/cli.ts rollup
 bun run src/cli.ts report
+bun run src/cli.ts dashboard --output activity.html
 bun run src/cli.ts improve --tool all --sessions 50 --format json
 bun run src/cli.ts loop --tool codex --repo-root /path/to/site --project site --iterations 2
 bun run src/cli.ts watch
@@ -55,11 +56,32 @@ bun run pack:check
 - `emit`: append typed JSONL events
 - `rollup`: ingest JSONL into SQLite with incremental byte offsets
 - `report`: summarize the SQLite store with operator-focused health, active sessions, hotspots, and recent failures
+- `dashboard` shows activity trends, issues, and recorded fix outcomes in the terminal, JSON, or offline HTML.
 - `improve`: assemble telemetry plus schema/config evidence and ask the active agent for structured recommendations
 - `loop`: run bounded analysis -> apply -> evaluate iterations using the active agent, auto-applying only actions marked safe unless you opt into unsafe actions
 - `watch`: launch a multi-pane TUI by default on a real terminal, with session/event text fallbacks for scripts
 - `demo`: run an isolated full-loop sandbox that simulates Claude fixing a tiny todo app, emits tool-call telemetry, writes reports, drives the loop, and keeps the watch open until `q`; inside tmux it opens a side pane for the `Claude Working` log and otherwise falls back to an embedded pane
 - `doctor`: verify Claude, Gemini, Codex, OpenCode, Pi, and Grok integration state when their binaries are installed
+
+## Activity dashboard
+
+```bash
+agent-smith dashboard
+agent-smith dashboard --output activity.html
+agent-smith dashboard --tool claude --project site --days 30 --format json
+agent-smith report --format html > overview.html
+```
+
+Open the HTML file locally. Switch the trend between sessions, tool calls and issues. Select an agent or project to filter all views. In **Sessions**, click an issue count to open the matching issues. **Fixes** shows each recorded improvement attempt, including blocked and partial outcomes. Print the selected view or save it as a PDF from the browser.
+
+- The CLI ingests queued events before taking a snapshot. It needs no model, network connection or web server. Generate another report to see later activity.
+- `--days N` counts UTC calendar days ending on the newest matching event or fix. Browser date filters stay anchored to the snapshot. Sessions count once overall and once per period in which they had activity. Projects use directory basenames.
+- Tool calls count recorded attempts. Issues include failures, permission denials and repeated test failures. A tool and command failure with the same call ID in one session and project count once. Clarifications and compactions appear separately. Capture varies by host.
+- A resolved fix is an attempt accepted by the loop evaluator. Fixes are tracked by repository and agent. There is no assumed one-to-one link between an issue and a fix.
+- Usage shows input and output tokens and estimated USD cost where session totals exist. It excludes sessions spanning multiple projects or starting before the selected window. Run the shell rollup to update transcript costs.
+- `--output FILE` creates a new private file and defaults to HTML. Use `--format text|json|html` to choose a format. Existing files are left intact.
+
+Reports include project names, tools, timestamps and recommendation titles. Session numbers are local to the snapshot. By default the CLI omits commands, prompt text, raw errors and evaluation summaries. `--include-details` adds short issue and fix excerpts that may contain sensitive data. Browser filters only change what is visible. Use CLI filters to limit what goes into a file before sharing it.
 
 ## Reviewing and applying changes
 

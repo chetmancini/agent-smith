@@ -1,0 +1,119 @@
+import type { TerminalTheme } from "../terminal-theme";
+import type { Summary, Snapshot } from "./model";
+
+export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTheme, width = 88): string {
+  const { accent, bold, dim, success, warning, info } = theme;
+  const size = Math.max(32, Math.min(width, 96));
+  const count = (n: number) => n.toLocaleString("en-US");
+  const rate = (n: number, total: number) => (total ? `${Number(((n * 100) / total).toFixed(1))}%` : "—");
+  const rule = dim("─".repeat(size));
+  const clean = (value: string) => Bun.stripANSI(value).replace(/\p{Cc}/gu, " ");
+  const fit = (text: string, max: number) => {
+    let shown = "";
+    for (const ch of clean(text)) {
+      if (Bun.stringWidth(shown + ch) > max - 1) return `${shown}…`;
+      shown += ch;
+    }
+    return shown;
+  };
+  const pad = (text: string, n: number) => text + " ".repeat(Math.max(0, n - Bun.stringWidth(text)));
+  const period = model.from && `${model.from} → ${model.end} UTC`;
+  const scope = [data.scope.tool, data.scope.project, period].filter(Boolean).join("  ·  ");
+  const lines = [`${bold(success("Σ  AGENT SMITH"))}   ${bold("Activity report")}`, dim(clean(scope)), rule];
+  if (!model.end)
+    return [...lines, "No activity or fixes in this scope.", "Check filters or run agent-smith doctor.", ""].join("\n");
+  const statistics = [
+    ["Sessions", count(model.sessions.length), accent],
+    ["Tool calls", count(model.calls), info],
+    ["With issues", `${count(model.affected)} (${rate(model.affected, model.sessions.length)})`, warning],
+    ["Fixes resolved", model.fixes.length ? `${model.resolved} of ${model.fixes.length}` : "—", success],
+  ] as const;
+  if (size >= 72) {
+    const col = Math.floor(size / 4);
+    const labels = statistics.map(([label]) => pad(label, col)).join("");
+    const values = statistics.map(([, value, color]) => bold(color(pad(value, col)))).join("");
+    lines.push(dim(labels.trimEnd()), values.trimEnd());
+  } else for (const [label, value, color] of statistics) lines.push(pad(label, 16) + color(value));
+  lines.push(rule, bold("Activity") + dim(`  ·  ${model.step === 1 ? "daily" : `${model.step}-day periods`}`));
+  for (const [label, metric, color] of [
+    ["Sessions", "sessions", accent],
+    ["Calls", "calls", info],
+    ["Issues", "issues", warning],
+  ] as const) {
+    const counts = model.buckets.map((point) => point[metric]);
+    const peak = Math.max(1, ...counts);
+    const spark = counts.map((n) => (n ? "▁▂▃▄▅▆▇█"[Math.ceil((n / peak) * 8) - 1] : "·")).join("");
+    lines.push(pad(label, 11) + color(spark.slice(-(size - 12))));
+  }
+  lines.push(
+    "",
+    bold("Agents"),
+    dim(size >= 50 ? "                  Sessions     Calls    Issues" : "Sessions / Calls / Issues"),
+  );
+  for (const agent of model.agents) {
+    const values = [agent.sessions, agent.calls, agent.issues].map((v) => count(v).padStart(10)).join("");
+    lines.push(
+      size >= 50
+        ? pad(fit(agent.name, 16), 16) + values
+        : `${fit(agent.name, 15)}  ${agent.sessions} / ${agent.calls} / ${agent.issues}`,
+    );
+  }
+  const breakdown = (title: string, rows: [string, number][], color: typeof accent) => {
+    lines.push("", bold(title));
+    const peak = Math.max(1, ...rows.map(([, n]) => n));
+    const bar = Math.min(32, size - 30);
+    for (const [name, n] of rows.slice(0, 5))
+      lines.push(
+        pad(fit(name, 21), 22) + color("━".repeat(Math.ceil((bar * n) / peak)).padEnd(bar)) + count(n).padStart(8),
+      );
+    if (!rows.length) lines.push(dim("None recorded"));
+  };
+  breakdown(
+    "Projects by sessions",
+    model.projects.map((p) => [p.name ?? "Unassigned", p.sessions]),
+    accent,
+  );
+  breakdown(`Issues  ·  ${count(model.issues.length)}`, model.kinds, warning);
+  const top = model.mostAffected;
+  if (top)
+    lines.push(
+      fit(
+        `Most affected · ${top.name} · ${top.affected} of ${top.sessions} sessions (${rate(top.affected, top.sessions)})`,
+        size,
+      ),
+    );
+  if (model.issues[0]) {
+    const issue = model.issues[0];
+    lines.push(fit(`Latest · ${issue.tool} / ${issue.project ?? "Unassigned"} · ${issue.operation}`, size));
+    if (issue.detail) lines.push(dim(fit(issue.detail, size)));
+  }
+  lines.push("", bold("Recent fixes"));
+  for (const fix of model.fixes.slice(0, 5)) {
+    const tone = fix.state === "resolved" ? success : warning;
+    lines.push(tone(pad(clean(fix.state), 13)) + fit(`${fix.project} · ${fix.title}`, size - 13));
+    if (fix.detail) lines.push(dim(fit(fix.detail, size)));
+  }
+  if (!model.fixes.length) lines.push(dim("No loop attempts recorded."));
+  if (model.usage.sessions) {
+    const usage = model.usage;
+    lines.push(
+      "",
+      bold(`Recorded usage · ${usage.sessions} of ${model.sessions.length} sessions`),
+      fit(
+        `${count(usage.input)} input tokens · ${count(usage.output)} output tokens · $${usage.cost.toFixed(2)} estimated`,
+        size,
+      ),
+    );
+  }
+  lines.push(
+    rule,
+    dim(
+      fit(
+        `${count(model.events)} events · ${count(model.subagents)} subagents · ${count(model.clarifications)} questions · ${count(model.compressions)} compactions`,
+        size,
+      ),
+    ),
+    "",
+  );
+  return lines.join("\n");
+}

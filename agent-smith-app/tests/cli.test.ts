@@ -257,6 +257,7 @@ describe("cli", () => {
     expect(events).toContain('"event_type":"tool_attempt"');
     expect(events).toContain('"command":"bun test"');
     expect(events).toContain('"file_path":"src/todos.ts"');
+    expect(readFileSync(payload.artifacts.dashboard, "utf8")).toContain("Document the full-loop demo workflow");
     expect(existsSync(payload.artifacts.initialReport)).toBe(true);
     expect(existsSync(payload.artifacts.improveReport)).toBe(true);
     expect(existsSync(payload.artifacts.loopReport)).toBe(true);

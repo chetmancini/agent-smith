@@ -1,10 +1,14 @@
 #!/usr/bin/env bun
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
 
 import { type SupportedAgentTool, validateToolName, findBinary, SUPPORTED_AGENT_TOOLS } from "./lib/agent-hosts";
 import { installCodexPlugin } from "./lib/codex-install";
+import { collectDashboard } from "./lib/dashboard/data";
+import { renderHtml } from "./lib/dashboard/html";
+import { summarize, type Scope } from "./lib/dashboard/model";
+import { renderTerminal } from "./lib/dashboard/terminal";
 import { renderFullLoopDemo, runFullLoopDemo } from "./lib/demo";
 import { renderDoctorReport, runDoctor } from "./lib/doctor";
 import { createEvent } from "./lib/events";
@@ -58,7 +62,8 @@ function usage(theme: TerminalTheme = createTerminalTheme()): string {
   return `${theme.bold(theme.accent("Usage:"))}
   agent-smith emit <event_type> [--tool TOOL] [--session-id ID] [--session-hint TEXT] [--metadata JSON|--metadata-file FILE|--metadata-stdin]
   agent-smith rollup [--json]
-  agent-smith report [--tool TOOL] [--project NAME] [--limit N] [--format text|json]
+  agent-smith report [--tool TOOL] [--project NAME] [--limit N] [--format text|json|html]
+  agent-smith dashboard [--tool TOOL] [--project NAME] [--days N] [--include-details] [--format text|html|json] [--output FILE]
   agent-smith improve [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--format text|json]
   agent-smith loop [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--iterations N] [--include-unsafe] [--format text|json]
   agent-smith watch [--tool TOOL] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
@@ -245,43 +250,70 @@ function handleRollup(args: string[], io: CliIO, theme: TerminalTheme): number {
   return 0;
 }
 
-function handleReport(args: string[], io: CliIO, theme: TerminalTheme): number {
-  let tool: string | undefined;
-  let project: string | undefined;
+function handleReport(command: "report" | "dashboard", args: string[], io: CliIO, theme: TerminalTheme): number {
+  const dashboard = command === "dashboard";
+  const scope: Scope = {};
+  let format: string | undefined;
+  let output: string | undefined;
+  let details = false;
   let limit = 5;
-  let format: "text" | "json" = "text";
-
-  while (args.length > 0) {
-    const flag = args.shift();
+  while (args.length) {
+    const flag = args.shift() as string;
     switch (flag) {
       case "--tool":
-        tool = shiftTelemetryToolValue(args, "--tool");
-        break;
+        scope.tool = shiftTelemetryToolValue(args, flag);
+        continue;
       case "--project":
-        project = shiftValue(args, "--project");
-        break;
+        scope.project = shiftValue(args, flag);
+        continue;
+      case "--format":
+        format = shiftValue(args, flag);
+        if (!["text", "html", "json"].includes(format))
+          throw new CliUsageError(`Unsupported ${command} format: ${format}`);
+        continue;
       case "--limit":
-        limit = parseInteger(shiftValue(args, "--limit"), "--limit");
-        break;
-      case "--format": {
-        const value = shiftValue(args, "--format");
-        if (value !== "text" && value !== "json") {
-          throw new CliUsageError(`Unsupported report format: ${value}`);
-        }
-        format = value;
-        break;
-      }
-      default:
-        throw new CliUsageError(`Unknown report argument: ${flag}`);
+        if (dashboard) break;
+        limit = parseInteger(shiftValue(args, flag), flag);
+        continue;
+      case "--include-details":
+        if (!dashboard) break;
+        details = true;
+        continue;
+      case "--output":
+        if (!dashboard) break;
+        output = shiftValue(args, flag);
+        continue;
+      case "--days":
+        if (!dashboard) break;
+        scope.days = Number(shiftValue(args, flag));
+        if (!Number.isSafeInteger(scope.days) || scope.days < 1 || scope.days > 36500)
+          throw new CliUsageError("--days must be between 1 and 36500");
+        continue;
     }
+    throw new CliUsageError(`Unknown ${command} argument: ${flag}`);
+  }
+  format ??= output ? "html" : "text";
+  if (!dashboard && format !== "html") {
+    const report = generateReport(resolvePaths(), { ...scope, limit });
+    if (format === "json") writeJson(io, report);
+    else io.stdout(renderTextReport(report, theme));
+    return 0;
   }
 
-  const report = generateReport(resolvePaths(), { tool, project, limit });
-  if (format === "json") {
-    writeJson(io, report);
-  } else {
-    io.stdout(renderTextReport(report, theme));
+  const data = collectDashboard(resolvePaths(), scope, details);
+  let content: string;
+  if (format === "html") content = renderHtml(data);
+  else {
+    const model = summarize(data);
+    content =
+      format === "json"
+        ? `${JSON.stringify({ generatedAt: data.generatedAt, scope, ...model }, null, 2)}\n`
+        : renderTerminal(data, model, output ? createTerminalTheme() : theme, output ? 88 : process.stdout.columns);
   }
+  if (output) {
+    writeFileSync(output, content, { mode: 0o600, flag: "wx" });
+    io.stdout(`Dashboard saved to ${output}\n`);
+  } else io.stdout(content);
   return 0;
 }
 
@@ -816,8 +848,9 @@ export async function runCli(
       return await handleEmit(args, io);
     case "rollup":
       return handleRollup(args, io, theme);
+    case "dashboard":
     case "report":
-      return handleReport(args, io, theme);
+      return handleReport(command, args, io, theme);
     case "improve":
       return await handleImprovement(command, args, io, theme, runtime.improve);
     case "loop":

@@ -18,6 +18,17 @@ Agent Smith:
 - Generates agent-backed analysis reports by agent or project
 - Helps apply safe config improvements and surfaces larger changes for review
 
+## Activity dashboard
+
+Run `make dashboard` for a terminal summary or save an interactive report that opens directly in a browser.
+
+```bash
+make dashboard APP_ARGS='--output activity.html'
+make dashboard TOOL=claude APP_ARGS='--days 30 --project site'
+```
+
+The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and check which changes the loop marked resolved. Reports work offline without calling a model. The demo also writes a sample dashboard.
+
 ## Improvement loop
 
 From this checkout, run `make deps` once. Start with a local report or a review before requesting edits.
