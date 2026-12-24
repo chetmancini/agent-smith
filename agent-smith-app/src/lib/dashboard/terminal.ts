@@ -24,7 +24,7 @@ export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTh
     return [...lines, "No activity or fixes in this scope.", "Check filters or run agent-smith doctor.", ""].join("\n");
   const statistics = [
     ["Sessions", count(model.sessions.length), accent],
-    ["Tool calls", count(model.calls), info],
+    ["Tool calls", model.callsAvailable ? count(model.calls) : "—", info],
     ["With issues", `${count(model.affected)} (${rate(model.affected, model.sessions.length)})`, warning],
     ["Fixes resolved", model.fixes.length ? `${model.resolved} of ${model.fixes.length}` : "—", success],
   ] as const;
@@ -40,6 +40,7 @@ export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTh
     ["Calls", "calls", info],
     ["Issues", "issues", warning],
   ] as const) {
+    if (metric === "calls" && !model.callsAvailable) continue;
     const counts = model.buckets.map((point) => point[metric]);
     const peak = Math.max(1, ...counts);
     const spark = counts.map((n) => (n ? "▁▂▃▄▅▆▇█"[Math.ceil((n / peak) * 8) - 1] : "·")).join("");
@@ -51,12 +52,50 @@ export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTh
     dim(size >= 50 ? "                  Sessions     Calls    Issues" : "Sessions / Calls / Issues"),
   );
   for (const agent of model.agents) {
-    const values = [agent.sessions, agent.calls, agent.issues].map((v) => count(v).padStart(10)).join("");
+    const calls = agent.callsAvailable ? count(agent.calls) : "—";
+    const values = [count(agent.sessions), calls, count(agent.issues)].map((v) => v.padStart(10)).join("");
     lines.push(
       size >= 50
         ? pad(fit(agent.name, 16), 16) + values
-        : `${fit(agent.name, 15)}  ${agent.sessions} / ${agent.calls} / ${agent.issues}`,
+        : `${fit(agent.name, 15)}  ${agent.sessions} / ${calls} / ${agent.issues}`,
     );
+  }
+  if (model.agents.length) {
+    lines.push(
+      "",
+      bold("Telemetry coverage"),
+      dim("0 None recorded  — Not collected"),
+      dim("† Limited   ? Unknown   * Extra"),
+    );
+    const hosts = model.agents.map((agent) => agent.name);
+    const col = 10;
+    const perGroup = Math.max(1, Math.floor((size - 20) / col));
+    for (let start = 0; start < hosts.length; start += perGroup) {
+      const group = hosts.slice(start, start + perGroup);
+      lines.push(dim(pad("Events", 20) + group.map((tool) => fit(tool, col).padStart(col)).join("")));
+      for (const row of model.coverage) {
+        const values = group.map((tool) => {
+          const cell = row.hosts.find((h) => h.tool === tool);
+          if (!cell || cell.count === null) return (cell?.support === "unknown" ? "?" : "—").padStart(col);
+          const mark = cell.support === "limited" ? "†" : cell.support === "supported" ? "" : "*";
+          return (count(cell.count) + mark).padStart(col);
+        });
+        lines.push(pad(row.label, 20) + values.join(""));
+      }
+    }
+    if (
+      model.coverage.some((row) =>
+        row.hosts.some((h) => h.count && (h.support === "unknown" || h.support === "unavailable")),
+      )
+    ) {
+      lines.push(dim("* Outside default coverage"));
+    }
+    if (hosts.length === 1) {
+      for (const row of model.coverage) {
+        const note = row.hosts.find((h) => h.tool === hosts[0])?.note;
+        if (note) lines.push(dim(fit(`† ${row.label} · ${note}`, size)));
+      }
+    }
   }
   const breakdown = (title: string, rows: [string, number][], color: typeof accent) => {
     lines.push("", bold(title));
@@ -92,7 +131,11 @@ export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTh
     const tone = fix.state === "resolved" ? success : warning;
     lines.push(tone(pad(clean(fix.state), 13)) + fit(`${fix.project} · ${fix.title}`, size - 13));
     const m = fix.measurement;
-    if (m) {
+    if (m && (m.status === "unavailable" || m.status === "unknown")) {
+      lines.push(
+        dim(fit(`  ${m.label} · ${m.status === "unknown" ? "Unknown support" : "Not collected by default"}`, size)),
+      );
+    } else if (m) {
       const sample = (side: typeof m.before) =>
         `${side.affected}/${side.sessions} (${rate(side.affected, side.sessions)})`;
       lines.push(fit(`  ${m.label} · ${m.status.replace("_", " ")}`, size));
@@ -112,11 +155,15 @@ export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTh
       ),
     );
   }
+  const recorded = (key: Summary["coverage"][number]["key"]) => {
+    const total = model.coverage.find((row) => row.key === key)?.total;
+    return total == null ? "—" : count(total);
+  };
   lines.push(
     rule,
     dim(
       fit(
-        `${count(model.events)} events · ${count(model.subagents)} subagents · ${count(model.clarifications)} questions · ${count(model.compressions)} compactions`,
+        `${count(model.events)} events · ${recorded("subagent_start")} subagents · ${recorded("clarifying_question")} questions · ${recorded("context_compression")} compactions`,
         size,
       ),
     ),

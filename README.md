@@ -27,7 +27,7 @@ make dashboard APP_ARGS='--output activity.html'
 make dashboard TOOL=claude APP_ARGS='--days 30 --project site'
 ```
 
-The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and compare the share of sessions with the targeted problem before and after each measured change. Reports work offline without calling a model. The demo also writes a sample dashboard.
+The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and compare the share of sessions with the targeted problem before and after each measured change. Open **Coverage** to see which events each agent can record and where a zero means no events were recorded. Reports work offline without calling a model. The demo also writes a sample dashboard.
 
 ## Improvement loop
 
@@ -195,17 +195,20 @@ The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for
 | Vague prompt guidance | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ | (stub) |
-| Tool failures | ✓ | ✓ |  | ✓ | ✓ | ✓ |
+| Tool attempts | Selected | Selected |  |  | Selected | Selected |
+| Tool failures | ✓ | Shell | Bash | ✓ | Bash, edit, write | ✓ |
 | Permission requests | ✓ | ✓ |  |  |  |  |
 | Permission denials |  |  |  | ✓ |  |  |
 | Permission grants |  |  |  | ✓ |  |  |
-| Session errors |  |  |  | ✓ |  | ✓ (Stop) |
-| File-edited telemetry |  |  |  | ✓ |  | ✓ (PostToolUse) |
-| Context compression | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (PreCompact) |
+| Session errors |  |  |  | ✓ |  |  |
+| File-edited telemetry |  |  |  | ✓ |  |  |
+| Context compression |  | ✓ | ✓ | ✓ | ✓ | ✓ (PreCompact) |
 | Edit-triggered test-loop detection | ✓ | ✓ |  | ✓ | ✓ | ✓ |
-| Subagent lifecycle | ✓ | ✓ | ✓ | ✓ |  | ✓ |
+| Subagent lifecycle | ✓ |  | ✓ |  |  | ✓ |
 
-The Codex hooks capture session and subagent lifecycle, compaction, vague prompts and Bash failures. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories; Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split because that reason is not exposed by Pi's extension events. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
+Blank cells indicate events that the shipped integration does not register. Selected tools vary by host. See the [dashboard coverage guide](agent-smith-app/README.md#telemetry-coverage) for the limits and the meaning of each symbol.
+
+The Codex hooks capture session and subagent lifecycle, compaction, vague prompts and Bash failures. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories. Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split supported by the shared hook. Only the Gemini manifest registers both triggers. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
 
 ## Using Agent Smith
 
@@ -295,6 +298,7 @@ When `--include-settings` is enabled for agent-backed analysis, Agent Smith reda
 | `session_start` | Session begins |
 | `session_stop` | Turn or session ends |
 | `session_error` | OpenCode session crashes |
+| `tool_attempt` | Selected tool starts |
 | `tool_failure` | Tool execution fails |
 | `command_failure` | Shell command exits non-zero |
 | `permission_request` | Claude Code or Gemini CLI displays a permission prompt |

@@ -85,6 +85,23 @@ Open the HTML file locally. Switch the trend between sessions, tool calls and is
 
 Reports include project names, tools, timestamps and recommendation titles. Session numbers are local to the snapshot. By default the CLI omits commands, prompt text, raw errors and evaluation summaries. `--include-details` adds short issue and fix excerpts that may contain sensitive data. Browser filters only change what is visible. Use CLI filters to limit what goes into a file before sharing it.
 
+### Telemetry coverage
+
+Open **Coverage** in an offline report or run `agent-smith dashboard --tool codex` for a single host. The table compares the events recorded in the selected sessions with the default hooks and plugins in this version. Run `agent-smith doctor` to check the local installation.
+
+| Mark | Meaning |
+| --- | --- |
+| `0` | The integration supports the metric and no events were recorded. |
+| `—` | The shipped integration does not collect this metric. |
+| `†` | Collection depends on the tool or a compatible transcript. See the notes below the table. |
+| `?` | The host is unknown and no event was recorded. |
+| `*` | The count includes events outside default coverage, for example from older or custom hooks. |
+| `n/a` | Only fix history matches this host. No sessions are in scope. |
+
+A single failed shell call can appear under both command and tool failures. The issue log deduplicates these events by call ID within a session and project. Permission requests and decisions count separately. Fix comparisons for unavailable or unknown signals keep the observed counts and omit rates.
+
+In `dashboard --format json`, each `coverage` row identifies a metric by `key`. Each host has a `support` value, an optional `note` and a `count`. A null count indicates missing coverage or no sessions. A numeric zero indicates no recorded events for a supported metric. Existing activity totals still count the recorded events.
+
 ## Reviewing and applying changes
 
 `improve` and `loop` accept one agent or `--tool all` for sequential runs across installed CLIs. The latter returns `reports`, `skipped` and `errors` in JSON mode. Each host gets its own recent sessions, settings evidence and history. With no matching sessions, the CLI skips schema downloads and model calls.

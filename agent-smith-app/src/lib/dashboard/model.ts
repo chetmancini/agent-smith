@@ -1,5 +1,6 @@
 /// <reference lib="es2024.collection" />
 
+import type { MetricKey, capabilitiesFor } from "./coverage";
 import type { Signal } from "../recommendations";
 
 export interface Scope {
@@ -19,6 +20,7 @@ export interface Activity extends Entry {
   firstAt: string;
   clipped?: true;
   signals: Signal[];
+  recorded: Partial<Record<MetricKey, number>>;
   usage?: { input: number; output: number; cost: number };
   id: number;
   events: number;
@@ -46,6 +48,7 @@ export interface Fix extends Entry {
 }
 
 export interface Snapshot {
+  capabilities: ReturnType<typeof capabilitiesFor>;
   generatedAt: string;
   scope: Scope;
   activity: Activity[];
@@ -76,6 +79,30 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
   const activity = source.activity
     .filter(matches)
     .map((row): Activity => (clipped.size && clipped.has(sessionKey(row)) ? { ...row, clipped: true } : row));
+  const visibleFixes = source.fixes.filter(matches);
+  const totals = new Map<string, Activity["recorded"]>();
+  for (const row of activity) {
+    const counts = totals.get(row.tool) ?? {};
+    for (const key of Object.keys(row.recorded) as MetricKey[]) {
+      counts[key] = (counts[key] ?? 0) + (row.recorded[key] ?? 0);
+    }
+    if (row.usage) counts.usage = (counts.usage ?? 0) + 1;
+    totals.set(row.tool, counts);
+  }
+  const visible = new Set([...totals.keys(), ...visibleFixes.map((f) => f.tool)]);
+  const coverage = source.capabilities.map(({ key, label, signal, hosts }) => {
+    const cells = hosts
+      .filter((h) => visible.has(h.tool))
+      .map((host) => {
+        const supported = host.support === "supported" || host.support === "limited";
+        const counts = totals.get(host.tool);
+        const count = counts?.[key] ?? (supported && counts ? 0 : null);
+        return { ...host, count };
+      });
+    const counts = cells.flatMap((cell) => (cell.count === null ? [] : [cell.count]));
+    return { key, label, signal, hosts: cells, total: counts.length ? counts.reduce((a, b) => a + b, 0) : null };
+  });
+  const callCoverage = coverage.find((row) => row.key === "tool_attempt");
   // Count each host/project session once, even across midnight or repeated failures.
   const groupKey = (row: Entry) => JSON.stringify([row.tool, row.project]);
   const cohorts = new Map<string, Map<number, { start: number; end: number; signals: Set<Signal> }>>();
@@ -102,6 +129,11 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
       contextCompression: "Context compression",
       testFailureLoops: "Test failure loops",
     };
+    // A missing event from an unsupported integration cannot establish a zero rate.
+    const supports = coverage
+      .filter((row) => row.signal === fix.signal)
+      .map((row) => row.hosts.find((host) => host.tool === fix.tool)?.support);
+    const available = supports.some((value) => value === "supported" || value === "limited");
     const at = Date.parse(fix.at);
     const windowDays = 14;
     const minSessions = 5;
@@ -117,11 +149,14 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
     }
     const sample = (side: typeof before) => ({
       ...side,
-      rate: side.sessions ? side.affected / side.sessions : null,
+      rate: available && side.sessions ? side.affected / side.sessions : null,
     });
     const delta = after.affected * before.sessions - before.affected * after.sessions;
-    const status =
-      Math.min(before.sessions, after.sessions) < minSessions
+    const status = !available
+      ? supports.includes("unknown")
+        ? "unknown"
+        : "unavailable"
+      : Math.min(before.sessions, after.sessions) < minSessions
         ? "insufficient_data"
         : delta < 0
           ? "lower"
@@ -130,7 +165,7 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
             : "unchanged";
     return { label: labels[fix.signal], status, windowDays, minSessions, before: sample(before), after: sample(after) };
   }
-  const fixes = source.fixes.filter(matches).map((fix) => ({ ...fix, measurement: measure(fix) }));
+  const fixes = visibleFixes.map((fix) => ({ ...fix, measurement: measure(fix) }));
   const issues = source.issues.filter(matches);
   const records = [...activity, ...fixes];
   const end = records.length ? anchor || latest(records) : "";
@@ -167,6 +202,9 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
       issues: group.reduce((sum, row) => sum + row.issues, 0),
     };
   }
+  const callHosts = new Set(
+    callCoverage?.hosts.filter((h) => h.support === "supported" || h.support === "limited").map((h) => h.tool),
+  );
   function breakdown<K>(key: (row: Activity) => K) {
     return [...Map.groupBy(activity, key)]
       .map(([name, group]) => ({
@@ -174,6 +212,7 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
         ...counts(group),
         events: group.reduce((sum, row) => sum + row.events, 0),
         tool: group[0].tool,
+        callsAvailable: group.some((row) => row.calls || callHosts.has(row.tool)),
         projects: [...new Set(group.map((row) => row.project))],
         at: group.reduce((last, row) => (row.at > last ? row.at : last), ""),
       }))
@@ -195,6 +234,9 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
     step,
     buckets,
     usage,
+    coverage,
+    callsAvailable: callCoverage?.total != null,
+    callHosts: [...callHosts].filter((tool) => totals.has(tool)),
     events: activity.reduce((sum, row) => sum + row.events, 0),
     calls: activity.reduce((sum, row) => sum + row.calls, 0),
     subagents: activity.reduce((sum, row) => sum + row.subagents, 0),

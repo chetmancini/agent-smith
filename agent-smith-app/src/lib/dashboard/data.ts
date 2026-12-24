@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import type { Signal } from "../recommendations";
+import { capabilitiesFor, isMetric, signalByEvent } from "./coverage";
 import { projectFromPath } from "../events";
 import { resolvePaths } from "../paths";
 import { buildWhere } from "../report";
@@ -22,18 +22,6 @@ const categories = new Map([
   ["test_failure_loop", "Test loop"],
   ["permission_denied", "Permission denied"],
   ["permission_auto_denied", "Auto-denial"],
-]);
-
-const signalByEvent = new Map<string, Signal>([
-  ["tool_failure", "failures"],
-  ["command_failure", "failures"],
-  ["session_error", "failures"],
-  ["stop_failure", "failures"],
-  ["permission_denied", "permissionDenials"],
-  ["permission_auto_denied", "permissionDenials"],
-  ["test_failure_loop", "testFailureLoops"],
-  ["clarifying_question", "clarifications"],
-  ["context_compression", "contextCompression"],
 ]);
 
 function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
@@ -86,6 +74,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
         at,
         firstAt: at,
         signals: [],
+        recorded: {},
         id,
         events: 0,
         calls: 0,
@@ -100,8 +89,12 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
     }
     item.at = at;
     item.events++;
-    const signal = signalByEvent.get(kind);
-    if (signal && !item.signals.includes(signal)) item.signals.push(signal);
+    // Keep raw event counts separate from the deduplicated issue log.
+    if (kind !== "usage" && isMetric(kind)) {
+      item.recorded[kind] = (item.recorded[kind] ?? 0) + 1;
+      const signal = signalByEvent[kind];
+      if (signal && !item.signals.includes(signal)) item.signals.push(signal);
+    }
     const operation = typeof row.operation === "string" ? row.operation.trim().slice(0, 80) : "";
     if (kind === "tool_attempt") {
       item.calls++;
@@ -146,18 +139,24 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
     const item = first.get(id);
     if (item) item.usage = totals;
   }
+  const fixes = attempts(db, scope, details);
+  const rowsByDay = [...activity.values()];
+  const hosts = (rows: Entry[], fixes: Entry[]) =>
+    capabilitiesFor([...new Set([...rows, ...fixes].map((row) => row.tool))].sort());
   const snapshot: Snapshot = {
     scope,
     generatedAt: new Date().toISOString(),
-    activity: [...activity.values()],
+    activity: rowsByDay,
     issues: issues.reverse(),
-    fixes: attempts(db, scope, details),
+    fixes,
+    capabilities: hosts(rowsByDay, fixes),
   };
   // CLI restrictions remove excluded data from the exported file, including its embedded JSON.
   if (!scope.days) return snapshot;
   const window = summarize(snapshot, scope);
   return {
     ...snapshot,
+    capabilities: hosts(window.activity, window.fixes),
     activity: window.activity,
     issues: window.issues,
     fixes: snapshot.fixes.filter((fix) => fix.at >= window.from),

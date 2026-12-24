@@ -21,6 +21,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
     });
   const time = (value: string) => `${date(value)} · ${value.slice(11, 16)}`;
   const paths: Record<string, string> = {
+    Coverage: "M3 4h18v16H3zM3 10h18M3 15h18M10 4v16M16 4v16",
     Overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     Sessions: "M3 6h18M3 12h18M3 18h18",
     Issues: "M12 3 1.8 21h20.4zM12 9v5m0 3v.2",
@@ -44,7 +45,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   const project = (key: string | null) => esc(key ?? "Unassigned");
   const empty = (name: string, title: string, note: string) =>
     `<div class="empty">${icon(name, 27)}<h3>${title}</h3><p>${note}</p></div>`;
-  const tabs = ["Overview", "Issues", "Fixes", "Sessions"];
+  const tabs = ["Overview", "Issues", "Fixes", "Sessions", "Coverage"];
   const entries = [...data.activity, ...data.fixes];
   const agents = [...new Set(entries.map((item) => item.tool))].sort();
   const projects = [...new Set(entries.flatMap((item) => (item.project ? [item.project] : [])))].sort();
@@ -88,23 +89,33 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   function stats(m: Summary) {
     const count = m.sessions.length;
     const n = m.projects.filter((p) => p.name !== null).length;
+    const callsDetail = !count
+      ? "No sessions"
+      : !m.callsAvailable
+        ? "No call coverage"
+        : !m.callHosts.length
+          ? "Outside default coverage"
+          : m.callHosts.length < m.agents.length
+            ? `${m.callHosts.length} of ${m.agents.length} agents track calls`
+            : "Selected tools only";
     const stat = (
       key: Parameters<typeof spark>[1],
       symbol: string,
       title: string,
-      value: number,
+      value: number | null,
       detail: string,
       tone: string,
     ) =>
-      `<div class="card stat" style="--tone:${tone}"><h3>${icon(symbol, 17)}${title}</h3><strong>${num(value)}</strong>${spark(m, key)}<p>${detail}</p></div>`;
+      `<div class="card stat" style="--tone:${tone}"><h3>${icon(symbol, 17)}${title}</h3><strong>${value === null ? "—" : num(value)}</strong>${value === null ? "" : spark(m, key)}<p>${detail}</p></div>`;
     return `<section class="stats">
       ${stat("sessions", "activity", "Sessions", count, `${n} project${n === 1 ? "" : "s"} · ${m.agents.length} agent${m.agents.length === 1 ? "" : "s"}`, colors[0])}
-      ${stat("calls", "calls", "Tool calls", m.calls, `${num(m.events)} total events`, colors[1])}
+      ${stat("calls", "calls", "Tool calls", m.callsAvailable ? m.calls : null, callsDetail, colors[1])}
       ${stat("affected", "Issues", "Sessions with issues", m.affected, count ? `${pct(m.affected, count)} of sessions` : "No sessions", colors[3])}
       ${stat("resolved", "Fixes", "Fixes resolved", m.resolved, m.fixes.length ? `${num(m.fixes.length)} attempted · ${pct(m.resolved, m.fixes.length)} resolved` : "No recorded attempts", colors[2])}
-    </section>`;
+    </section>${tab === "Coverage" ? "" : `<div class="coverage-link row"><p>Check which events each agent can record.</p>${link("Coverage")}</div>`}`;
   }
   function trend(m: Summary) {
+    if (!m.callsAvailable && metric === "calls") metric = "sessions";
     const tone = { sessions: colors[0], calls: colors[1], issues: colors[3] }[metric];
     const values = m.buckets.map((b) => b[metric]);
     const peak = Math.max(...values);
@@ -120,7 +131,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
     ).join("");
     const columns = m.buckets
       .map((b, i) => {
-        const text = `${formatDay(b)}\n${num(b.sessions)} sessions · ${num(b.calls)} calls\n${num(b.issues)} issues · ${num(b.resolved)} resolved fixes`;
+        const text = `${formatDay(b)}\n${num(b.sessions)} sessions · ${m.callsAvailable ? num(b.calls) : "—"} calls\n${num(b.issues)} issues · ${num(b.resolved)} resolved fixes`;
         return `<span class="column" role="img" tabindex="0" aria-label="${text}" style="--x:${(100 * (i + 0.5)) / values.length}%"><i style="height:${(values[i] / tick) * 25}%"></i></span>`;
       })
       .join("");
@@ -128,6 +139,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
     return `<section class="card"><div class="row"><h2>Activity over time</h2><div class="segment">${Object.entries(
       metrics,
     )
+      .filter(([key]) => key !== "calls" || m.callsAvailable)
       .map(([key, name]) => `<button data-metric="${key}" aria-pressed="${key === metric}">${name}</button>`)
       .join("")}</div></div>
       <div class="plot">${ticks}<div class="columns" style="--tone:${tone}">${columns}</div></div>
@@ -168,7 +180,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
               .map(
                 (p) => `<tr>
       <td>${p.name ? `<button data-project="${esc(p.name)}">${icon("folder", 15)}<span class="trunc">${project(p.name)}</span></button>` : "Unassigned"}</td>
-      <td>${num(p.sessions)}</td><td>${num(p.calls)}</td><td>${pct(p.affected, p.sessions)}</td></tr>`,
+      <td>${num(p.sessions)}</td><td>${p.callsAvailable ? num(p.calls) : "—"}</td><td>${pct(p.affected, p.sessions)}</td></tr>`,
               )
               .join(""),
           )
@@ -200,6 +212,8 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   function measurement(fix: Summary["fixes"][number]) {
     const m = fix.measurement;
     if (!m) return fix.files ? "<p>No tracked signal</p>" : "";
+    if (m.status === "unavailable" || m.status === "unknown")
+      return `<p>${esc(m.label)} · ${m.status === "unknown" ? "Unknown support" : "Not collected by default"}</p>`;
     const sample = (side: typeof m.before) =>
       `${num(side.affected)}/${num(side.sessions)} (${pct(side.affected, side.sessions)})`;
     return `<p><strong>${esc(m.label)} · ${esc(m.status.replace("_", " "))}</strong><br>Before ${sample(m.before)} → After ${sample(m.after)}</p>`;
@@ -223,7 +237,62 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
       ? ""
       : `<div class="row pager"><span>${num(page * size + 1)}–${num(Math.min(count, (page + 1) * size))} of ${num(count)}</span><div class="tools"><button data-page="-1" ${!page ? "disabled" : ""}>Previous</button><button data-page="1" ${(page + 1) * size >= count ? "disabled" : ""}>Next</button></div></div>`;
   }
+  function coverageTable(m: Summary) {
+    const hosts = m.coverage[0]?.hosts ?? [];
+    const active = new Set(m.agents.map((a) => a.name));
+    const columns = hosts.map((h) => `<th scope="col">${label(h.tool)}</th>`).join("");
+    const rows = m.coverage
+      .map((row) => {
+        const cells = row.hosts
+          .map((h) => {
+            const absent = h.support === "unknown" || h.support === "unavailable";
+            const observed = absent && h.count !== null;
+            const mark = observed ? "*" : h.support === "limited" ? "†" : "";
+            const value =
+              h.count === null
+                ? !active.has(h.tool)
+                  ? "n/a"
+                  : h.support === "unknown"
+                    ? "?"
+                    : "—"
+                : num(h.count) + mark;
+            const hint = !active.has(h.tool)
+              ? "No sessions"
+              : observed
+                ? "Recorded outside default coverage"
+                : (h.note ??
+                  (h.support === "unavailable"
+                    ? "Not collected"
+                    : h.support === "unknown"
+                      ? "Unknown support"
+                      : "Supported"));
+            return `<td class="${h.count === null ? "missing" : observed ? "extra" : h.count ? "present" : ""}" title="${esc(hint)}" aria-label="${esc(value)} · ${esc(hint)}">${esc(value)}</td>`;
+          })
+          .join("");
+        return `<tr><th scope="row">${esc(row.label)}</th>${cells}</tr>`;
+      })
+      .join("");
+    const notes = hosts
+      .map((host) => {
+        const limited = m.coverage.flatMap((row) => {
+          const cell = row.hosts.find((h) => h.tool === host.tool);
+          return cell?.note && row.key !== "usage" ? [`${esc(row.label)} · ${esc(cell.note)}`] : [];
+        });
+        return limited.length ? `<div>${label(host.tool)}<p>${limited.join("<br>")}</p></div>` : "";
+      })
+      .join("");
+    return `<section class="card coverage">
+      <h2>Telemetry coverage</h2>
+      <p>Compare recorded events with the hooks and plugins shipped for each agent. Local settings and older versions can change what gets recorded.</p>
+      <div class="legend"><span><b>0</b> None recorded</span><span><b>—</b> Not collected</span><span><b>†</b> Limited coverage</span><span><b>?</b> Unknown support</span><span><b>*</b> Outside default coverage</span>${hosts.some((h) => !active.has(h.tool)) ? "<span><b>n/a</b> No sessions</span>" : ""}</div>
+      <div class="scroll" tabindex="0" aria-label="Coverage by agent"><table><thead><tr><th scope="col">Metric</th>${columns}</tr></thead><tbody>${rows}</tbody></table></div>
+      <p>Each row counts events separately. A failed command can also produce a tool failure. The issue log groups failures with the same call ID in a session and project.</p>
+      ${notes ? `<div class="limits">${notes}</div>` : ""}
+      ${m.coverage.find((row) => row.key === "usage")?.hosts.some((h) => h.note) ? "<p>Usage requires a compatible transcript and shell rollup.</p>" : ""}
+    </section>`;
+  }
   function details(m: Summary) {
+    if (tab === "Coverage") return coverageTable(m);
     const first = printing ? 0 : page * size;
     const last = printing ? undefined : first + size;
     if (tab === "Fixes") {
@@ -269,7 +338,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
                 .map(
                   (
                     s,
-                  ) => `<tr><td>${label(s.tool)}</td><td>#${s.name}</td><td>${s.projects.map(project).join(", ")}</td><td>${num(s.events)}</td><td>${num(s.calls)}</td>
+                  ) => `<tr><td>${label(s.tool)}</td><td>#${s.name}</td><td>${s.projects.map(project).join(", ")}</td><td>${num(s.events)}</td><td>${s.callsAvailable ? num(s.calls) : "—"}</td>
         <td>${s.issues ? `<button class="link" style="margin-left:auto;color:var(--amber)" data-session="${s.name}">${num(s.issues)} ${icon("right", 13)}</button>` : "0"}</td><td>${time(s.at)}</td></tr>`,
                 )
                 .join(""),
@@ -295,6 +364,10 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
       ${select("Project", "folder", data.scope.project ? project(data.scope.project) : "All projects", data.scope.project ? [] : projects, repo)}
       ${select("Period", "calendar", data.scope.days ? `${data.scope.days} day${data.scope.days === 1 ? "" : "s"}` : "All time", range.map(String), String(days))}
       </div></div>`;
+    const recorded = (key: Summary["coverage"][number]["key"]) => {
+      const total = m.coverage.find((row) => row.key === key)?.total;
+      return total == null ? "—" : num(total);
+    };
     const overview = () => `<div class="grid">${trend(m)}${distribution(m)}</div>
       <div class="grid even">${projectTable(m)}${ranks("Issues by type", m.kinds, colors[3], true, insight(m))}</div>
       <div class="grid even"><section class="card"><div class="row"><h2>Recent fixes</h2>${link("Fixes")}</div>${fixRows(m.fixes.slice(0, 4))}</section>${ranks("Most used tools", m.tools, colors[1])}</div>
@@ -305,7 +378,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
         <span>$${m.usage.cost.toFixed(2)} estimated cost</span></section>`
           : ""
       }
-      <div class="card row"><h2>Other activity</h2><span>${num(m.subagents)} subagents started</span><span>${num(m.clarifications)} clarifications</span><span>${num(m.compressions)} context compactions</span></div>`;
+      <div class="card row"><h2>Other activity</h2><span>${recorded("subagent_start")} subagents started</span><span>${recorded("clarifying_question")} clarifications</span><span>${recorded("context_compression")} context compactions</span></div>`;
     get("content").innerHTML =
       title +
       (m.end

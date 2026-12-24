@@ -532,6 +532,60 @@ footer {
 footer .row {
   gap: 6px;
 }
+.coverage-link {
+  margin: 0 2px 18px;
+}
+.coverage p {
+  margin-top: 6px;
+}
+.coverage .legend,
+.coverage .limits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding-top: 16px;
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.coverage .limits {
+  gap: 16px 36px;
+}
+.coverage .legend b,
+.coverage .limits .key {
+  color: var(--text);
+}
+.coverage .legend b {
+  margin-right: 4px;
+  font: bold 14px var(--mono);
+}
+.coverage thead .key {
+  justify-content: flex-end;
+}
+.coverage th[scope="row"] {
+  position: sticky;
+  left: 0;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: 0;
+  font: inherit;
+}
+.coverage td {
+  font: 13px var(--mono);
+  padding-block: 9px;
+}
+.coverage .missing {
+  color: var(--muted);
+}
+.coverage .present {
+  color: var(--mint);
+}
+.coverage .extra {
+  color: var(--amber);
+}
 @media (max-width: 1000px) {
   header .wrap {
     gap: 24px;
@@ -560,7 +614,7 @@ footer .row {
     font-size: 28px;
   }
 }
-@media (max-width: 820px) {
+@media (max-width: 900px) {
   .grid {
     grid-template-columns: 1fr;
   }
@@ -601,6 +655,9 @@ footer .row {
   }
 }
 @media (max-width: 500px) {
+  nav button {
+    font-size: clamp(10px, 3.25vw, 13px);
+  }
   .card {
     padding: 15px;
   }

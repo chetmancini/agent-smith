@@ -72,6 +72,48 @@ describe("dashboard", () => {
     expect(summarize(collectDashboard(resolvePaths(), selection)).issues).toHaveLength(2);
     expect(summarize(collectDashboard()).events).toBe(all.events);
   });
+  test("separates zeros, missing instrumentation and unexpected observations across filters", async () => {
+    emit("session_start", "claude", "01", { cwd: "/work/old" });
+    emit("permission_denied", "claude", "01");
+    emit("permission_request", "claude", "01");
+    emit("session_start", "codex", "10", { cwd: "/work/new" });
+    emit("command_failure", "codex", "10", { tool_use_id: "same" });
+    emit("tool_failure", "codex", "10", { tool_use_id: "same" });
+    emit("session_start", "opencode", "10", { cwd: "/work/new" });
+    emit("session_start", "custom", "10");
+    emit("tool_attempt", "custom", "10");
+    emit("__proto__", "custom", "10");
+    const data = collectDashboard();
+    const all = summarize(data);
+    const metric = (key: string, tool: string) =>
+      all.coverage.find((row) => row.key === key)?.hosts.find((h) => h.tool === tool);
+    expect(metric("permission_denied", "claude")).toMatchObject({ support: "unavailable", count: 1 });
+    expect(metric("permission_denied", "opencode")).toMatchObject({ support: "supported", count: 0 });
+    expect(metric("permission_request", "claude")).toMatchObject({ support: "supported", count: 1 });
+    expect(metric("permission_denied", "codex")).toMatchObject({ support: "unavailable", count: null });
+    expect(metric("command_failure", "codex")?.count).toBe(1);
+    expect(metric("tool_failure", "codex")).toMatchObject({ support: "limited", count: 1, note: "Bash only" });
+    expect(metric("tool_attempt", "custom")).toMatchObject({ support: "unknown", count: 1 });
+    expect(metric("test_failure_loop", "custom")).toMatchObject({ support: "unknown", count: null });
+    expect(all.issues).toHaveLength(2);
+    expect(summarize(data, { project: "new" }).callsAvailable).toBe(false);
+    expect(summarize(data, { project: "old" }).callsAvailable).toBe(true);
+    const filtered = collectDashboard(resolvePaths(), { days: 1 });
+    expect(JSON.stringify(filtered)).not.toContain("claude");
+    expect(summarize(filtered).coverage).toEqual(summarize(data, { days: 1 }).coverage);
+    const text = await cli("dashboard", "--tool", "codex");
+    expect(text).toContain("Telemetry coverage");
+    expect(text).toMatch(/Tool calls\s+—/);
+    expect(text).toMatch(/Tool failures\s+1†/);
+    const json = JSON.parse(await cli("dashboard", "--tool", "opencode", "--format", "json"));
+    expect(
+      json.coverage.every(
+        (row: { hosts: { tool: string }[] }) => row.hosts.length === 1 && row.hosts[0].tool === "opencode",
+      ),
+    ).toBe(true);
+    expect(json.coverage.find((row: { key: string }) => row.key === "tool_attempt").total).toBeNull();
+  });
+
   test("uses a fixed UTC window, includes quiet days and removes older rows before embedding", () => {
     emit("command_failure", "claude", "01", { cwd: "/project/older" });
     emit("command_failure", "claude", "09", { cwd: "/project/current" });
@@ -127,7 +169,7 @@ describe("dashboard", () => {
 
   test("compares the targeted session rate across an edit without mixing projects, hosts, or windows", async () => {
     const paths = resolvePaths();
-    for (const signal of ["failures", "permissionDenials", "clarifications"] as const) {
+    for (const signal of ["failures", "contextCompression", "clarifications", "permissionDenials"] as const) {
       recordRecommendationOutcome({
         paths,
         repoRoot: "/private/location/repo",
@@ -170,6 +212,7 @@ describe("dashboard", () => {
     }
     add("before-0", "16T11", "session_error");
     add("after-0", "17T01", "permission_auto_denied");
+    add("after-0", "17T01", "context_compression");
     add("overlap", "16T11", "command_failure");
     add("overlap", "16T13", "command_failure");
     add("other", "16T13", "command_failure", "claude");
@@ -178,15 +221,17 @@ describe("dashboard", () => {
     add("early", "02T11", "command_failure");
     const data = collectDashboard();
     const model = summarize(data);
-    expect(model.fixes.map((f) => f.measurement?.status)).toEqual(["unchanged", "higher", "lower"]);
-    expect(model.fixes[2].measurement).toMatchObject({
+    expect(model.fixes.map((f) => f.measurement?.status)).toEqual(["unavailable", "unchanged", "higher", "lower"]);
+    expect(model.fixes[0].measurement?.after).toMatchObject({ affected: 1, sessions: 5, rate: null });
+    expect(await cli("dashboard")).toContain("Permission denials · Not collected by default");
+    expect(model.fixes[3].measurement).toMatchObject({
       before: { sessions: 5, affected: 3, rate: 0.6 },
       after: { sessions: 5, affected: 1, rate: 0.2 },
     });
-    expect(model.resolved).toBe(3);
-    expect(summarize(data, { days: 15 }).fixes[2].measurement?.status).toBe("insufficient_data");
+    expect(model.resolved).toBe(4);
+    expect(summarize(data, { days: 15 }).fixes[3].measurement?.status).toBe("insufficient_data");
     expect(
-      JSON.parse(await cli("dashboard", "--project", "site", "--format", "json")).fixes[2].measurement.status,
+      JSON.parse(await cli("dashboard", "--project", "site", "--format", "json")).fixes[3].measurement.status,
     ).toBe("lower");
     expect(await cli("dashboard")).toContain("Failures · lower");
     expect(renderHtml(data)).not.toContain("hidden.md");
@@ -202,13 +247,13 @@ describe("dashboard", () => {
     const full = collectDashboard();
     const filtered = collectDashboard(paths, { days: 16 });
     expect(renderHtml(filtered)).not.toContain("2026-05-14");
-    expect(summarize(full).fixes[2].measurement?.before).toMatchObject({ sessions: 5, affected: 3 });
+    expect(summarize(full).fixes[3].measurement?.before).toMatchObject({ sessions: 5, affected: 3 });
     for (const result of [
       summarize(full, { days: 16 }),
       summarize(filtered),
       summarize(JSON.parse(JSON.stringify(filtered))),
     ]) {
-      expect(result.fixes[2].measurement).toMatchObject({
+      expect(result.fixes[3].measurement).toMatchObject({
         before: { sessions: 4, affected: 2 },
         after: { sessions: 5, affected: 1 },
         status: "insufficient_data",
@@ -245,6 +290,7 @@ describe("dashboard", () => {
     const data = collectDashboard();
     const result = summarize(data);
     expect(result.sessions).toHaveLength(0);
+    expect(result.coverage.every((row) => row.hosts[0].count === null)).toBe(true);
     expect(result.fixes).toHaveLength(4);
     expect(collectDashboard(resolvePaths(), { project: "site" }).fixes).toHaveLength(4);
     expect(renderHtml(data)).not.toContain("private-user");
