@@ -130,6 +130,52 @@ describe("AgentSmithPlugin", () => {
     }
   })
 
+  test("records SDK session errors, stops the original session and clears pending state", async () => {
+    const { hooks, logs } = await createPluginHarness(tempDir)
+    const sessionID = "failed-session"
+    await hooks["permission.ask"]?.({ id: "pending", type: "edit", sessionID }, { status: "ask" })
+    await hooks.event?.({
+      event: { type: "session.created", properties: { info: { id: "other-session" } } },
+    })
+    for (const [error, expected] of [
+      [{ name: "UnknownError", data: { message: "service unavailable" } }, "service unavailable"],
+      [{ name: "MessageOutputLengthError", data: { context: "omitted detail" } }, "MessageOutputLengthError"],
+      ["legacy failure", "legacy failure"],
+      [undefined, "unknown"],
+      [{ message: "x".repeat(550) }, "x".repeat(500)],
+    ] as const) {
+      await hooks.event?.({ event: { type: "session.error", properties: { sessionID, error } } })
+      const events = readEvents(metricsFile).slice(-2)
+      expect(events).toMatchObject([
+        { session_id: deriveSessionId(sessionID), event_type: "session_error", metadata: { error: expected } },
+        { session_id: deriveSessionId(sessionID), event_type: "session_stop", metadata: { stop_reason: "error" } },
+      ])
+    }
+    expect(JSON.stringify(logs)).not.toContain("omitted detail")
+    const output = { context: [] as string[] }
+    await hooks["experimental.session.compacting"]?.({ sessionID }, output)
+    expect(output.context[0]).toContain("Permission requests tracked: 0 pending")
+  })
+
+  test("preserves a single call ID on both records of a failed Bash invocation", async () => {
+    const { hooks } = await createPluginHarness(tempDir)
+    for (const [ids, expected] of [
+      [{ callID: "native", toolUseId: "legacy" }, "native"],
+      [{ toolUseId: "legacy" }, "legacy"],
+      [{ callID: " " }, "metadata"],
+    ] as const) {
+      await hooks["tool.execute.after"]?.(
+        { tool: "bash", sessionID: "shell", args: { command: "bun test" }, ...ids },
+        { title: "bash", output: "", metadata: { exitCode: 1, tool_use_id: "metadata" } }
+      )
+      const events = readEvents(metricsFile).slice(-2)
+      expect(events.map((event) => [event.event_type, event.metadata.tool_use_id])).toEqual([
+        ["tool_failure", expected],
+        ["command_failure", expected],
+      ])
+    }
+  })
+
   test("tracks permission replies using permissionID and response", async () => {
     const { hooks } = await createPluginHarness(tempDir)
 
