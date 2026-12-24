@@ -293,7 +293,30 @@ function runAgentJson(runAgent: AgentRunner, input: AgentRunInput, label: string
   return result.stdout;
 }
 
+function snapshotTargets(repoRoot: string, recommendation: ImprovementRecommendation): Map<string, string | null> {
+  const targets = new Set(
+    recommendation.actions
+      .flatMap((action) => action.targetFiles)
+      .map((file) => relative(repoRoot, resolve(repoRoot, file))),
+  );
+  return new Map([...targets].map((file) => [file, fileDigest(repoRoot, file)]));
+}
+
+function changedTargets(repoRoot: string, before: Map<string, string | null>, bestEffort = false): string[] {
+  const changed: string[] = [];
+  for (const [file, digest] of before) {
+    try {
+      if (fileDigest(repoRoot, file) !== digest) changed.push(file);
+    } catch (error) {
+      // Never bypass target checks. On failure record only changes we can still verify.
+      if (!bestEffort) throw error;
+    }
+  }
+  return changed.sort();
+}
+
 function applyRecommendation(input: {
+  before: Map<string, string | null>;
   report: ImprovementReport;
   recommendation: ImprovementRecommendation;
   tool: SupportedAgentTool;
@@ -301,12 +324,6 @@ function applyRecommendation(input: {
   env: NodeJS.ProcessEnv;
   runAgent: AgentRunner;
 }): AppliedRecommendationResult {
-  const targets = new Set(
-    input.recommendation.actions
-      .flatMap((action) => action.targetFiles)
-      .map((file) => relative(input.repoRoot, resolve(input.repoRoot, file))),
-  );
-  const before = new Map([...targets].map((file) => [file, fileDigest(input.repoRoot, file)]));
   const stdout = runAgentJson(
     input.runAgent,
     {
@@ -323,9 +340,8 @@ function applyRecommendation(input: {
     "apply step",
   );
   const parsed = parseApplyResponse(stdout);
-  const allChangedFiles = [...targets].filter((file) => fileDigest(input.repoRoot, file) !== before.get(file)).sort();
   const unexpected = parsed.changedFiles.filter(
-    (file) => !targets.has(relative(input.repoRoot, resolve(input.repoRoot, file))),
+    (file) => !input.before.has(relative(input.repoRoot, resolve(input.repoRoot, file))),
   );
   if (unexpected.length) {
     throw new Error(
@@ -337,7 +353,7 @@ function applyRecommendation(input: {
     recommendationId: input.recommendation.id,
     title: input.recommendation.title,
     summary: parsed.summary,
-    changedFiles: allChangedFiles,
+    changedFiles: changedTargets(input.repoRoot, input.before),
     validation: parsed.validation,
     followUps: parsed.followUps,
   };
@@ -455,25 +471,41 @@ export async function runImprovementLoop(
     const totalAttempts = (selectionHistory.attemptedCounts.get(fingerprint) ?? 0) + 1;
 
     const selected = { ...recommendation, actions: allowedActions(recommendation, includeUnsafe, repoRoot) };
-    const apply = applyRecommendation({
-      report,
-      recommendation: selected,
-      tool: report.tool,
-      repoRoot,
-      env,
-      runAgent,
-    });
-    const failed = apply.validation.filter((check) => check.outcome === "failed");
-    if (!failed.length && apply.changedFiles.length === 0) {
+    const context = { report, recommendation: selected, tool: report.tool, repoRoot, env, runAgent };
+    const outcome = { paths, repoRoot, tool: report.tool, runId, iterationIndex: index, recommendation };
+    const before = snapshotTargets(repoRoot, selected);
+    let apply: AppliedRecommendationResult | undefined;
+    let evaluation: LoopEvaluationResult | undefined;
+    try {
+      apply = applyRecommendation({ ...context, before });
+      const failed = apply.validation.filter((check) => check.outcome === "failed");
+      if (failed.length) {
+        evaluation = {
+          summary: "Validation failed. Review the changes before continuing.",
+          outcome: "blocked",
+          rationale: failed.map((check) => check.command).join(", "),
+          continueLoop: false,
+        };
+      } else if (apply.changedFiles.length) {
+        evaluation = evaluateRecommendation({ ...context, apply });
+      }
+    } catch (error) {
+      // Host diagnostics may contain private data. History is reused in future prompts.
+      recordRecommendationOutcome({
+        ...outcome,
+        state: "blocked",
+        applySummary: apply ? "Changes detected before evaluation." : "Agent apply failed. Review the working tree.",
+        evaluationSummary: apply ? "Agent evaluation failed. Review the working tree." : undefined,
+        changedFiles: apply?.changedFiles ?? changedTargets(repoRoot, before, true),
+      });
+      throw error;
+    }
+
+    if (!evaluation) {
       noChange = apply;
       const noChangeState: RecommendationHistoryState = totalAttempts >= 2 ? "stalled" : "no_changes";
       recordRecommendationOutcome({
-        paths,
-        repoRoot,
-        tool: report.tool,
-        runId,
-        iterationIndex: index,
-        recommendation,
+        ...outcome,
         state: noChangeState,
         applySummary: apply.summary,
         changedFiles: apply.changedFiles,
@@ -484,23 +516,6 @@ export async function runImprovementLoop(
       stopReason = noChangeState === "stalled" ? "stalled" : "no_changes_applied";
       break;
     }
-
-    const evaluation: LoopEvaluationResult = failed.length
-      ? {
-          summary: "Validation failed. Review the changes before continuing.",
-          outcome: "blocked",
-          rationale: failed.map((check) => check.command).join(", "),
-          continueLoop: false,
-        }
-      : evaluateRecommendation({
-          report,
-          recommendation: selected,
-          apply,
-          tool: report.tool,
-          repoRoot,
-          env,
-          runAgent,
-        });
 
     iterations.push({
       index,
@@ -522,12 +537,7 @@ export async function runImprovementLoop(
     const iterationSummary = `${recommendation.id}: ${apply.summary}; evaluation=${evaluation.outcome}; files=${apply.changedFiles.join(", ")}`;
     priorIterationSummaries.push(iterationSummary);
     recordRecommendationOutcome({
-      paths,
-      repoRoot,
-      tool: report.tool,
-      runId,
-      iterationIndex: index,
-      recommendation,
+      ...outcome,
       state: persistedState,
       applySummary: apply.summary,
       evaluationSummary: evaluation.summary,
