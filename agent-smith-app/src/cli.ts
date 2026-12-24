@@ -3,7 +3,13 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
 
-import { type SupportedAgentTool, validateToolName, findBinary, SUPPORTED_AGENT_TOOLS } from "./lib/agent-hosts";
+import {
+  type SupportedAgentTool,
+  validateToolName,
+  improvementRoot,
+  findBinary,
+  SUPPORTED_AGENT_TOOLS,
+} from "./lib/agent-hosts";
 import { installCodexPlugin } from "./lib/codex-install";
 import { collectDashboard } from "./lib/dashboard/data";
 import { renderHtml } from "./lib/dashboard/html";
@@ -12,7 +18,8 @@ import { renderTerminal } from "./lib/dashboard/terminal";
 import { renderFullLoopDemo, runFullLoopDemo } from "./lib/demo";
 import { renderDoctorReport, runDoctor } from "./lib/doctor";
 import { createEvent } from "./lib/events";
-import { type LoopFilters, type LoopRuntime, renderLoopReport, runImprovementLoop } from "./lib/loop";
+import { listReviews, reviewAction } from "./lib/review-queue";
+import { approveReview, type LoopFilters, type LoopRuntime, renderLoopReport, runImprovementLoop } from "./lib/loop";
 import { resolvePaths } from "./lib/paths";
 import { installPiPackage } from "./lib/pi-install";
 import { installGrokPlugin } from "./lib/grok-install";
@@ -66,6 +73,7 @@ function usage(theme: TerminalTheme = createTerminalTheme()): string {
   agent-smith dashboard [--tool TOOL] [--project NAME] [--days N] [--include-details] [--format text|html|json] [--output FILE]
   agent-smith improve [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--format text|json]
   agent-smith loop [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--iterations N] [--include-unsafe] [--format text|json]
+  agent-smith review [list [--all] | show ID | approve ID | dismiss ID | reopen ID] [--repo-root PATH] [--tool TOOL] [--format text|json]
   agent-smith watch [--tool TOOL] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
   agent-smith demo [--demo-dir PATH] [--delay-ms N] [--no-watch] [--json]
   agent-smith refresh-schemas [--tool TOOL] [--json]
@@ -420,6 +428,75 @@ async function handleImprovement(
   }
   if (json) writeJson(io, { reports, skipped, errors });
   return blocked || errors.length || !reports.length ? 1 : 0;
+}
+
+function handleReview(args: string[], io: CliIO, runtime: LoopRuntime = {}): number {
+  const env = runtime.env ?? process.env;
+  const paths = resolvePaths(env);
+  let repoRoot = runtime.repoRoot;
+  let tool: SupportedAgentTool | undefined;
+  let json = false;
+  let all = false;
+  const positional: string[] = [];
+  while (args.length) {
+    const flag = args.shift() as string;
+    if (flag === "--repo-root") repoRoot = shiftValue(args, flag);
+    else if (flag === "--tool") {
+      const value = shiftValue(args, flag);
+      if (!validateToolName(value)) throw new CliUsageError(`Unsupported tool for review: ${value}`);
+      tool = value;
+    } else if (flag === "--format") {
+      const value = shiftValue(args, flag);
+      if (value !== "json" && value !== "text") throw new CliUsageError(`Unsupported review format: ${value}`);
+      json = value === "json";
+    } else if (flag === "--all") all = true;
+    else if (flag.startsWith("-")) throw new CliUsageError(`Unknown review argument: ${flag}`);
+    else positional.push(flag);
+  }
+  const [action = "list", rawId] = positional;
+  const root = improvementRoot(env, repoRoot);
+  const line = (text: string) => io.stdout(`${Bun.stripANSI(text).replace(/\p{Cc}/gu, " ")}\n`);
+  const print = (item: ReturnType<typeof listReviews>[number]) => {
+    const rec = item.recommendation;
+    line(`#${item.id} [${item.status}] ${item.tool} · ${item.project ?? root} · ${rec.title}`);
+    if (item.reason) line(`  ${item.reason}`);
+    for (const a of rec.actions) line(`  ${a.description} (${a.targetFiles.join(", ") || "no targets"})`);
+    if (action === "show") {
+      line(`  ${rec.priority} · ${rec.category} · ${item.createdAt}`);
+      line(`  ${rec.rationale}`);
+      if (rec.signal) line(`  Track ${rec.signal}`);
+      for (const entry of rec.evidence) line(`  - ${entry}`);
+    }
+  };
+  if (action === "list" && rawId === undefined) {
+    const items = listReviews(paths, root, tool, all);
+    if (json) writeJson(io, items);
+    else if (!items.length) line("No matching reviews.");
+    else items.forEach(print);
+    return 0;
+  }
+  if (action !== "show" && action !== "approve" && action !== "dismiss" && action !== "reopen")
+    throw new CliUsageError("Expected review list, show, approve, dismiss or reopen");
+  const id = Number(rawId);
+  if (all || positional.length !== 2 || !/^[1-9]\d*$/.test(rawId) || !Number.isSafeInteger(id))
+    throw new CliUsageError(`review ${action} requires one positive review ID`);
+  if (action === "approve") {
+    const result = approveReview(id, tool, { ...runtime, repoRoot: root });
+    if (json) writeJson(io, result);
+    else {
+      line(`#${id} [${result.state}] ${result.apply.title}`);
+      line(result.apply.summary);
+      if (result.apply.changedFiles.length) line(`Files: ${result.apply.changedFiles.join(", ")}`);
+      for (const check of result.apply.validation) line(`  ${check.outcome} ${check.command}`);
+      if (result.evaluation) line(result.evaluation.summary);
+      for (const followUp of result.apply.followUps) line(followUp);
+    }
+    return result.state === "blocked" ? 1 : 0;
+  }
+  const { item } = reviewAction(paths, root, id, tool, action);
+  if (json) writeJson(io, item);
+  else print(item);
+  return 0;
 }
 
 async function handleWatch(args: string[], io: CliIO, theme: TerminalTheme): Promise<number> {
@@ -853,6 +930,8 @@ export async function runCli(
       return handleReport(command, args, io, theme);
     case "improve":
       return await handleImprovement(command, args, io, theme, runtime.improve);
+    case "review":
+      return handleReview(args, io, runtime.loop);
     case "loop":
       return await handleImprovement(command, args, io, theme, runtime.loop);
     case "watch":

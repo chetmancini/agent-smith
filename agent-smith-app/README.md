@@ -58,6 +58,7 @@ bun run pack:check
 - `report`: summarize the SQLite store with operator-focused health, active sessions, hotspots, and recent failures
 - `dashboard` shows activity trends, issues, and recorded fix outcomes in the terminal, JSON, or offline HTML.
 - `improve`: assemble telemetry plus schema/config evidence and ask the active agent for structured recommendations
+- `review` lists deferred actions and lets you inspect, approve, dismiss or reopen one by ID.
 - `loop`: run bounded analysis -> apply -> evaluate iterations using the active agent, auto-applying only actions marked safe unless you opt into unsafe actions
 - `watch`: launch a multi-pane TUI by default on a real terminal, with session/event text fallbacks for scripts
 - `demo`: run an isolated full-loop sandbox that simulates Claude fixing a tiny todo app, emits tool-call telemetry, writes reports, drives the loop, and keeps the watch open until `q`; inside tmux it opens a side pane for the `Claude Working` log and otherwise falls back to an embedded pane
@@ -91,3 +92,22 @@ Reports include project names, tools, timestamps and recommendation titles. Sess
 Use `--sessions` to change the 50-session window and `--limit` to change the five-example limit. `--project` filters evidence by directory basename. `--repo-root` sets the agent working directory, defaulting to the caller's directory. `--refresh-schema` refreshes once per host. `--include-settings` adds a redacted settings snapshot. Telemetry examples may contain sensitive text even with settings omitted.
 
 `loop` requests one safe Markdown prompt or workflow change per iteration and checks for actual target changes. It lists deferred actions for review. `--include-unsafe` allows additional repository-local targets. The agent runs with its host's permissions. Review the resulting diff and validation output.
+
+### Review queue
+
+Each deferred action gets a local review ID. Use the same repository root and metrics directory as the loop. The default list includes pending, stale and in-progress proposals for all hosts in that repository. Pass `--tool codex` to narrow it or `--format json` for structured output.
+
+```bash
+agent-smith review list --repo-root /path/to/site
+agent-smith review show 12 --repo-root /path/to/site
+agent-smith review dismiss 12 --repo-root /path/to/site
+agent-smith review list --all --repo-root /path/to/site
+agent-smith review reopen 12 --repo-root /path/to/site
+agent-smith review approve 12 --repo-root /path/to/site
+```
+
+**Approve runs the original host immediately.** It applies just the selected action, checks the target changes and reported validation, then asks for evaluation when files changed and checks did not fail. It records the outcome in loop history. It never starts another iteration. Inspect the diff afterward. Listing, showing, dismissing and reopening do not invoke an agent.
+
+- Matching actions on unchanged files reuse their IDs. A dismissal stays in effect for that version. Reopen a dismissed, blocked or unchanged (`no_changes`) action to reconsider it.
+- A proposal becomes stale after 30 days, when a newer version replaces it, or when a target is created, removed, edited or replaced with a symlink. Run the loop for a fresh proposal. Actions without eligible local targets are available for manual review only.
+- The private local SQLite database retains the proposed action, rationale, evidence and target digests. Review text and JSON can contain sensitive information. The offline dashboard excludes queue contents.

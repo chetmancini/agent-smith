@@ -50,6 +50,7 @@ export interface RecordRecommendationOutcomeInput {
   evaluationSummary?: string;
   changedFiles?: string[];
   project?: string;
+  reviewId?: number;
 }
 
 interface RecommendationHistoryDbRow {
@@ -73,7 +74,7 @@ interface ExistingHistoryRow {
   last_seen_run_id: string | null;
 }
 
-function openHistoryDatabase(paths: AgentSmithPaths): Database {
+export function openHistoryDatabase(paths: AgentSmithPaths): Database {
   ensureMetricsLayout(paths);
   const db = new Database(paths.dbFile, { create: true });
   db.exec("PRAGMA journal_mode = WAL;");
@@ -124,6 +125,20 @@ function openHistoryDatabase(paths: AgentSmithPaths): Database {
       changed_files_json TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS review_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo_root TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      project TEXT NOT NULL,
+      recommendation_id TEXT NOT NULL,
+      proposal TEXT NOT NULL,
+      targets TEXT,
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      superseded INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_review_scope ON review_queue(repo_root, tool, project, recommendation_id);
+
     CREATE TABLE IF NOT EXISTS recommendation_signals (
       attempt_id INTEGER PRIMARY KEY REFERENCES recommendation_attempts(id),
       signal TEXT NOT NULL,
@@ -134,6 +149,7 @@ function openHistoryDatabase(paths: AgentSmithPaths): Database {
       ON recommendation_attempts(repo_root, tool, fingerprint, recorded_at DESC);
   `);
 
+  hardenPrivateFile(paths.dbFile);
   return db;
 }
 
@@ -495,6 +511,13 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
           JSON.stringify(input.changedFiles ?? []),
         );
 
+      if (input.reviewId !== undefined) {
+        const update = db
+          .query(`UPDATE review_queue SET status = ?
+          WHERE id = ? AND repo_root = ? AND tool = ? AND status = 'applying'`)
+          .run(input.state, input.reviewId, input.repoRoot, input.tool);
+        if (!update.changes) throw new Error("Review is no longer in progress");
+      }
       if (input.recommendation.signal && input.changedFiles?.length) {
         db.query("INSERT INTO recommendation_signals (attempt_id, signal, project) VALUES (?, ?, ?)").run(
           attempt.lastInsertRowid,

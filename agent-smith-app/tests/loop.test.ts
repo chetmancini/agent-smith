@@ -1383,6 +1383,148 @@ describe("loop", () => {
     ]);
   });
 
+  async function review(args: string[], runAgent?: AgentRunner, code = 0) {
+    const { io, getStdout } = createIo();
+    const status = await runCli(["review", ...args, "--format", "json"], io, {
+      loop: {
+        repoRoot,
+        runAgent:
+          runAgent ??
+          (() => {
+            throw new Error("Unexpected host invocation");
+          }),
+      },
+    });
+    expect(status).toBe(code);
+    return JSON.parse(getStdout());
+  }
+
+  function defer(...files: string[]) {
+    const item = makeRecommendation(repoRoot, "settings", "ignored");
+    item.signal = "permissionDenials";
+    item.actions = files.map((file) => ({
+      type: "config_change",
+      description: `Edit ${file}`,
+      targetFiles: [file],
+      safeToAutoApply: false,
+    }));
+    return runLoopCli(repoRoot, ({ phase }) => {
+      expect(phase).toBe("analysis");
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ summary: "Check settings", recommendations: [item] }),
+        stderr: "",
+      };
+    });
+  }
+
+  test("queues deferred actions once, scopes decisions and approves only the selected action", async () => {
+    const first = await defer("settings.json", "other.json");
+    const ids = first.review[0].reviewIds;
+    expect(ids).toHaveLength(2);
+    const [id, other] = ids.map(String);
+    expect((await defer("settings.json", "other.json")).review[0].reviewIds).toEqual(ids);
+    expect(await review(["list"])).toHaveLength(2);
+    expect(await review(["list", "--repo-root", home])).toEqual([]);
+    expect(await review(["list", "--tool", "pi"])).toEqual([]);
+    await expect(review(["approve", id, "--tool", "pi"])).rejects.toThrow("not found");
+    await expect(review(["approve", id, "--repo-root", home])).rejects.toThrow("not found");
+    expect((await review(["show", id])).recommendation.evidence).toEqual(["Evidence for settings"]);
+    expect((await review(["dismiss", other])).status).toBe("dismissed");
+    expect((await defer("settings.json", "other.json")).review[0].reviewIds).toEqual([ids[0]]);
+    expect(await review([])).toHaveLength(1);
+    expect(await review(["list", "--all"])).toHaveLength(2);
+    await expect(review(["approve", other])).rejects.toThrow("dismissed");
+    expect((await review(["reopen", other])).status).toBe("pending");
+    const phases: string[] = [];
+    const result = await review(["approve", id], ({ phase, prompt, tool }) => {
+      expect(tool).toBe("codex");
+      expect(prompt).not.toContain("other.json");
+      expect(prompt).toContain("settings.json");
+      phases.push(phase ?? "unknown");
+      if (phase === "apply") {
+        const db = new Database(resolvePaths().dbFile, { readonly: true });
+        expect(db.query("SELECT status FROM review_queue WHERE id=?").get(id)).toEqual({ status: "applying" });
+        db.close();
+        writeFileSync(join(repoRoot, "settings.json"), "{}");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ summary: "edited", validation: [{ command: "check", outcome: "passed" }] }),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ summary: "done", outcome: "resolved", rationale: "ok", continueLoop: true }),
+        stderr: "",
+      };
+    });
+    expect(phases).toEqual(["apply", "evaluation"]);
+    expect(result.apply.changedFiles).toEqual(["settings.json"]);
+    expect(result.state).toBe("resolved");
+    expect((await review(["show", id])).status).toBe("resolved");
+    await expect(review(["approve", id])).rejects.toThrow("resolved");
+    const db = new Database(resolvePaths().dbFile, { readonly: true });
+    expect(
+      db.query("SELECT state,signal FROM recommendation_attempts JOIN recommendation_signals ON attempt_id=id").all(),
+    ).toEqual([{ state: "resolved", signal: "permissionDenials" }]);
+    db.close();
+  });
+
+  test("rejects stale targets, symlinks, superseded actions, manual proposals and expired reviews", async () => {
+    const { review: queued } = await defer("README.md", "new.md", "linked/file", "../outside", "old.md", "timed");
+    const [edit, created, linked, outside, old, timed] = queued[0].reviewIds.map(String);
+    writeFileSync(join(repoRoot, "README.md"), "changed");
+    writeFileSync(join(repoRoot, "new.md"), "created");
+    symlinkSync(home, join(repoRoot, "linked"));
+    for (const id of [edit, created, linked]) {
+      expect((await review(["show", id])).status).toBe("stale");
+      await expect(review(["approve", id])).rejects.toThrow("Targets changed");
+    }
+    await expect(review(["approve", outside])).rejects.toThrow("manual review");
+    const db = new Database(resolvePaths().dbFile);
+    db.run("UPDATE review_queue SET created_at='2020-01-01T00:00:00Z' WHERE id=?", [timed]);
+    db.close();
+    await expect(review(["approve", timed])).rejects.toThrow("30 days");
+    const next = await defer("README.md", "timed");
+    expect(next.review[0].reviewIds.every((id) => !queued[0].reviewIds.includes(id))).toBe(true);
+    await expect(review(["approve", old])).rejects.toThrow("Superseded");
+    await review(["dismiss", old]);
+    await expect(review(["reopen", old])).rejects.toThrow("Superseded");
+  });
+
+  test("approval records failed checks and interrupted attempts and never retries implicitly", async () => {
+    const [id, interrupted] = (await defer("a.md", "b.md")).review[0].reviewIds.map(String);
+    const result = await review(
+      ["approve", id],
+      ({ phase }) => {
+        expect(phase).toBe("apply");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ summary: "bad", validation: [{ command: "check", outcome: "failed" }] }),
+          stderr: "",
+        };
+      },
+      1,
+    );
+    expect(result.state).toBe("blocked");
+    expect((await review(["show", id])).status).toBe("blocked");
+    await expect(
+      review(["approve", interrupted], () => {
+        writeFileSync(join(repoRoot, "b.md"), "partial edit");
+        throw new Error("interrupted host");
+      }),
+    ).rejects.toThrow("interrupted host");
+    expect((await review(["show", interrupted])).status).toBe("blocked");
+    await expect(review(["reopen", interrupted])).rejects.toThrow("Targets changed");
+    expect((await review(["reopen", id])).status).toBe("pending");
+    const db = new Database(resolvePaths().dbFile, { readonly: true });
+    expect(db.query("SELECT state,changed_files_json FROM recommendation_attempts ORDER BY id").all()).toEqual([
+      { state: "blocked", changed_files_json: "[]" },
+      { state: "blocked", changed_files_json: '["b.md"]' },
+    ]);
+    db.close();
+  });
   test("keeps structural and out-of-tree actions for review and detects a falsely claimed edit", async () => {
     const recommendation = makeRecommendation(repoRoot, "wording", "README.md");
     const action = recommendation.actions[0];
