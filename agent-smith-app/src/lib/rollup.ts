@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { type AgentSmithEvent, eventSnippet, projectFromEvent, projectFromPath, parseEventLine } from "./events";
 import { resolvePaths, type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./paths";
-import { readEventsSince } from "./store";
+import { scanEvents } from "./store";
 
 export interface RollupResult {
   ingestedEvents: number;
@@ -239,6 +239,7 @@ export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): Ro
         }
 
         const result = { ingestedEvents: 0, skippedLines: 0, nextOffset: 0 };
+        const writeEvent = prepareEventWriter(db);
         for (const file of claim ? batches : [...batches, paths.eventsFile]) {
           const batch = file !== paths.eventsFile;
           if (batch && getCurrentOffset(db, file) > 0) {
@@ -246,15 +247,16 @@ export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): Ro
             continue;
           }
           const offset = getCurrentOffset(db, paths.eventsFile);
-          const chunk = readEventsSince(file, offset);
-          insertEvents(db, chunk.events);
-          result.ingestedEvents += chunk.events.length;
-          result.skippedLines += chunk.skippedLines;
-          result.nextOffset = batch ? 0 : chunk.nextOffset;
+          const cursor = scanEvents(file, offset, (event) => {
+            writeEvent(event);
+            result.ingestedEvents++;
+          });
+          result.skippedLines += cursor.skippedLines;
+          result.nextOffset = batch ? 0 : cursor.nextOffset;
           updateIngestionOffset(db, paths.eventsFile, result.nextOffset);
           if (batch) {
             // A crash between commit and unlink must not replay a claimed batch.
-            updateIngestionOffset(db, file, Math.max(1, chunk.nextOffset));
+            updateIngestionOffset(db, file, Math.max(1, cursor.nextOffset));
             processed.push(file);
           }
         }
@@ -276,8 +278,7 @@ export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): Ro
   }
 }
 
-function insertEvents(db: Database, events: AgentSmithEvent[]): void {
-  if (!events.length) return;
+function prepareEventWriter(db: Database): (event: AgentSmithEvent) => void {
   const insertEvent = db.query(`
       INSERT INTO events (ts, tool, session_id, event_type, metadata, cwd, project, snippet)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -329,7 +330,7 @@ function insertEvents(db: Database, events: AgentSmithEvent[]): void {
         project = COALESCE(sessions.project, excluded.project)
     `);
 
-  for (const event of events) {
+  return (event) => {
     const metadataJson = JSON.stringify(event.metadata);
     const cwd = typeof event.metadata.cwd === "string" ? event.metadata.cwd : null;
     const project = projectFromEvent(event);
@@ -370,5 +371,5 @@ function insertEvents(db: Database, events: AgentSmithEvent[]): void {
       cwd,
       project,
     );
-  }
+  };
 }

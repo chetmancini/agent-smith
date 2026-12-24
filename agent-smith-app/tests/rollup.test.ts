@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -118,24 +118,62 @@ describe("rollup and report", () => {
     expect(report.recentFailures[0]?.snippet).toBe("npm test");
   });
 
-  test("rollup skips malformed partial lines and keeps the next offset stable", () => {
-    const paths = resolvePaths(process.env);
+  test("a failed insert stops the scan and rolls back earlier writes and the cursor", () => {
+    const paths = resolvePaths();
+    const start = createEvent({ eventType: "session_start", sessionId: "stream" });
+    appendEvent(paths, start);
+    const initial = rollupEvents(paths);
+    appendEvent(paths, { ...start, event_type: "tool_attempt" });
+    appendFileSync(paths.eventsFile, "bad\n");
+    appendEvent(paths, { ...start, event_type: "tool_failure" });
+    // This record extends well beyond the first read and should only be read in full on retry.
+    appendEvent(paths, { ...start, event_type: "session_end", metadata: { detail: "🌿".repeat(40000) } });
 
-    appendEvent(
-      paths,
-      createEvent({
-        eventType: "session_start",
-        tool: "codex",
-        sessionId: "session-a",
-        metadata: { cwd: "/tmp/project-a" },
-      }),
-    );
+    const db = new Database(paths.dbFile);
+    try {
+      db.exec(`CREATE TRIGGER reject_failure BEFORE INSERT ON events WHEN NEW.event_type = 'tool_failure'
+        BEGIN SELECT RAISE(ABORT, 'test insert failure'); END;`);
+      const reads = spyOn(fs, "readSync");
+      try {
+        expect(() => rollupEvents(paths)).toThrow("test insert failure");
+        expect(reads).toHaveBeenCalledTimes(1);
+      } finally {
+        reads.mockRestore();
+      }
+      expect(readStoredOffset(paths.dbFile, paths.eventsFile)).toBe(initial.nextOffset);
+      expect(db.query("SELECT event_type FROM events").values()).toEqual([["session_start"]]);
+      expect(db.query("SELECT event_count FROM sessions").values()).toEqual([[1]]);
+      expect(db.query("SELECT sum(count) FROM daily_rollup").values()).toEqual([[1]]);
 
-    writeFileSync(paths.eventsFile, `${readFileSync(paths.eventsFile, "utf8")}{"broken":true`);
+      db.exec("DROP TRIGGER reject_failure");
+      const nextOffset = fs.statSync(paths.eventsFile).size;
+      expect(rollupEvents(paths)).toEqual({ ingestedEvents: 3, skippedLines: 1, nextOffset });
+      expect(rollupEvents(paths)).toEqual({ ingestedEvents: 0, skippedLines: 0, nextOffset });
+      expect(db.query("SELECT event_count, failure_count FROM sessions").values()).toEqual([[4, 1]]);
+      expect(db.query("SELECT sum(count) FROM daily_rollup").values()).toEqual([[4]]);
+    } finally {
+      db.close();
+    }
+  });
 
-    const result = rollupEvents(paths);
-    expect(result.ingestedEvents).toBe(1);
-    expect(result.skippedLines).toBe(0);
+  test("rollup resumes at the last LF across partial UTF-8 writes", () => {
+    const paths = resolvePaths();
+    const event = createEvent({ eventType: "session_start", sessionId: "東京" });
+    appendEvent(paths, event);
+    const offset = fs.statSync(paths.eventsFile).size;
+    const next = Buffer.from(JSON.stringify({ ...event, event_type: "session_end" }));
+    const split = next.indexOf("東") + 1;
+    appendFileSync(paths.eventsFile, next.subarray(0, split));
+    expect(rollupEvents(paths)).toEqual({ ingestedEvents: 1, skippedLines: 0, nextOffset: offset });
+    expect(readStoredOffset(paths.dbFile, paths.eventsFile)).toBe(offset);
+
+    appendFileSync(paths.eventsFile, next.subarray(split));
+    expect(rollupEvents(paths)).toEqual({ ingestedEvents: 0, skippedLines: 0, nextOffset: offset });
+    appendFileSync(paths.eventsFile, "\n");
+    const nextOffset = offset + next.length + 1;
+    expect(rollupEvents(paths)).toEqual({ ingestedEvents: 1, skippedLines: 0, nextOffset });
+    expect(readStoredOffset(paths.dbFile, paths.eventsFile)).toBe(nextOffset);
+    expect(rollupEvents(paths)).toEqual({ ingestedEvents: 0, skippedLines: 0, nextOffset });
   });
 
   test("rollup persists offset reset when events file is truncated without new events", () => {

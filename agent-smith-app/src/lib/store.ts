@@ -51,7 +51,7 @@ export function readEventsSince(eventsFile: string, offset = 0): EventChunk {
   return { events, ...cursor };
 }
 
-function scanEvents(eventsFile: string, offset: number, visit: (event: AgentSmithEvent) => void) {
+export function scanEvents(eventsFile: string, offset: number, visit: (event: AgentSmithEvent) => void) {
   const fd = openEvents(eventsFile);
   if (fd === null) return { nextOffset: 0, skippedLines: 0 };
   try {
