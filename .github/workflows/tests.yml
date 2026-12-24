@@ -170,6 +170,10 @@ jobs:
         with:
           bun-version: 1.4.5
 
+      - name: Install test discovery dependency
+        if: matrix.check == 'test'
+        run: sudo apt-get update && sudo apt-get install -y jq
+
       - name: Install OpenCode plugin dependencies
         working-directory: opencode-plugin
         run: bun install --frozen-lockfile

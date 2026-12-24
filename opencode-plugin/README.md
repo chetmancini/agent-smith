@@ -4,6 +4,8 @@ OpenCode plugin for [Agent Smith](https://github.com/chetmancini/agent-smith) â€
 
 ## Installation
 
+Post-edit test discovery requires Bash and `jq` on your PATH. The package includes the shared test discovery script.
+
 ### Via opencode.json (recommended)
 
 Add to your `opencode.json`:
@@ -17,7 +19,7 @@ Add to your `opencode.json`:
 
 ### From local clone
 
-If you've cloned the agent-smith repo:
+In a local clone, run `make opencode-install opencode-build` from the repo root before adding the plugin. Rebuild after changing the plugin or `scripts/find-test-target.sh`.
 
 ```json
 {

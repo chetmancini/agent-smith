@@ -21,7 +21,11 @@ interface SharedTestTarget {
   test_command?: string[]
 }
 
-const sharedHelperPath = fileURLToPath(new URL("../../../scripts/find-test-target.sh", import.meta.url))
+// Source tests use the repo helper. The package ships a copy beside dist/index.js.
+const sharedHelperPath = fileURLToPath(new URL(
+  import.meta.url.endsWith(".ts") ? "../../../scripts/find-test-target.sh" : "./find-test-target.sh",
+  import.meta.url,
+))
 
 /**
  * Find the test file and command for a given source file

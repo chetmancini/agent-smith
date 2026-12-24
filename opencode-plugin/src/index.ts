@@ -8,6 +8,7 @@
  * native event system for Agent Smith's OpenCode integration.
  */
 
+import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 import {
   metricsOnSessionStart,
@@ -385,14 +386,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
       const fileEditTools = new Set(["edit", "write", "patch", "multiedit", "apply_patch"])
       if (fileEditTools.has(toolName.toLowerCase())) {
         for (const filePath of editedFilePaths) {
-          const testInfo = findTestForFile(filePath)
+          const testInfo = findTestForFile(resolve(directory, filePath))
           if (!testInfo) {
             continue
           }
 
           const cmdString = testInfo.testCommand.join(" ")
           try {
-            const result = await $.nothrow()`${{ raw: cmdString }}`.quiet()
+            const result = await $.nothrow()`${testInfo.testCommand}`.quiet()
             const passed = result.exitCode === 0
             metricsOnTestResult(passed, cmdString, filePath, sessionId)
 

@@ -276,7 +276,7 @@ describe("AgentSmithPlugin", () => {
     expect(shellCalls).toHaveLength(3)
     for (const call of shellCalls) {
       expect(call.nothrow).toBe(true)
-      expect(call.expressions[0]).toEqual({ raw: testInfo?.testCommand.join(" ") })
+      expect(call.expressions[0]).toEqual(testInfo?.testCommand)
     }
   })
 
