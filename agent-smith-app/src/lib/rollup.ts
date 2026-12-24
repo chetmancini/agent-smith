@@ -135,7 +135,6 @@ function initializeSchema(db: Database): void {
         auto_denial_count=(SELECT COUNT(*) FROM events WHERE events.tool=sessions.tool AND events.session_id=sessions.session_id
           AND event_type='permission_auto_denied');
     `);
-    inheritProjects(db);
   }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_tool_id ON sessions(tool, session_id);
@@ -162,9 +161,9 @@ function initializeSchema(db: Database): void {
         if (project !== row.project) update.run(project, row.id);
       }
     }
-    inheritProjects(db);
     db.exec("PRAGMA user_version = 1");
   }
+  if (migrate || version.user_version < 1) inheritProjects(db);
 }
 
 // Shell hooks often supply cwd only on session_start. Keep explicit per-event projects.
