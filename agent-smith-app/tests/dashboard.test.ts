@@ -318,6 +318,9 @@ describe("dashboard", () => {
     expect(html).not.toContain(malicious);
     expect(html).not.toMatch(/sensitive-session|private command|sensitive error|private prompt|private\/root/);
     expect(html).not.toContain("<script src=");
+    expect(html.match(/data:font\/woff2;base64,/g)).toHaveLength(2);
+    expect(html).toContain("font-src data:");
+    expect(html).toContain("SIL OPEN FONT LICENSE");
     const payload = JSON.parse(html.match(/id="snapshot" type="application\/json">(.+?)<\/script>/)?.[1] ?? "");
     expect(payload.issues[0].operation).toBe(malicious);
     await expect(cli("dashboard", "--output", path)).rejects.toThrow("EEXIST");

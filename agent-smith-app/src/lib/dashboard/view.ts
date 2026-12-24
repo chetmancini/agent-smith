@@ -37,7 +37,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   };
   const icon = (name: string, size = 16) =>
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[name]}"/></svg>`;
-  const colors = ["#64e5af", "#72b5ff", "#b69afc", "#ffae74", "#f27fa7", "#6cd6e8"];
+  const colors = ["#b6ff45", "#54e5c1", "#8dc9ff", "#ffac52", "#f2e4a6", "#d5a8ff"];
   const names = new Map(
     ["Claude", "OpenCode", "Codex", "Gemini", "Pi", "Grok"].map((name) => [name.toLowerCase(), name]),
   );
@@ -51,7 +51,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   const projects = [...new Set(entries.flatMap((item) => (item.project ? [item.project] : [])))].sort();
   const color = (name: string) => colors[agents.indexOf(name) % colors.length];
   const dot = (tone: string) => `<i class="dot" style="--tone:${tone}"></i>`;
-  const label = (key: string) => `<span class="key">${dot(color(key))}${agent(key)}</span>`;
+  const label = (key: string) => `<span class="key">${dot(color(key))}<span class="trunc">${agent(key)}</span></span>`;
   const link = (tab: string) =>
     `<button class="link" data-tab="${tab}">View ${tab.toLowerCase()} ${icon("right", 14)}</button>`;
   let tab = "Overview",
@@ -69,22 +69,19 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   let printing = false;
   const range = [7, 30, 90].filter((n) => !data.scope.days || n < data.scope.days);
   function select(key: string, name: string, title: string, options: string[], current: string) {
-    return `<label class="filter">${icon(name)}<select aria-label="${key}" id="${key}"><option value="">${title}</option>${options.map((value) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${key === "Agent" ? agent(value) : key === "Period" ? `Last ${value} days` : esc(value)}</option>`).join("")}</select>${icon("down", 14)}</label>`;
+    return `<label class="filter">${icon(name)}<select ${options.length ? "" : "disabled"} aria-label="${key}" id="${key}"><option value="">${title}</option>${options.map((value) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${key === "Agent" ? agent(value) : key === "Period" ? `Last ${value} days` : esc(value)}</option>`).join("")}</select>${icon("down", 14)}</label>`;
   }
   function spark(model: Summary, key: Metric | "resolved" | "affected") {
     const values = model.buckets.map((b) => b[key]);
     const max = Math.max(1, ...values);
     if (values.length < 2) return "";
-    const pts = values.map((v, i) => [(i / (values.length - 1)) * 106, 34 - (v / max) * 30]);
-    const path = pts
-      .map(([x, y], i) => {
-        if (!i) return `M${x} ${y}`;
-        const [prev, py] = pts[i - 1];
-        const mid = (prev + x) / 2;
-        return `C${mid} ${py} ${mid} ${y} ${x} ${y}`;
+    const width = 106 / values.length;
+    return `<svg class="spark" aria-hidden="true" viewBox="0 0 106 40" preserveAspectRatio="none">${values
+      .map((v, i) => {
+        const h = Math.max(1, Math.round((36 * v) / max));
+        return `<rect x="${i * width}" y="${39 - h}" width="${width * 0.75}" height="${h}" fill="var(--tone)" opacity="${0.3 + (0.7 * v) / max}"/>`;
       })
-      .join(" ");
-    return `<svg class="spark" aria-hidden="true" viewBox="0 0 106 40" preserveAspectRatio="none"><defs><linearGradient id="${key}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="var(--tone)" stop-opacity=".24"/><stop offset="1" stop-color="var(--tone)" stop-opacity="0"/></linearGradient></defs><path fill="url(#${key})" d="${path}V40H0Z"/><path fill="none" stroke="var(--tone)" stroke-width="1.8" vector-effect="non-scaling-stroke" d="${path}"/></svg>`;
+      .join("")}</svg>`;
   }
   function stats(m: Summary) {
     const count = m.sessions.length;
@@ -106,14 +103,15 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
       detail: string,
       tone: string,
     ) =>
-      `<div class="card stat" style="--tone:${tone}"><h3>${icon(symbol, 17)}${title}</h3><strong>${value === null ? "—" : num(value)}</strong>${value === null ? "" : spark(m, key)}<p>${detail}</p></div>`;
+      `<button class="stat" data-tab="${key === "affected" ? "Issues" : key === "resolved" ? "Fixes" : key === "calls" && !m.callsAvailable ? "Coverage" : "Sessions"}" style="--tone:${tone}"><span class="stat-label">${icon(symbol, 17)}${title}</span><span class="reading"><strong>${value === null ? "—" : num(value)}</strong>${value === null ? "" : spark(m, key)}</span><span class="stat-detail">${detail}</span></button>`;
     return `<section class="stats">
       ${stat("sessions", "activity", "Sessions", count, `${n} project${n === 1 ? "" : "s"} · ${m.agents.length} agent${m.agents.length === 1 ? "" : "s"}`, colors[0])}
       ${stat("calls", "calls", "Tool calls", m.callsAvailable ? m.calls : null, callsDetail, colors[1])}
       ${stat("affected", "Issues", "Sessions with issues", m.affected, count ? `${pct(m.affected, count)} of sessions` : "No sessions", colors[3])}
       ${stat("resolved", "Fixes", "Fixes resolved", m.resolved, m.fixes.length ? `${num(m.fixes.length)} attempted · ${pct(m.resolved, m.fixes.length)} resolved` : "No recorded attempts", colors[2])}
-    </section>${tab === "Coverage" ? "" : `<div class="coverage-link row"><p>Check which events each agent can record.</p>${link("Coverage")}</div>`}`;
+    </section>`;
   }
+  let inspectPoint: ((index: number) => void) | undefined;
   function trend(m: Summary) {
     if (!m.callsAvailable && metric === "calls") metric = "sessions";
     const tone = { sessions: colors[0], calls: colors[1], issues: colors[3] }[metric];
@@ -121,47 +119,90 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
     const peak = Math.max(...values);
     const factor = 10 ** Math.max(0, Math.floor(Math.log10(Math.max(1, peak) / 4)));
     const tick = Math.max(1, Math.ceil(peak / (4 * factor))) * factor;
-    const peakDay = m.buckets[values.indexOf(peak)];
     const formatDay = (b: Summary["buckets"][number]) =>
       b.at === b.until ? date(b.at) : `${date(b.at)} – ${date(b.until)}`;
+    const n = values.length;
+    const x = (i: number) => ((i + 0.5) * 100) / n;
+    const y = (i: number) => 100 - (values[i] * 25) / tick;
+    const path = values.map((_, i) => `${i ? "L" : "M"}${x(i) * 10} ${y(i) * 2}`).join(" ");
     const ticks = Array.from(
       { length: 5 },
       (_, i) =>
         `<div class="tick" style="bottom:${i * 25}%"><span>${(i * tick).toLocaleString("en-US", { notation: "compact" })}</span></div>`,
     ).join("");
-    const columns = m.buckets
-      .map((b, i) => {
-        const text = `${formatDay(b)}\n${num(b.sessions)} sessions · ${m.callsAvailable ? num(b.calls) : "—"} calls\n${num(b.issues)} issues · ${num(b.resolved)} resolved fixes`;
-        return `<span class="column" role="img" tabindex="0" aria-label="${text}" style="--x:${(100 * (i + 0.5)) / values.length}%"><i style="height:${(values[i] / tick) * 25}%"></i></span>`;
-      })
-      .join("");
-    const labels = Math.min(window.innerWidth < 600 ? 4 : 7, values.length);
-    return `<section class="card"><div class="row"><h2>Activity over time</h2><div class="segment">${Object.entries(
-      metrics,
-    )
-      .filter(([key]) => key !== "calls" || m.callsAvailable)
-      .map(([key, name]) => `<button data-metric="${key}" aria-pressed="${key === metric}">${name}</button>`)
-      .join("")}</div></div>
-      <div class="plot">${ticks}<div class="columns" style="--tone:${tone}">${columns}</div></div>
-      <div class="axis" style="justify-content:${labels === 1 ? "center" : "space-between"}">${Array.from({ length: labels }, (_, i) => `<span>${date(m.buckets[Math.round((i * (values.length - 1)) / Math.max(1, labels - 1))].at)}</span>`).join("")}</div>
-      <div class="caption">${dot(tone)}${m.step === 1 ? "Daily" : `${m.step}-day`} ${metric === "sessions" ? "unique sessions" : metrics[metric].toLowerCase()} <span>·</span> ${peak ? `Peak of ${num(peak)} on ${formatDay(peakDay)}` : "None recorded"}</div></section>`;
+    const labels = Math.min(n, 7);
+    const peakIndex = values.indexOf(peak);
+    inspectPoint = (index) => {
+      const b = m.buckets[index];
+      const plot = get("trace");
+      const slider = get("cursor") as HTMLInputElement;
+      slider.value = String(index);
+      plot.style.setProperty("--x", `${x(index)}%`);
+      plot.style.setProperty("--y", `${y(index)}%`);
+      plot.classList.toggle("align-end", x(index) > 55);
+      plot.classList.toggle("align-bottom", y(index) < 25);
+      get("pin").textContent = `${num(values[index])} · ${formatDay(b)}`;
+      const details = [
+        `${num(b.sessions)} sessions`,
+        `${m.callsAvailable ? num(b.calls) : "—"} calls`,
+        `${num(b.issues)} issues`,
+        `${num(b.resolved)} resolved`,
+      ];
+      get("readout").innerHTML =
+        `<strong>${formatDay(b)}</strong>${details.map((value) => `<span>${value}</span>`).join("")}`;
+      slider.setAttribute("aria-valuetext", [formatDay(b), ...details].join(", "));
+    };
+    return `<section class="card trace" style="--tone:${tone}"><div class="row"><h2>Activity trace</h2>
+      <div class="segment">${Object.entries(metrics)
+        .filter(([key]) => key !== "calls" || m.callsAvailable)
+        .map(([key, name]) => `<button data-metric="${key}" aria-pressed="${key === metric}">${name}</button>`)
+        .join("")}</div></div>
+      <div class="plot" id="trace">${ticks}
+      ${
+        n > 1
+          ? `<svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="phosphor" x2="0" y2="1"><stop stop-color="var(--tone)" stop-opacity=".42"/><stop offset="1" stop-color="var(--tone)" stop-opacity=".035"/></linearGradient></defs>
+        <path d="${path} V200 H${x(0) * 10}Z" fill="url(#phosphor)"/>
+        <path d="${path}" class="signal" fill="none" stroke="var(--tone)" stroke-width="2.2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      </svg>`
+          : `<i class="single" style="height:${100 - y(0)}%"></i>`
+      }
+      ${values.map((_, i) => `<i class="point" style="left:${x(i)}%;top:${y(i)}%"></i>`).join("")}
+      <div class="cross"><i></i><b id="pin"></b></div>
+      <input id="cursor" aria-label="Inspect ${metrics[metric]} by period" type="range" min="0" max="${n - 1}" value="${peakIndex}">
+      </div>
+      <div class="axis">${Array.from({ length: labels }, (_, i) => {
+        const j = Math.round((i * (n - 1)) / Math.max(1, labels - 1));
+        return `<span style="left:${x(j)}%">${date(m.buckets[j].at)}</span>`;
+      }).join("")}</div>
+      <div class="caption" id="readout"></div>
+      <div class="trace-meta"><span>${m.step === 1 ? "Daily" : `${m.step}-day`} ${metric === "sessions" ? "unique sessions" : metrics[metric].toLowerCase()}</span><span>${peak ? `Peak ${num(peak)} / ${formatDay(m.buckets[peakIndex])}` : "None recorded"}</span></div></section>`;
   }
   function distribution(m: Summary) {
-    let offset = 0;
     const total = m.sessions.length;
+    const ticks = Array.from(
+      { length: 100 },
+      (_, i) =>
+        `<path d="M100 3v${i % 5 === 0 ? 8 : 4}" transform="rotate(${i * 3.6} 100 100)" stroke="${i % 5 === 0 ? "#86958b" : "#445046"}"/>`,
+    ).join("");
+    let offset = 0;
     const arcs = m.agents
       .map((a) => {
         const part = (a.sessions / total) * 100;
-        const gap = m.agents.length === 1 ? 0 : Math.min(0.8, part * 0.2);
-        const arc = `<circle cx="80" cy="80" r="67" fill="none" stroke="${color(a.name)}" stroke-width="16" pathLength="100" stroke-dasharray="${part - gap} 100" stroke-dashoffset="${-offset}" transform="rotate(-90 80 80)"/>`;
+        const gap = m.agents.length === 1 ? 0 : Math.min(0.7, part * 0.2);
+        const arc = `<circle cx="100" cy="100" r="76" fill="none" stroke="${color(a.name)}" stroke-width="17" pathLength="100" stroke-dasharray="${part - gap} 100" stroke-dashoffset="${-offset}" transform="rotate(-90 100 100)"/>`;
         offset += part;
         return arc;
       })
       .join("");
-    return `<section class="card"><h2>Sessions by agent</h2>${
+    return `<section class="card mix"><div class="row"><h2>Agent mix</h2>${link("Coverage")}</div>${
       total
-        ? `<div class="ring"><svg aria-hidden="true" viewBox="0 0 160 160">${arcs}</svg><div><b>${num(total)}</b><small>Sessions</small></div></div>
-      ${m.agents.map((a) => `<button class="rank" data-agent="${esc(a.name)}">${label(a.name)}<span>${num(a.sessions)}</span><span>${pct(a.sessions, total)}</span></button>`).join("")}`
+        ? `<div class="mix-body"><div class="ring">
+        <svg aria-hidden="true" viewBox="0 0 200 200">${ticks}
+        <circle cx="100" cy="100" r="60" fill="none" stroke="#344238"/>${arcs}
+        <circle cx="100" cy="100" r="76" fill="none" stroke="var(--panel)" stroke-width="18" pathLength="100" stroke-dasharray=".17 .83" transform="rotate(-90 100 100)"/>
+        </svg><div><b>${num(total)}</b><small>Sessions</small></div></div>
+        <div class="roster">${m.agents.map((a) => `<button class="rank" data-agent="${esc(a.name)}" aria-pressed="${a.name === tool}" ${data.scope.tool ? "disabled" : ""}>${label(a.name)}<span>${num(a.sessions)}</span><span>${pct(a.sessions, total)}</span></button>`).join("")}</div></div>`
         : empty("agents", "No sessions", "Only fix history matches this scope.")
     }</section>`;
   }
@@ -180,7 +221,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
               .map(
                 (p) => `<tr>
       <td>${p.name ? `<button data-project="${esc(p.name)}">${icon("folder", 15)}<span class="trunc">${project(p.name)}</span></button>` : "Unassigned"}</td>
-      <td>${num(p.sessions)}</td><td>${p.callsAvailable ? num(p.calls) : "—"}</td><td>${pct(p.affected, p.sessions)}</td></tr>`,
+      <td>${num(p.sessions)}</td><td>${p.callsAvailable ? num(p.calls) : "—"}</td><td><span class="severity" style="--ratio:${(100 * p.affected) / p.sessions}%">${pct(p.affected, p.sessions)}</span></td></tr>`,
               )
               .join(""),
           )
@@ -346,20 +387,25 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
           : empty("Sessions", "No matching sessions", "Try a broader filter.")
       }${pager(m.sessions.length)}</section>`;
   }
+  function initializeCursor(cursor: HTMLInputElement) {
+    inspectPoint?.(cursor.valueAsNumber);
+  }
   function render() {
+    inspectPoint = undefined;
     const m = calculate(data, { tool, project: repo, days });
     get("nav").innerHTML = tabs
       .map(
-        (name) =>
-          `<button data-tab="${name}" ${tab === name ? 'aria-current="page"' : ""}>${icon(name)}${name}</button>`,
+        (name, i) =>
+          `<button aria-keyshortcuts="${i + 1}" data-tab="${name}" ${tab === name ? 'aria-current="page"' : ""}><kbd>${i + 1}</kbd>${name}</button>`,
       )
       .join("");
     const heading = tab === "Overview" ? "Activity overview" : tab === "Fixes" ? "Fix history" : tab;
     const period = m.end
       ? `${date(m.from, true)}${m.from === m.end ? "" : ` – ${date(m.end, true)}`} · UTC`
       : "No matching records";
-    const title = `<div class="row title"><div><h1>${heading}</h1><p>${period}</p></div>
+    const title = `<div class="row title"><div class="heading"><h1>${heading}</h1><p>${period}</p></div>
       <div class="tools">
+      ${tool || repo || days || state || session || category ? '<button class="link clear" id="clear" aria-keyshortcuts="Escape">Reset ×</button>' : ""}
       ${select("Agent", "agents", data.scope.tool ? agent(data.scope.tool) : "All agents", data.scope.tool ? [] : agents, tool)}
       ${select("Project", "folder", data.scope.project ? project(data.scope.project) : "All projects", data.scope.project ? [] : projects, repo)}
       ${select("Period", "calendar", data.scope.days ? `${data.scope.days} day${data.scope.days === 1 ? "" : "s"}` : "All time", range.map(String), String(days))}
@@ -378,12 +424,14 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
         <span>$${m.usage.cost.toFixed(2)} estimated cost</span></section>`
           : ""
       }
-      <div class="card row"><h2>Other activity</h2><span>${recorded("subagent_start")} subagents started</span><span>${recorded("clarifying_question")} clarifications</span><span>${recorded("context_compression")} context compactions</span></div>`;
+      <div class="card row auxiliary"><h2>Other activity</h2><span>${num(m.events)} events</span><span>${recorded("subagent_start")} subagents started</span><span>${recorded("clarifying_question")} clarifications</span><span>${recorded("context_compression")} context compactions</span></div>`;
     get("content").innerHTML =
       title +
       (m.end
         ? stats(m) + (tab === "Overview" ? overview() : details(m))
         : `<section class="card">${empty("activity", "No matching activity", entries.length ? "Try a different project or agent." : "Check the report filters or run <code>agent-smith doctor</code> to verify collection.")}</section>`);
+    const cursor = get("cursor") as HTMLInputElement | null;
+    if (cursor) initializeCursor(cursor);
   }
   get("print").innerHTML = `${icon("print")}Print report`;
   get("print").onclick = () => window.print();
@@ -399,8 +447,38 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
     session = 0;
     page = 0;
   }
+  function clearScope() {
+    tool = "";
+    repo = "";
+    days = 0;
+    reset();
+    render();
+  }
+  document.addEventListener("keydown", (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Escape" && get("clear")) return clearScope();
+    if (event.target instanceof HTMLSelectElement) return;
+    if (/^[1-5]$/.test(event.key)) {
+      event.preventDefault();
+      get("nav").querySelectorAll("button")[Number(event.key) - 1].click();
+    }
+  });
+  document.addEventListener("input", (event) => {
+    if (event.target instanceof HTMLInputElement && event.target.id === "cursor")
+      inspectPoint?.(event.target.valueAsNumber);
+  });
+  document.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse" || !(event.target instanceof HTMLInputElement) || event.target.id !== "cursor")
+      return;
+    const input = event.target;
+    const bounds = input.getBoundingClientRect();
+    const max = Number(input.max);
+    const index = Math.max(0, Math.min(max, Math.floor(((event.clientX - bounds.left) / bounds.width) * (max + 1))));
+    if (index !== input.valueAsNumber) inspectPoint?.(index);
+  });
   document.addEventListener("change", (event) => {
-    const el = event.target as HTMLSelectElement;
+    const el = event.target;
+    if (!(el instanceof HTMLSelectElement)) return;
     page = 0;
     if (el.id === "Type") category = el.value;
     else if (el.id === "Outcome") state = el.value;
@@ -416,13 +494,14 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
   document.addEventListener("click", (event) => {
     const button = (event.target as Element).closest("button");
     if (!button || button.id === "print") return;
+    if (button.id === "clear") return clearScope();
     const attrs = button.dataset;
     if (attrs.metric) metric = attrs.metric as Metric;
     else if (attrs.page) page += Number(attrs.page);
     else {
       reset();
       if (attrs.tab) tab = attrs.tab;
-      if (attrs.agent) tool = data.scope.tool ? "" : attrs.agent;
+      if (attrs.agent) tool = data.scope.tool || attrs.agent === tool ? "" : attrs.agent;
       if (attrs.project) repo = data.scope.project ? "" : attrs.project;
       if (attrs.kind || attrs.session) {
         tab = "Issues";
@@ -434,7 +513,10 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
     if (attrs.metric)
       document.querySelector<HTMLButtonElement>(`[data-metric="${metric}"]`)?.focus({ preventScroll: true });
     else if (attrs.page) document.querySelector(".pager")?.closest("section")?.scrollIntoView();
-    else window.scrollTo(0, 0);
+    else {
+      if (attrs.tab) document.querySelector<HTMLButtonElement>("nav [aria-current]")?.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
   });
   render();
 }

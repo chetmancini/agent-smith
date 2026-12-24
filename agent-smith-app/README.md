@@ -64,6 +64,10 @@ bun run pack:check
 - `demo`: run an isolated full-loop sandbox that simulates Claude fixing a tiny todo app, emits tool-call telemetry, writes reports, drives the loop, and keeps the watch open until `q`; inside tmux it opens a side pane for the `Claude Working` log and otherwise falls back to an embedded pane
 - `doctor`: verify Claude, Gemini, Codex, OpenCode, Pi, and Grok integration state when their binaries are installed
 
+## Live watch
+
+Run `agent-smith watch` in a terminal. The trace shows events per minute for the last 15 minutes. The session meter splits sessions into active (green), needs attention (yellow) and finished (cyan). A session with an alert counts only in the yellow segment, even when active. Press **R** to reload history or **Q** or **Esc** to quit.
+
 ## Activity dashboard
 
 ```bash
@@ -73,7 +77,9 @@ agent-smith dashboard --tool claude --project site --days 30 --format json
 agent-smith report --format html > overview.html
 ```
 
-Open the HTML file locally. Switch the trend between sessions, tool calls and issues. Select an agent or project to filter all views. In **Sessions**, click an issue count to open the matching issues. **Fixes** shows each recorded improvement attempt, including blocked and partial outcomes. Print the selected view or save it as a PDF from the browser.
+Open the HTML file locally. Both typefaces and the charts are embedded in the file. Press **1–5** to switch between Overview, Issues, Fixes, Sessions and Coverage. Select an agent or project to filter all views. Press **Esc** to reset browser filters.
+
+Switch the activity trace between sessions, tool calls and issues. Move over the plot, drag on a touch screen or focus the chart and use the arrow keys to inspect a period. The amber marker starts at the peak. In **Sessions**, click an issue count to open the matching issues. **Fixes** shows each recorded improvement attempt, including blocked and partial outcomes. Print the selected view or save it as a PDF from the browser.
 
 - The CLI ingests queued events before taking a snapshot. It needs no model, network connection or web server. Generate another report to see later activity.
 - `--days N` counts UTC calendar days ending on the newest matching event or fix. Browser date filters stay anchored to the snapshot. Sessions count once overall and once per period in which they had activity. Projects use directory basenames.
