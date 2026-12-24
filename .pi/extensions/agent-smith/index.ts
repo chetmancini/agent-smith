@@ -31,14 +31,14 @@ function transcriptPath(ctx: ExtensionContext): string {
 function runHook(
   scriptName: string,
   payload: Record<string, unknown>,
-  extraEnv: Record<string, string> = {},
+  options: { cwd?: string; env?: Record<string, string> } = {},
 ): { stdout: string; stderr: string; status: number } {
   const proc = spawnSync("bash", [join(HOOKS_ROOT, scriptName)], {
-    cwd: REPO_ROOT,
+    cwd: options.cwd ?? REPO_ROOT,
     env: {
       ...process.env,
       AGENT_SMITH_TOOL: "pi",
-      ...extraEnv,
+      ...options.env,
     },
     input: `${JSON.stringify(payload)}\n`,
     encoding: "utf8",
@@ -170,7 +170,7 @@ function testResultPayload(event: ToolResultEvent, ctx: ExtensionContext): Recor
     case "write":
       return {
         tool_input: {
-          file_path: typeof event.input.path === "string" ? event.input.path : "",
+          file_path: typeof event.input.path === "string" && event.input.path ? resolve(ctx.cwd, event.input.path) : "",
         },
         session_id: sessionId(ctx),
       };
@@ -217,7 +217,7 @@ function onSessionCompact(_event: SessionCompactEvent, ctx: ExtensionContext): v
       session_id: sessionId(ctx),
       transcript_path: transcriptPath(ctx),
     },
-    { COMPACT_TRIGGER: "unknown" },
+    { env: { COMPACT_TRIGGER: "unknown" } },
   );
 }
 
@@ -271,7 +271,7 @@ function onToolResult(event: ToolResultEvent, ctx: ExtensionContext): void {
 
   const testPayload = testResultPayload(event, ctx);
   if (testPayload) {
-    runHook("test-result.sh", testPayload);
+    runHook("test-result.sh", testPayload, { cwd: ctx.cwd });
   }
 }
 
