@@ -139,6 +139,12 @@ export function openHistoryDatabase(paths: AgentSmithPaths): Database {
     );
     CREATE INDEX IF NOT EXISTS idx_review_scope ON review_queue(repo_root, tool, project, recommendation_id);
 
+    CREATE TABLE IF NOT EXISTS review_claims (
+      review_id INTEGER PRIMARY KEY REFERENCES review_queue(id),
+      hostname TEXT NOT NULL,
+      pid INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS recommendation_signals (
       attempt_id INTEGER PRIMARY KEY REFERENCES recommendation_attempts(id),
       signal TEXT NOT NULL,
@@ -517,6 +523,7 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
           WHERE id = ? AND repo_root = ? AND tool = ? AND status = 'applying'`)
           .run(input.state, input.reviewId, input.repoRoot, input.tool);
         if (!update.changes) throw new Error("Review is no longer in progress");
+        db.query("DELETE FROM review_claims WHERE review_id=?").run(input.reviewId);
       }
       if (input.recommendation.signal && input.changedFiles?.length) {
         db.query("INSERT INTO recommendation_signals (attempt_id, signal, project) VALUES (?, ?, ?)").run(

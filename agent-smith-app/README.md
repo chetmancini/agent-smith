@@ -79,7 +79,7 @@ Open the HTML file locally. Switch the trend between sessions, tool calls and is
 - `--days N` counts UTC calendar days ending on the newest matching event or fix. Browser date filters stay anchored to the snapshot. Sessions count once overall and once per period in which they had activity. Projects use directory basenames.
 - Tool calls count recorded attempts. Issues include failures, permission denials and repeated test failures. A tool and command failure with the same call ID in one session and project count once. Clarifications and compactions appear separately. Capture varies by host.
 - A resolved fix is an attempt accepted by the loop evaluator. For edits with a tracked signal, **Fixes** also compares the share of sessions with failures, permission denials, clarifications, context compression or test loops, depending on what the recommendation targeted.
-- Each comparison uses the same agent and project (the explicit project filter or the repository basename) within the visible 14 days on either side of the recorded attempt. It counts each session once and excludes sessions spanning a boundary. Fewer than five sessions on either side yields **insufficient data**. An empty sample has a null rate in JSON. New activity can change these results. A lower rate alone cannot establish that an edit caused the change. Older attempts without a signal remain unmeasured.
+- Each comparison uses the same agent and project (the explicit project filter or the repository basename) within the visible 14 days on either side of the recorded attempt. It counts each session once and excludes sessions spanning the edit, the comparison window or the selected date range. Partial sessions still appear in the activity totals. Fewer than five sessions on either side yields **insufficient data**. An empty sample has a null rate in JSON. New activity can change these results. A lower rate alone cannot establish that an edit caused the change. Older attempts without a signal remain unmeasured.
 - Usage shows input and output tokens and estimated USD cost where session totals exist. It excludes sessions spanning multiple projects or starting before the selected window. Run the shell rollup to update transcript costs.
 - `--output FILE` creates a new private file and defaults to HTML. Use `--format text|json|html` to choose a format. Existing files are left intact.
 
@@ -108,6 +108,12 @@ agent-smith review approve 12 --repo-root /path/to/site
 
 **Approve runs the original host immediately.** It applies just the selected action, checks the target changes and reported validation, then asks for evaluation when files changed and checks did not fail. It records the outcome in loop history. It never starts another iteration. Inspect the diff afterward. Listing, showing, dismissing and reopening do not invoke an agent.
 
-- Matching actions on unchanged files reuse their IDs. A dismissal stays in effect for that version. Reopen a dismissed, blocked or unchanged (`no_changes`) action to reconsider it.
+- Matching actions on unchanged files reuse their review IDs within the same repository, host and project, even if the agent changes the recommendation ID. A dismissal stays in effect for that version. Reopen a dismissed, blocked or unchanged (`no_changes`) action to reconsider it.
 - A proposal becomes stale after 30 days, when a newer version replaces it, or when a target is created, removed, edited or replaced with a symlink. Run the loop for a fresh proposal. Actions without eligible local targets are available for manual review only.
 - The private local SQLite database retains the proposed action, rationale, evidence and target digests. Review text and JSON can contain sensitive information. The offline dashboard excludes queue contents.
+
+#### Recover an interrupted approval
+
+If an approval stays in `applying` after a crash, run `agent-smith review show 12` with the affected ID. Confirm that the host agent has stopped and inspect the working tree for partial edits, including new files. Then run `agent-smith review recover 12 --inspected` on the original machine.
+
+Recovery checks that the recorded CLI process has exited and moves the action to `blocked` without running the agent. It refuses recovery if it cannot verify the owner, including for claims recorded before ownership tracking. Use `review reopen 12` to retry an unchanged proposal. If the targets changed, run the loop for a fresh proposal.

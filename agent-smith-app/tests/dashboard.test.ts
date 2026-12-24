@@ -190,6 +190,31 @@ describe("dashboard", () => {
     ).toBe("lower");
     expect(await cli("dashboard")).toContain("Failures · lower");
     expect(renderHtml(data)).not.toContain("hidden.md");
+    // Restrict the view to May 15–30. Hidden activity cannot turn a partial
+    // session into an apparently clean session on either side of the edit.
+    for (let i = 0; i < 5; i++) {
+      add(`long-${i}`, "01T12", "command_failure");
+      add(`long-${i}`, "15T12", "tool_attempt");
+      add(`spanning-${i}`, "14T12", "command_failure");
+      add(`spanning-${i}`, "16T14", "tool_attempt");
+    }
+    add("before-1", "14T23", "command_failure");
+    const full = collectDashboard();
+    const filtered = collectDashboard(paths, { days: 16 });
+    expect(renderHtml(filtered)).not.toContain("2026-05-14");
+    expect(summarize(full).fixes[2].measurement?.before).toMatchObject({ sessions: 5, affected: 3 });
+    for (const result of [
+      summarize(full, { days: 16 }),
+      summarize(filtered),
+      summarize(JSON.parse(JSON.stringify(filtered))),
+    ]) {
+      expect(result.fixes[2].measurement).toMatchObject({
+        before: { sessions: 4, affected: 2 },
+        after: { sessions: 5, affected: 1 },
+        status: "insufficient_data",
+      });
+      expect(result.sessions.length).toBeGreaterThan(20);
+    }
     const legacy = new Database(paths.dbFile);
     legacy.run("DROP TABLE recommendation_signals");
     legacy.close();

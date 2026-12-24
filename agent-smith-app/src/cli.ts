@@ -73,7 +73,7 @@ function usage(theme: TerminalTheme = createTerminalTheme()): string {
   agent-smith dashboard [--tool TOOL] [--project NAME] [--days N] [--include-details] [--format text|html|json] [--output FILE]
   agent-smith improve [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--format text|json]
   agent-smith loop [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--iterations N] [--include-unsafe] [--format text|json]
-  agent-smith review [list [--all] | show ID | approve ID | dismiss ID | reopen ID] [--repo-root PATH] [--tool TOOL] [--format text|json]
+  agent-smith review [list [--all] | show ID | approve ID | dismiss ID | reopen ID | recover ID --inspected] [--repo-root PATH] [--tool TOOL] [--format text|json]
   agent-smith watch [--tool TOOL] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
   agent-smith demo [--demo-dir PATH] [--delay-ms N] [--no-watch] [--json]
   agent-smith refresh-schemas [--tool TOOL] [--json]
@@ -437,6 +437,7 @@ function handleReview(args: string[], io: CliIO, runtime: LoopRuntime = {}): num
   let tool: SupportedAgentTool | undefined;
   let json = false;
   let all = false;
+  let inspected = false;
   const positional: string[] = [];
   while (args.length) {
     const flag = args.shift() as string;
@@ -450,10 +451,12 @@ function handleReview(args: string[], io: CliIO, runtime: LoopRuntime = {}): num
       if (value !== "json" && value !== "text") throw new CliUsageError(`Unsupported review format: ${value}`);
       json = value === "json";
     } else if (flag === "--all") all = true;
+    else if (flag === "--inspected") inspected = true;
     else if (flag.startsWith("-")) throw new CliUsageError(`Unknown review argument: ${flag}`);
     else positional.push(flag);
   }
   const [action = "list", rawId] = positional;
+  if (inspected && action !== "recover") throw new CliUsageError("--inspected only applies to review recover");
   const root = improvementRoot(env, repoRoot);
   const line = (text: string) => io.stdout(`${Bun.stripANSI(text).replace(/\p{Cc}/gu, " ")}\n`);
   const print = (item: ReturnType<typeof listReviews>[number]) => {
@@ -475,8 +478,8 @@ function handleReview(args: string[], io: CliIO, runtime: LoopRuntime = {}): num
     else items.forEach(print);
     return 0;
   }
-  if (action !== "show" && action !== "approve" && action !== "dismiss" && action !== "reopen")
-    throw new CliUsageError("Expected review list, show, approve, dismiss or reopen");
+  if (action !== "show" && action !== "approve" && action !== "dismiss" && action !== "reopen" && action !== "recover")
+    throw new CliUsageError("Expected review list, show, approve, dismiss, reopen or recover");
   const id = Number(rawId);
   if (all || positional.length !== 2 || !/^[1-9]\d*$/.test(rawId) || !Number.isSafeInteger(id))
     throw new CliUsageError(`review ${action} requires one positive review ID`);
@@ -493,7 +496,7 @@ function handleReview(args: string[], io: CliIO, runtime: LoopRuntime = {}): num
     }
     return result.state === "blocked" ? 1 : 0;
   }
-  const { item } = reviewAction(paths, root, id, tool, action);
+  const { item } = reviewAction(paths, root, id, tool, action, inspected);
   if (json) writeJson(io, item);
   else print(item);
   return 0;

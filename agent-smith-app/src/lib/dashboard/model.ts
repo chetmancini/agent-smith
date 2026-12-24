@@ -17,6 +17,7 @@ export interface Entry {
 // Each row covers one UTC day in one project. The id is local to this snapshot.
 export interface Activity extends Entry {
   firstAt: string;
+  clipped?: true;
   signals: Signal[];
   usage?: { input: number; output: number; cost: number };
   id: number;
@@ -65,11 +66,21 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
   const start = days && anchor ? date(Date.parse(anchor) - (days - 1) * day) : "";
   const matches = (row: Entry) =>
     row.at >= start && (!scope.tool || row.tool === scope.tool) && (!scope.project || row.project === scope.project);
-  const activity = source.activity.filter(matches);
+  // Preserve eligibility across CLI pruning and narrower browser filters without
+  // exporting the hidden dates, signals or activity of a partial session.
+  const sessionKey = (row: Activity) => JSON.stringify([row.tool, row.project, row.id]);
+  const clipped = new Set<string>();
+  for (const row of source.activity) {
+    if (row.clipped || row.at < start) clipped.add(sessionKey(row));
+  }
+  const activity = source.activity
+    .filter(matches)
+    .map((row): Activity => (clipped.size && clipped.has(sessionKey(row)) ? { ...row, clipped: true } : row));
   // Count each host/project session once, even across midnight or repeated failures.
   const groupKey = (row: Entry) => JSON.stringify([row.tool, row.project]);
   const cohorts = new Map<string, Map<number, { start: number; end: number; signals: Set<Signal> }>>();
   for (const row of activity) {
+    if (row.clipped) continue;
     const key = groupKey(row);
     let group = cohorts.get(key);
     if (!group) {

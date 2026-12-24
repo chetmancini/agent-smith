@@ -8,6 +8,7 @@ import { runCli } from "../src/cli";
 import type { AgentRunner } from "../src/lib/agent-runner";
 import { createEvent } from "../src/lib/events";
 import type { ImprovementLoopReport } from "../src/lib/loop";
+import { claimReview } from "../src/lib/review-queue";
 import { resolvePaths } from "../src/lib/paths";
 import {
   loadRecommendationHistory,
@@ -1400,7 +1401,11 @@ describe("loop", () => {
   }
 
   function defer(...files: string[]) {
-    const item = makeRecommendation(repoRoot, "settings", "ignored");
+    return deferAs("settings", ...files);
+  }
+
+  function deferAs(recommendationId: string, ...files: string[]) {
+    const item = makeRecommendation(repoRoot, recommendationId, "ignored");
     item.signal = "permissionDenials";
     item.actions = files.map((file) => ({
       type: "config_change",
@@ -1465,10 +1470,59 @@ describe("loop", () => {
     expect((await review(["show", id])).status).toBe("resolved");
     await expect(review(["approve", id])).rejects.toThrow("resolved");
     const db = new Database(resolvePaths().dbFile, { readonly: true });
+    expect(db.query("SELECT * FROM review_claims").all()).toEqual([]);
     expect(
       db.query("SELECT state,signal FROM recommendation_attempts JOIN recommendation_signals ON attempt_id=id").all(),
     ).toEqual([{ state: "resolved", signal: "permissionDenials" }]);
     db.close();
+  });
+
+  test("keeps decisions across generated ID changes without superseding unrelated proposals", async () => {
+    const [dismissed, pending] = (await defer("a.md", "b.md")).review[0].reviewIds;
+    await review(["dismiss", String(dismissed)]);
+    const [unrelated] = (await deferAs("other", "other.md")).review[0].reviewIds;
+    const next = await deferAs("renamed", "b.md", "a.md");
+    expect(next.review[0].reviewIds).toEqual([pending]);
+    expect((await review(["show", String(unrelated)])).status).toBe("pending");
+    expect(await review(["list", "--all"])).toHaveLength(3);
+    writeFileSync(join(repoRoot, "a.md"), "new content");
+    const changed = await deferAs("renamed", "a.md");
+    expect(changed.review[0].reviewIds[0]).not.toBe(dismissed);
+    expect((await review(["show", String(pending)])).status).toBe("stale");
+  });
+
+  test("recovers abandoned approvals only after inspection and never reopens changed targets", async () => {
+    const [live, abandoned, edited] = (await defer("live.md", "abandoned.md", "edited.md")).review[0].reviewIds;
+    claimReview(resolvePaths(), repoRoot, live);
+    await expect(review(["recover", String(live), "--inspected"])).rejects.toThrow("still running");
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+      import {claimReview} from "./src/lib/review-queue";
+      import {resolvePaths} from "./src/lib/paths";
+      for (const id of [${abandoned},${edited}]) claimReview(resolvePaths(),process.env.REVIEW_ROOT,id);
+    `,
+      ],
+      { cwd: join(import.meta.dir, ".."), env: { ...process.env, REVIEW_ROOT: repoRoot } },
+    );
+    expect(child.exitCode).toBe(0);
+    writeFileSync(join(repoRoot, "edited.md"), "unverified change");
+    await expect(review(["recover", String(abandoned)])).rejects.toThrow("--inspected");
+    await expect(review(["recover", String(abandoned), "--tool", "pi", "--inspected"])).rejects.toThrow("not found");
+    for (const id of [abandoned, edited]) {
+      expect((await review(["recover", String(id), "--inspected"])).status).toBe("blocked");
+      await expect(review(["approve", String(id)])).rejects.toThrow("blocked");
+    }
+    expect((await review(["reopen", String(abandoned)])).status).toBe("pending");
+    await expect(review(["reopen", String(edited)])).rejects.toThrow("Targets changed");
+    await expect(review(["recover", String(abandoned), "--inspected"])).rejects.toThrow("pending");
+    const db = new Database(resolvePaths().dbFile);
+    db.run("DELETE FROM review_claims WHERE review_id=?", [live]);
+    db.close();
+    await expect(review(["recover", String(live), "--inspected"])).rejects.toThrow("Cannot verify");
+    expect((await review(["show", String(live)])).status).toBe("applying");
   });
 
   test("rejects stale targets, symlinks, superseded actions, manual proposals and expired reviews", async () => {
