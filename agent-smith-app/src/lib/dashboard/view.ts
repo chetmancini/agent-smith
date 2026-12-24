@@ -197,12 +197,20 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
       <p><strong>${project(top.name)}</strong> recorded ${num(top.issues)} issue${top.issues === 1 ? "" : "s"} across ${num(top.affected)} of ${num(top.sessions)} sessions (${pct(top.affected, top.sessions)}).</p>
       <button class="link" data-tab="Issues" data-project="${esc(top.name)}">Inspect issues ${icon("right", 14)}</button></div>`;
   }
+  function measurement(fix: Summary["fixes"][number]) {
+    const m = fix.measurement;
+    if (!m) return fix.files ? "<p>No tracked signal</p>" : "";
+    const sample = (side: typeof m.before) =>
+      `${num(side.affected)}/${num(side.sessions)} (${pct(side.affected, side.sessions)})`;
+    return `<p><strong>${esc(m.label)} · ${esc(m.status.replace("_", " "))}</strong><br>Before ${sample(m.before)} → After ${sample(m.after)}</p>`;
+  }
   function fixRows(rows: Summary["fixes"]) {
     return rows.length
       ? `<div class="log">${rows
           .map(
             (f) => `<article class="fix"><div><h3>${esc(f.title)}</h3>
         <small>${agent(f.tool)} · ${project(f.project)} · ${time(f.at)} · ${num(f.files)} file${f.files === 1 ? "" : "s"}</small>
+        ${measurement(f)}
         ${f.detail ? `<p class="detail">${esc(f.detail)}</p>` : ""}</div>
         <span class="badge" style="--tone:${f.state === "resolved" ? colors[0] : colors[3]}">${esc(f.state.replaceAll("_", " "))}</span>
       </article>`,
@@ -222,7 +230,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize) {
       const fixes = m.fixes.filter((f) => !state || f.state === state);
       return `<section class="card"><div class="row"><h2>Loop attempts · ${num(fixes.length)}</h2>
         ${select("Outcome", "Fixes", "All outcomes", [...new Set(m.fixes.map((f) => f.state))], state)}</div>
-        <p>Each row is one attempt. Resolved means the loop evaluator accepted the change.</p>
+        <p>Resolved means the evaluator accepted the change. Rates compare sessions with the selected signal in the 14 days before and after each edit. Each side needs at least five sessions in this view. Other changes may affect these rates.</p>
         ${fixRows(fixes.slice(first, last))}${pager(fixes.length)}</section>`;
     }
     if (tab === "Issues") {

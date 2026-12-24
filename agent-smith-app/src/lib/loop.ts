@@ -472,7 +472,15 @@ export async function runImprovementLoop(
 
     const selected = { ...recommendation, actions: allowedActions(recommendation, includeUnsafe, repoRoot) };
     const context = { report, recommendation: selected, tool: report.tool, repoRoot, env, runAgent };
-    const outcome = { paths, repoRoot, tool: report.tool, runId, iterationIndex: index, recommendation };
+    const outcome = {
+      paths,
+      repoRoot,
+      project: report.project,
+      tool: report.tool,
+      runId,
+      iterationIndex: index,
+      recommendation,
+    };
     const before = snapshotTargets(repoRoot, selected);
     let apply: AppliedRecommendationResult | undefined;
     let evaluation: LoopEvaluationResult | undefined;

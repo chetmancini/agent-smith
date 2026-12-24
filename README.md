@@ -27,7 +27,7 @@ make dashboard APP_ARGS='--output activity.html'
 make dashboard TOOL=claude APP_ARGS='--days 30 --project site'
 ```
 
-The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and check which changes the loop marked resolved. Reports work offline without calling a model. The demo also writes a sample dashboard.
+The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and compare the share of sessions with the targeted problem before and after each measured change. Reports work offline without calling a model. The demo also writes a sample dashboard.
 
 ## Improvement loop
 

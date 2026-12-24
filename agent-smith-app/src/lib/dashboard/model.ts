@@ -1,5 +1,7 @@
 /// <reference lib="es2024.collection" />
 
+import type { Signal } from "../recommendations";
+
 export interface Scope {
   tool?: string;
   project?: string;
@@ -14,6 +16,8 @@ export interface Entry {
 
 // Each row covers one UTC day in one project. The id is local to this snapshot.
 export interface Activity extends Entry {
+  firstAt: string;
+  signals: Signal[];
   usage?: { input: number; output: number; cost: number };
   id: number;
   events: number;
@@ -33,6 +37,7 @@ export interface Issue extends Entry {
 }
 
 export interface Fix extends Entry {
+  signal: Signal | null;
   title: string;
   state: string;
   files: number;
@@ -61,7 +66,60 @@ export function summarize(source: Snapshot, scope: Scope = {}) {
   const matches = (row: Entry) =>
     row.at >= start && (!scope.tool || row.tool === scope.tool) && (!scope.project || row.project === scope.project);
   const activity = source.activity.filter(matches);
-  const fixes = source.fixes.filter(matches);
+  // Count each host/project session once, even across midnight or repeated failures.
+  const groupKey = (row: Entry) => JSON.stringify([row.tool, row.project]);
+  const cohorts = new Map<string, Map<number, { start: number; end: number; signals: Set<Signal> }>>();
+  for (const row of activity) {
+    const key = groupKey(row);
+    let group = cohorts.get(key);
+    if (!group) {
+      group = new Map();
+      cohorts.set(key, group);
+    }
+    const session = group.get(row.id) ?? { start: Infinity, end: -Infinity, signals: new Set<Signal>() };
+    session.start = Math.min(session.start, Date.parse(row.firstAt));
+    session.end = Math.max(session.end, Date.parse(row.at));
+    for (const signal of row.signals) session.signals.add(signal);
+    group.set(row.id, session);
+  }
+  function measure(fix: Fix) {
+    if (!fix.signal || !fix.project || !fix.files) return null;
+    const labels = {
+      failures: "Failures",
+      permissionDenials: "Permission denials",
+      clarifications: "Clarifications",
+      contextCompression: "Context compression",
+      testFailureLoops: "Test failure loops",
+    };
+    const at = Date.parse(fix.at);
+    const windowDays = 14;
+    const minSessions = 5;
+    const before = { affected: 0, sessions: 0 };
+    const after = { affected: 0, sessions: 0 };
+    for (const session of cohorts.get(groupKey(fix))?.values() ?? []) {
+      // Omit sessions spanning the change or either edge of the measurement window.
+      if (session.start < at - windowDays * day || session.end >= at + windowDays * day) continue;
+      const side = session.end < at ? before : session.start >= at ? after : null;
+      if (!side) continue;
+      side.sessions++;
+      if (session.signals.has(fix.signal)) side.affected++;
+    }
+    const sample = (side: typeof before) => ({
+      ...side,
+      rate: side.sessions ? side.affected / side.sessions : null,
+    });
+    const delta = after.affected * before.sessions - before.affected * after.sessions;
+    const status =
+      Math.min(before.sessions, after.sessions) < minSessions
+        ? "insufficient_data"
+        : delta < 0
+          ? "lower"
+          : delta > 0
+            ? "higher"
+            : "unchanged";
+    return { label: labels[fix.signal], status, windowDays, minSessions, before: sample(before), after: sample(after) };
+  }
+  const fixes = source.fixes.filter(matches).map((fix) => ({ ...fix, measurement: measure(fix) }));
   const issues = source.issues.filter(matches);
   const records = [...activity, ...fixes];
   const end = records.length ? anchor || latest(records) : "";

@@ -91,6 +91,13 @@ export function renderTerminal(data: Snapshot, model: Summary, theme: TerminalTh
   for (const fix of model.fixes.slice(0, 5)) {
     const tone = fix.state === "resolved" ? success : warning;
     lines.push(tone(pad(clean(fix.state), 13)) + fit(`${fix.project} · ${fix.title}`, size - 13));
+    const m = fix.measurement;
+    if (m) {
+      const sample = (side: typeof m.before) =>
+        `${side.affected}/${side.sessions} (${rate(side.affected, side.sessions)})`;
+      lines.push(fit(`  ${m.label} · ${m.status.replace("_", " ")}`, size));
+      lines.push(dim(`  Before ${sample(m.before)}`), dim(`  After  ${sample(m.after)}`));
+    } else if (fix.files) lines.push(dim("  No tracked signal"));
     if (fix.detail) lines.push(dim(fit(fix.detail, size)));
   }
   if (!model.fixes.length) lines.push(dim("No loop attempts recorded."));

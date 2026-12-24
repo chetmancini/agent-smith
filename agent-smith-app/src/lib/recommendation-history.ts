@@ -49,6 +49,7 @@ export interface RecordRecommendationOutcomeInput {
   applySummary: string;
   evaluationSummary?: string;
   changedFiles?: string[];
+  project?: string;
 }
 
 interface RecommendationHistoryDbRow {
@@ -121,6 +122,12 @@ function openHistoryDatabase(paths: AgentSmithPaths): Database {
       apply_summary TEXT NOT NULL,
       evaluation_summary TEXT,
       changed_files_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS recommendation_signals (
+      attempt_id INTEGER PRIMARY KEY REFERENCES recommendation_attempts(id),
+      signal TEXT NOT NULL,
+      project TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_recommendation_attempts_scope
@@ -454,8 +461,9 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
 
       const summary = input.evaluationSummary?.trim() || input.applySummary.trim();
 
-      db.query(
-        `
+      const attempt = db
+        .query(
+          `
           INSERT INTO recommendation_attempts (
             repo_root,
             tool,
@@ -471,20 +479,29 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
             changed_files_json
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
-      ).run(
-        input.repoRoot,
-        input.tool,
-        fingerprint,
-        input.runId,
-        input.iterationIndex,
-        now,
-        input.state,
-        input.recommendation.id,
-        input.recommendation.title,
-        input.applySummary,
-        input.evaluationSummary ?? null,
-        JSON.stringify(input.changedFiles ?? []),
-      );
+        )
+        .run(
+          input.repoRoot,
+          input.tool,
+          fingerprint,
+          input.runId,
+          input.iterationIndex,
+          now,
+          input.state,
+          input.recommendation.id,
+          input.recommendation.title,
+          input.applySummary,
+          input.evaluationSummary ?? null,
+          JSON.stringify(input.changedFiles ?? []),
+        );
+
+      if (input.recommendation.signal && input.changedFiles?.length) {
+        db.query("INSERT INTO recommendation_signals (attempt_id, signal, project) VALUES (?, ?, ?)").run(
+          attempt.lastInsertRowid,
+          input.recommendation.signal,
+          input.project ?? null,
+        );
+      }
 
       db.query(
         `

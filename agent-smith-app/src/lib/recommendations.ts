@@ -81,7 +81,11 @@ export interface ImprovementAction {
   safeToAutoApply: boolean;
 }
 
+const signals = ["failures", "permissionDenials", "clarifications", "contextCompression", "testFailureLoops"] as const;
+export type Signal = (typeof signals)[number];
+
 export interface ImprovementRecommendation {
+  signal?: Signal;
   id: string;
   title: string;
   priority: "high" | "medium" | "low";
@@ -214,6 +218,7 @@ function buildPrompt(evidence: ImprovementEvidence, repoRoot: string, context: I
     "Only mark low-risk repository-local wording changes safe. Give concrete target paths relative to the target repository. Leave settings, permissions, hooks and structural changes for review.",
     "When schema keys are unavailable do not infer unknown keys. Return an empty recommendations array when there is no actionable evidence.",
     "Read the empirical telemetry evidence, schema state, and current config structure below.",
+    "For signal, choose the one signalRates key this change should reduce. Use null if none applies.",
     "Produce recommendations that are driven by the evidence, not by generic best practices.",
     "Use schema-backed configuration reasoning where relevant. Do not recommend keys that are absent from the current schema evidence.",
     "Return JSON only. No markdown, no commentary outside JSON.",
@@ -227,6 +232,7 @@ function buildPrompt(evidence: ImprovementEvidence, repoRoot: string, context: I
     '      "title": "string",',
     '      "priority": "high|medium|low",',
     '      "category": "config|prompt|workflow|testing|telemetry|investigation",',
+    `      "signal": "${signals.join("|")}|null",`,
     '      "rationale": "string",',
     '      "evidence": ["string"],',
     '      "actions": [',
@@ -367,6 +373,7 @@ function parseAgentResponse(
 
     return {
       id: candidate.id,
+      signal: signals.find((signal) => signal === candidate.signal),
       title: candidate.title,
       priority,
       category,
@@ -505,6 +512,7 @@ export function renderImprovementReport(
     lines.push(
       `  ${theme.tone(`[${recommendation.priority}]`, priorityTone(recommendation.priority))} ${recommendation.title} ${theme.dim(`(${recommendation.category})`)}`,
     );
+    if (recommendation.signal) lines.push(`    ${theme.dim("Track:")} ${recommendation.signal}`);
     lines.push(`    ${theme.dim("Why:")} ${recommendation.rationale}`);
     if (recommendation.evidence.length > 0) {
       lines.push(`    ${theme.dim("Evidence:")} ${recommendation.evidence.join(" | ")}`);

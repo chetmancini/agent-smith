@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import type { Signal } from "../recommendations";
 import { projectFromPath } from "../events";
 import { resolvePaths } from "../paths";
 import { buildWhere } from "../report";
@@ -23,18 +24,33 @@ const categories = new Map([
   ["permission_auto_denied", "Auto-denial"],
 ]);
 
+const signalByEvent = new Map<string, Signal>([
+  ["tool_failure", "failures"],
+  ["command_failure", "failures"],
+  ["session_error", "failures"],
+  ["stop_failure", "failures"],
+  ["permission_denied", "permissionDenials"],
+  ["permission_auto_denied", "permissionDenials"],
+  ["test_failure_loop", "testFailureLoops"],
+  ["clarifying_question", "clarifications"],
+  ["context_compression", "contextCompression"],
+]);
+
 function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
   if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_attempts'").get()) return [];
+  // Older databases remain readable without opening them for writing.
+  const signals = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_signals'").get();
   const rows = db
     .query(`
-    SELECT tool, repo_root AS root, recorded_at AS at, state, title,
+    SELECT ${signals ? "signal, project" : "NULL AS signal, NULL AS project"}, tool, repo_root AS root, recorded_at AS at, state, title,
       CASE WHEN json_valid(changed_files_json) THEN json_array_length(changed_files_json) ELSE 0 END AS files,
       CASE WHEN ? THEN COALESCE(evaluation_summary,apply_summary) END AS summary
-    FROM recommendation_attempts ORDER BY recorded_at DESC, id DESC
+    FROM recommendation_attempts ${signals ? "LEFT JOIN recommendation_signals ON attempt_id = id" : ""}
+    ORDER BY recorded_at DESC, id DESC
   `)
-    .all(Number(details)) as (Omit<Fix, "project"> & { root: string; summary: string | null })[];
-  return rows.flatMap(({ root, summary, ...fix }) => {
-    const project = projectFromPath(root);
+    .all(Number(details)) as (Fix & { root: string; summary: string | null })[];
+  return rows.flatMap(({ root, summary, project: selected, ...fix }) => {
+    const project = projectFromPath(selected ?? root);
     if ((scope.tool && fix.tool !== scope.tool) || (scope.project && scope.project !== project)) return [];
     return [{ ...fix, project, detail: summary?.slice(0, 320) }];
   });
@@ -68,6 +84,8 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
         tool,
         project,
         at,
+        firstAt: at,
+        signals: [],
         id,
         events: 0,
         calls: 0,
@@ -82,6 +100,8 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
     }
     item.at = at;
     item.events++;
+    const signal = signalByEvent.get(kind);
+    if (signal && !item.signals.includes(signal)) item.signals.push(signal);
     const operation = typeof row.operation === "string" ? row.operation.trim().slice(0, 80) : "";
     if (kind === "tool_attempt") {
       item.calls++;
@@ -136,7 +156,12 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
   // CLI restrictions remove excluded data from the exported file, including its embedded JSON.
   if (!scope.days) return snapshot;
   const window = summarize(snapshot, scope);
-  return { ...snapshot, activity: window.activity, issues: window.issues, fixes: window.fixes };
+  return {
+    ...snapshot,
+    activity: window.activity,
+    issues: window.issues,
+    fixes: snapshot.fixes.filter((fix) => fix.at >= window.from),
+  };
 }
 
 export function collectDashboard(paths = resolvePaths(), scope: Scope = {}, details = false): Snapshot {
