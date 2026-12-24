@@ -35,6 +35,22 @@ describe("events", () => {
     expect(projectFromEvent(event)).toBe("agent-smith");
   });
 
+  test("project labels work across operating systems without disclosing drive or share roots", () => {
+    for (const [cwd, expected] of [
+      ["C:\\Users\\someone\\site\\", "site"],
+      ["d:/home/work\\site", "site"],
+      ["\\\\server\\share\\site\\", "site"],
+      ["//server/share/site", "site"],
+      ["C:\\", null],
+      ["D:/", null],
+      ["\\\\server\\share\\", null],
+      ["/", null],
+      ["/work/posix\\name", "posix\\name"],
+    ] as const) {
+      expect(projectFromEvent(createEvent({ eventType: "session_start", metadata: { cwd } }))).toBe(expected);
+    }
+  });
+
   test("eventSnippet formats tool attempts with command or file path detail", () => {
     expect(
       eventSnippet(

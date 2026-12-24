@@ -1,7 +1,7 @@
 #!/bin/bash
 # PermissionDenied hook: log auto-mode classifier denials as metrics
 # Fires when the auto-mode classifier rejects a tool call (user never sees a dialog).
-# Different from PermissionRequest (permission-denied.sh) which fires when a dialog appears.
+# Different from PermissionRequest (permission-request.sh) which fires when a dialog appears.
 # Never blocks the agent — exits 0 always
 
 set -euo pipefail

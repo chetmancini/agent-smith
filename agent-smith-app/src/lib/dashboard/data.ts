@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { basename } from "node:path";
+import { projectFromPath } from "../events";
 import { resolvePaths } from "../paths";
 import { buildWhere } from "../report";
 import { rollupEvents } from "../rollup";
@@ -34,7 +34,7 @@ function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
   `)
     .all(Number(details)) as (Omit<Fix, "project"> & { root: string; summary: string | null })[];
   return rows.flatMap(({ root, summary, ...fix }) => {
-    const project = basename(root);
+    const project = projectFromPath(root);
     if ((scope.tool && fix.tool !== scope.tool) || (scope.project && scope.project !== project)) return [];
     return [{ ...fix, project, detail: summary?.slice(0, 320) }];
   });

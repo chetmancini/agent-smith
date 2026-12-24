@@ -35,7 +35,7 @@
           {
             "name": "agent-smith-permission-request",
             "type": "command",
-            "command": "AGENT_SMITH_TOOL=gemini bash ${extensionPath}${/}..${/}hooks${/}permission-denied.sh",
+            "command": "AGENT_SMITH_TOOL=gemini bash ${extensionPath}${/}..${/}hooks${/}permission-request.sh",
             "timeout": 3000,
             "description": "Track Gemini CLI permission prompts."
           }

@@ -100,11 +100,36 @@ describe("dashboard", () => {
     emit("session_start", "claude", "03", { cwd: "/work/docs" });
     expect(summarize(collectDashboard(resolvePaths(), { project: "site" })).usage.sessions).toBe(0);
   });
+  test("repairs legacy Windows project labels before filtering and exporting snapshots", async () => {
+    const paths = resolvePaths();
+    const cwd = "C:\\Users\\private-user\\site";
+    emit("session_start", "claude", "01", { cwd });
+    emit("command_failure", "claude");
+    collectDashboard();
+    const db = new Database(paths.dbFile);
+    try {
+      // Simulate a pre-migration database, including the inherited failure label.
+      db.exec("PRAGMA user_version = 0");
+      db.query("UPDATE sessions SET project=?, estimated_cost_usd=1.25").run(cwd);
+      db.query("UPDATE events SET project=?").run(cwd);
+      emit("session_start", "codex", "02", { cwd: "\\\\private-host\\share\\site" });
+      const json = await cli("dashboard", "--format", "json", "--project", "site");
+      expect(JSON.parse(json)).toMatchObject({ events: 3, usage: { cost: 1.25 } });
+      expect(JSON.parse(json).issues).toHaveLength(1);
+      const html = await cli("dashboard", "--format", "html");
+      expect(json + html).not.toMatch(/private-user|private-host/);
+      expect(db.query("SELECT cwd,project FROM sessions WHERE tool='claude'").get()).toEqual({ cwd, project: "site" });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+    } finally {
+      db.close();
+    }
+  });
+
   test("counts actual loop outcomes separately even without event history", () => {
     for (const state of ["blocked", "no_changes", "partial", "resolved"] as const) {
       recordRecommendationOutcome({
         paths: resolvePaths(),
-        repoRoot: "/private/location/site",
+        repoRoot: state === "resolved" ? "C:\\private-user\\site" : "/private/location/site",
         tool: "codex",
         runId: state,
         iterationIndex: 1,
@@ -126,6 +151,8 @@ describe("dashboard", () => {
     const result = summarize(data);
     expect(result.sessions).toHaveLength(0);
     expect(result.fixes).toHaveLength(4);
+    expect(collectDashboard(resolvePaths(), { project: "site" }).fixes).toHaveLength(4);
+    expect(renderHtml(data)).not.toContain("private-user");
     expect(result.resolved).toBe(1);
     expect(result.fixes[0]).toMatchObject({ files: 1, state: "resolved", project: "site" });
     expect(summarize(data, { project: "elsewhere" }).fixes).toHaveLength(0);

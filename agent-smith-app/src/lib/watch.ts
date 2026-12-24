@@ -1,9 +1,9 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import type { AgentSmithPaths } from "./paths";
-import { eventSnippet, type AgentSmithEvent, projectFromEvent } from "./events";
+import { eventSnippet, type AgentSmithEvent } from "./events";
 import { resolvePaths } from "./paths";
-import { currentEventFileSize, matchesEvent, readAllEvents, readEventsSince } from "./store";
+import { filterEvents, readEventsSince, seedWatchProjects, sessionKey, watchProject } from "./store";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
 
 export interface WatchOptions {
@@ -13,6 +13,7 @@ export interface WatchOptions {
   pollMs?: number;
   signal?: AbortSignal;
   startOffset?: number;
+  projects?: Map<string, string>;
 }
 
 const failureEventTypes = new Set(["tool_failure", "command_failure", "session_error", "stop_failure"]);
@@ -104,6 +105,7 @@ export interface WatchDashboardState {
 export interface WatchDashboardSeed {
   state: WatchDashboardState;
   nextOffset: number;
+  projects: Map<string, string>;
 }
 
 const eventRateWindowMs = 20 * 60 * 1000;
@@ -115,28 +117,22 @@ export async function* watchEvents(
   paths = resolvePaths(),
   options: WatchOptions = {},
 ): AsyncGenerator<AgentSmithEvent> {
-  let offset = options.startOffset ?? currentEventFileSize(paths.eventsFile);
-
-  if (options.startOffset === undefined && options.tail && options.tail > 0) {
-    const recent = readAllEvents(paths, {
-      tool: options.tool,
-      project: options.project,
-      limit: options.tail,
-    });
-    for (const event of recent) {
-      yield event;
-    }
+  const projects = options.projects ?? new Map<string, string>();
+  let offset = options.startOffset;
+  if (offset === undefined && options.tail && options.tail > 0) {
+    const seed = readEventsSince(paths.eventsFile);
+    const recent = filterEvents(seed.events, options, projects);
+    yield* recent.slice(-options.tail);
+    offset = seed.nextOffset;
+  } else if (offset === undefined || (!options.projects && offset > 0)) {
+    const nextOffset = seedWatchProjects(paths.eventsFile, projects);
+    offset ??= nextOffset;
   }
 
   while (!options.signal?.aborted) {
     const chunk = readEventsSince(paths.eventsFile, offset);
     offset = chunk.nextOffset;
-
-    for (const event of chunk.events) {
-      if (matchesEvent(event, { tool: options.tool, project: options.project })) {
-        yield event;
-      }
-    }
+    yield* filterEvents(chunk.events, options, projects);
 
     await sleep(options.pollMs ?? 1000, undefined, {
       signal: options.signal,
@@ -153,6 +149,7 @@ function eventTone(eventType: string): "success" | "warning" | "danger" | "info"
   switch (eventType) {
     case "session_start":
       return "success";
+    case "permission_auto_denied":
     case "permission_denied":
     case "test_failure_loop":
     case "context_compression":
@@ -168,7 +165,7 @@ function eventTone(eventType: string): "success" | "warning" | "danger" | "info"
 }
 
 export function formatWatchedEvent(event: AgentSmithEvent, theme: TerminalTheme = createTerminalTheme()): string {
-  const project = projectFromEvent(event) ?? "-";
+  const project = watchProject(event) ?? "-";
   const snippet = eventSnippet(event);
   const time = theme.muted(event.ts.slice(11, 19));
   const session = theme.muted(event.session_id.slice(0, 8));
@@ -181,7 +178,7 @@ function createInitialSessionState(event: AgentSmithEvent): SessionWatchState {
   return {
     sessionId: event.session_id,
     tool: event.tool,
-    project: projectFromEvent(event),
+    project: watchProject(event),
     startedAt: null,
     endedAt: null,
     durationSeconds: null,
@@ -283,7 +280,7 @@ function summarizeGroups(
 
 function formatDashboardRecentEvent(event: AgentSmithEvent, session: SessionWatchState): string {
   const snippet = eventDetail(event);
-  const project = session.project ?? "-";
+  const project = watchProject(event) ?? session.project ?? "-";
   const suffix = snippet.length > 0 ? ` ${truncate(snippet, 64)}` : "";
   return `${event.ts.slice(11, 19)} ${event.tool.padEnd(8)} ${project.padEnd(16)} ${event.event_type}${suffix}`;
 }
@@ -342,35 +339,36 @@ function recordEventTimestamp(state: WatchDashboardState, eventEpoch: number, no
 }
 
 export function applyEventToWatchDashboardState(state: WatchDashboardState, event: AgentSmithEvent): void {
-  const session = state.sessions.get(event.session_id) ?? createInitialSessionState(event);
+  const session = state.sessions.get(sessionKey(event)) ?? createInitialSessionState(event);
   const snippet = eventSnippet(event);
 
   session.tool = event.tool;
-  session.project = projectFromEvent(event) ?? session.project;
+  session.project ??= watchProject(event);
   session.lastTs = event.ts;
   session.lastEventType = event.event_type;
   session.eventCount += 1;
 
+  const stopped = event.event_type === "session_stop" || event.event_type === "session_end";
   if (event.event_type === "session_start") {
     session.startedAt ??= event.ts;
     session.active = true;
     session.endedAt = null;
     session.durationSeconds = null;
     session.stopReason = null;
-  } else if (event.event_type === "session_stop") {
+  } else if (stopped) {
     session.active = false;
     session.endedAt = event.ts;
     session.durationSeconds =
       typeof event.metadata.duration_seconds === "number" ? event.metadata.duration_seconds : session.durationSeconds;
-    session.stopReason =
-      typeof event.metadata.stop_reason === "string" ? event.metadata.stop_reason : session.stopReason;
+    const reason = event.metadata.stop_reason ?? event.metadata.reason;
+    if (typeof reason === "string") session.stopReason = reason;
   } else if (!session.startedAt) {
     session.startedAt = event.ts;
   }
 
   if (failureEventTypes.has(event.event_type)) {
     session.failureCount += 1;
-  } else if (event.event_type === "permission_denied") {
+  } else if (event.event_type === "permission_denied" || event.event_type === "permission_auto_denied") {
     session.denialCount += 1;
   } else if (event.event_type === "clarifying_question") {
     session.clarificationCount += 1;
@@ -380,13 +378,13 @@ export function applyEventToWatchDashboardState(state: WatchDashboardState, even
     session.compressionCount += 1;
   }
 
-  if (snippet.length > 0 && (event.event_type !== "session_stop" || !session.lastSnippet)) {
+  if (snippet.length > 0 && (!stopped || !session.lastSnippet)) {
     session.lastSnippet = snippet;
   }
 
   state.totalEvents += 1;
   state.lastUpdatedAt = event.ts;
-  state.sessions.set(event.session_id, session);
+  state.sessions.set(sessionKey(event), session);
   state.recentEvents.unshift(formatDashboardRecentEvent(event, session));
   state.recentEvents = state.recentEvents.slice(0, 24);
 
@@ -407,12 +405,8 @@ export function buildWatchDashboardSeed(
 ): WatchDashboardSeed {
   const state = createWatchDashboardState();
   const chunk = readEventsSince(paths.eventsFile, 0);
-  const filtered = chunk.events.filter((event) =>
-    matchesEvent(event, {
-      tool: options.tool,
-      project: options.project,
-    }),
-  );
+  const projects = new Map<string, string>();
+  const filtered = filterEvents(chunk.events, options, projects);
   const events =
     options.tail && options.tail > 0 && filtered.length > options.tail ? filtered.slice(-options.tail) : filtered;
 
@@ -423,6 +417,7 @@ export function buildWatchDashboardSeed(
   return {
     state,
     nextOffset: chunk.nextOffset,
+    projects,
   };
 }
 
@@ -523,7 +518,7 @@ export function createSessionWatchFormatter(
 
   return (event) => {
     applyEventToWatchDashboardState(state, event);
-    const session = state.sessions.get(event.session_id) ?? createInitialSessionState(event);
+    const session = state.sessions.get(sessionKey(event)) ?? createInitialSessionState(event);
 
     let level = "EVENT";
     let detail = eventDetail(event);
@@ -533,8 +528,9 @@ export function createSessionWatchFormatter(
         level = "START";
         detail = "session opened";
         break;
+      case "session_end":
       case "session_stop": {
-        level = "STOP";
+        level = event.event_type === "session_end" ? "END" : "STOP";
         const stopReason = session.stopReason ?? "unknown";
         const durationSeconds = session.durationSeconds;
         detail = [
@@ -558,6 +554,7 @@ export function createSessionWatchFormatter(
         level = "FAIL";
         detail = `${eventDetail(event)} fail=${session.failureCount}`;
         break;
+      case "permission_auto_denied":
       case "permission_denied":
         level = "DENY";
         detail = `${eventDetail(event)} deny=${session.denialCount}`;
@@ -579,7 +576,7 @@ export function createSessionWatchFormatter(
     }
 
     const time = event.ts.slice(11, 19);
-    const project = session.project ?? "-";
+    const project = watchProject(event) ?? session.project ?? "-";
     const active = countActiveSessions(state.sessions);
     const tone =
       level === "FAIL"

@@ -204,13 +204,14 @@ export function colorizeRecentEvent(line: string): string {
 
   if (
     line.includes("permission_denied") ||
+    line.includes("permission_auto_denied") ||
     line.includes("test_failure_loop") ||
     line.includes("context_compression")
   ) {
     return `{yellow-fg}${escapedLine}{/yellow-fg}`;
   }
 
-  if (line.includes("session_stop")) {
+  if (line.includes("session_stop") || line.includes("session_end")) {
     return `{cyan-fg}${escapedLine}{/cyan-fg}`;
   }
 
@@ -446,7 +447,7 @@ export async function runWatchTui(
     ...(extraPaneBox ? [extraPaneBox] : []),
   ]);
 
-  let { state, nextOffset } = buildWatchDashboardSeed(paths, options);
+  let { state, nextOffset, projects } = buildWatchDashboardSeed(paths, options);
   const seedNote = options.tail && options.tail > 0 ? `seed: last ${options.tail} events` : "seed: full history";
   let closed = false;
   let tickCount = 0;
@@ -530,6 +531,7 @@ export async function runWatchTui(
       pollMs: options.pollMs,
       signal: controller.signal,
       startOffset: nextOffset,
+      projects,
     })) {
       applyEventToWatchDashboardState(state, event);
       render();

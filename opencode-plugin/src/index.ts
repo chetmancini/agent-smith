@@ -8,6 +8,7 @@
  * native event system for Agent Smith's OpenCode integration.
  */
 
+import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 import {
   metricsOnSessionStart,
@@ -55,6 +56,20 @@ function getNestedValue(obj: unknown, ...keys: string[]): unknown {
     current = (current as Record<string, unknown>)[key]
   }
   return current
+}
+
+function firstNonemptyString(...values: unknown[]): string | undefined {
+  return values.find((value): value is string => typeof value === "string" && value.trim().length > 0)
+}
+
+function sessionErrorMessage(error: unknown): string {
+  const message = firstNonemptyString(
+    error,
+    getNestedValue(error, "data", "message"),
+    getNestedValue(error, "message"),
+    getNestedValue(error, "name"),
+  )
+  return message?.slice(0, 500) ?? "unknown"
 }
 
 function extractPatchedFilePaths(patchText: string): string[] {
@@ -208,7 +223,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
 
         case "session.error": {
           const info = props?.info as Record<string, unknown> | undefined
-          const error = (info?.error as string) ?? (props?.error as string) ?? "unknown"
+          const error = sessionErrorMessage(info?.error ?? props?.error)
           metricsOnSessionError(error, undefined, eventSessionId)
           metricsOnSessionStop("error", eventSessionId)
           if (eventSessionId) {
@@ -338,12 +353,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           (getNestedValue(input, "turn_id") as string | undefined) ??
           (getNestedValue(metadata, "turnId") as string | undefined) ??
           (getNestedValue(metadata, "turn_id") as string | undefined)
-        const toolUseId =
-          (getNestedValue(input, "toolUseId") as string | undefined) ??
-          (getNestedValue(input, "tool_use_id") as string | undefined) ??
-          (getNestedValue(input, "id") as string | undefined) ??
-          (getNestedValue(metadata, "toolUseId") as string | undefined) ??
-          (getNestedValue(metadata, "tool_use_id") as string | undefined)
+        const toolUseId = firstNonemptyString(
+          input.callID,
+          getNestedValue(input, "toolUseId"),
+          getNestedValue(input, "tool_use_id"),
+          getNestedValue(input, "id"),
+          metadata?.toolUseId,
+          metadata?.tool_use_id,
+        )
 
         // Skip expected failures for bash commands
         if (toolName.toLowerCase() === "bash") {
@@ -369,14 +386,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
       const fileEditTools = new Set(["edit", "write", "patch", "multiedit", "apply_patch"])
       if (fileEditTools.has(toolName.toLowerCase())) {
         for (const filePath of editedFilePaths) {
-          const testInfo = findTestForFile(filePath)
+          const testInfo = findTestForFile(resolve(directory, filePath))
           if (!testInfo) {
             continue
           }
 
           const cmdString = testInfo.testCommand.join(" ")
           try {
-            const result = await $.nothrow()`${{ raw: cmdString }}`.quiet()
+            const result = await $.nothrow()`${testInfo.testCommand}`.quiet()
             const passed = result.exitCode === 0
             metricsOnTestResult(passed, cmdString, filePath, sessionId)
 
