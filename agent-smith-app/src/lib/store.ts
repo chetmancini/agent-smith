@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import fs, { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 
 import { type AgentSmithEvent, parseEventLine, projectFromEvent } from "./events";
 import { type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./paths";
@@ -23,49 +23,61 @@ export function appendEvent(paths: AgentSmithPaths, event: AgentSmithEvent): voi
   hardenPrivateFile(paths.eventsFile);
 }
 
+function openEvents(eventsFile: string): number | null {
+  try {
+    return openSync(eventsFile, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+const blockSize = 64 * 1024;
+
+function readBlock(fd: number, position: number, length: number): Buffer {
+  const buffer = Buffer.allocUnsafe(length);
+  let count = 0;
+  while (count < length) {
+    const read = fs.readSync(fd, buffer, count, length - count, position + count);
+    if (!read) break;
+    count += read;
+  }
+  return buffer.subarray(0, count);
+}
+
 export function readEventsSince(eventsFile: string, offset = 0): EventChunk {
-  if (!existsSync(eventsFile)) {
-    return { events: [], nextOffset: 0, skippedLines: 0 };
-  }
-
-  const buffer = readFileSync(eventsFile);
-  if (offset > buffer.length) offset = 0;
-  if (offset === buffer.length) {
-    return { events: [], nextOffset: buffer.length, skippedLines: 0 };
-  }
-
-  const chunk = buffer.subarray(offset);
-  const lastNewline = chunk.lastIndexOf(0x0a);
-  if (lastNewline < 0) {
-    return { events: [], nextOffset: offset, skippedLines: 0 };
-  }
-
-  const completeChunk = chunk.subarray(0, lastNewline + 1);
-  const text = completeChunk.toString("utf8");
-  const lines = text.split("\n");
-
-  const events: AgentSmithEvent[] = [];
-  let skippedLines = 0;
-
-  for (const line of lines) {
-    if (line.trim().length === 0) {
-      continue;
+  const fd = openEvents(eventsFile);
+  if (fd === null) return { events: [], nextOffset: 0, skippedLines: 0 };
+  try {
+    // Read to a fixed end on the same descriptor, even if rollup renames the file mid-poll.
+    const size = fstatSync(fd).size;
+    let position = offset > size ? 0 : offset;
+    const result: EventChunk = { events: [], nextOffset: position, skippedLines: 0 };
+    const pending: Buffer[] = [];
+    while (position < size) {
+      const block = readBlock(fd, position, Math.min(size - position, blockSize));
+      if (!block.length) break;
+      const end = block.lastIndexOf(0x0a) + 1;
+      if (end > 0) {
+        // Decode complete lines only. A read boundary can bisect a UTF-8 character.
+        const complete = block.subarray(0, end);
+        const bytes = pending.length ? Buffer.concat([...pending, complete]) : complete;
+        pending.length = 0;
+        for (const line of bytes.toString("utf8").split("\n")) {
+          if (!line.trim()) continue;
+          const event = parseEventLine(line);
+          if (event) result.events.push(event);
+          else result.skippedLines++;
+        }
+        result.nextOffset = position + end;
+      }
+      if (end < block.length) pending.push(block.subarray(end));
+      position += block.length;
     }
-
-    const event = parseEventLine(line);
-    if (!event) {
-      skippedLines += 1;
-      continue;
-    }
-
-    events.push(event);
+    return result;
+  } finally {
+    closeSync(fd);
   }
-
-  return {
-    events,
-    nextOffset: offset + completeChunk.length,
-    skippedLines,
-  };
 }
 
 export function readAllEvents(paths: AgentSmithPaths, filters: EventFilters = {}): AgentSmithEvent[] {
@@ -79,12 +91,22 @@ export function readAllEvents(paths: AgentSmithPaths, filters: EventFilters = {}
   return filtered.slice(-filters.limit);
 }
 
-export function currentEventFileSize(eventsFile: string): number {
-  if (!existsSync(eventsFile)) {
+// Skip completed history on startup, but keep any line a writer is still appending.
+export function currentEventOffset(eventsFile: string): number {
+  const fd = openEvents(eventsFile);
+  if (fd === null) return 0;
+  try {
+    let end = fstatSync(fd).size;
+    while (end > 0) {
+      const start = Math.max(0, end - blockSize);
+      const newline = readBlock(fd, start, end - start).lastIndexOf(0x0a);
+      if (newline >= 0) return start + newline + 1;
+      end = start;
+    }
     return 0;
+  } finally {
+    closeSync(fd);
   }
-
-  return statSync(eventsFile).size;
 }
 
 export function sessionKey(event: AgentSmithEvent): string {

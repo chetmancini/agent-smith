@@ -3,7 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentSmithPaths } from "./paths";
 import { eventSnippet, type AgentSmithEvent } from "./events";
 import { resolvePaths } from "./paths";
-import { currentEventFileSize, filterEvents, readEventsSince, sessionKey, watchProject } from "./store";
+import { currentEventOffset, filterEvents, readEventsSince, sessionKey, watchProject } from "./store";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
 
 export interface WatchOptions {
@@ -127,7 +127,7 @@ export async function* watchEvents(
     }
     offset ??= seed.nextOffset;
   }
-  offset ??= currentEventFileSize(paths.eventsFile);
+  offset ??= currentEventOffset(paths.eventsFile);
 
   while (!options.signal?.aborted) {
     const chunk = readEventsSince(paths.eventsFile, offset);

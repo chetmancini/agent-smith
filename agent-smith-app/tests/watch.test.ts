@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -73,6 +73,21 @@ describe("watch", () => {
     expect(formatWatchedEvent(second.value)).toContain("npm test");
 
     controller.abort();
+  });
+
+  test("plain watch keeps the partial line at startup without replaying older events", async () => {
+    const paths = resolvePaths();
+    appendEvent(paths, createEvent({ eventType: "old" }));
+    const event = createEvent({ eventType: "session_end" });
+    const line = JSON.stringify(event);
+    appendFileSync(paths.eventsFile, line.slice(0, -1));
+    const iterator = watchEvents(paths, { pollMs: 5 });
+    const next = iterator.next();
+    await Bun.sleep(10);
+    appendFileSync(paths.eventsFile, `${line.slice(-1)}\n`);
+    appendEvent(paths, createEvent({ eventType: "new" }));
+    expect((await next).value).toEqual(event);
+    await iterator.return(undefined);
   });
 
   test("watch can resume from a seed snapshot offset without dropping handoff events", async () => {
