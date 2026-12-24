@@ -116,6 +116,66 @@ describe("watch", () => {
     controller.abort();
   });
 
+  test("project scope follows host-specific starts across tail, explicit overrides and live handoff", async () => {
+    const paths = resolvePaths();
+    const emit = (tool: string, eventType: string, cwd?: string) =>
+      appendEvent(paths, createEvent({ tool, sessionId: "shared", eventType, metadata: cwd ? { cwd } : {} }));
+    emit("claude", "session_start", "/work/site");
+    emit("codex", "session_start", "/work/docs");
+    emit("claude", "command_failure", "/work/docs");
+    emit("claude", "permission_auto_denied");
+    emit("codex", "tool_failure");
+    const scope = { project: "site", tail: 1 };
+    const seed = buildWatchDashboardSeed(paths, scope);
+    const snapshot = snapshotWatchDashboard(seed.state);
+    expect(snapshot.totalEvents).toBe(1);
+    expect(snapshot.denialEvents).toBe(1);
+    expect(snapshot.projectSummary[0]?.name).toBe("site");
+    expect(buildWatchDashboardState(paths, { project: "docs" }).totalEvents).toBe(3);
+
+    const tail = watchEvents(paths, scope);
+    const first = (await tail.next()).value;
+    if (!first) throw new Error("missing tailed denial");
+    expect(first.event_type).toBe("permission_auto_denied");
+    expect(formatWatchedEvent(first)).toContain("site");
+    expect(JSON.parse(JSON.stringify(first)).metadata).toEqual({});
+    emit("codex", "session_end");
+    emit("claude", "session_end");
+    const resumed = watchEvents(paths, { ...scope, startOffset: seed.nextOffset, projects: seed.projects });
+    for (const iterator of [tail, resumed]) {
+      const next = (await iterator.next()).value;
+      expect(next).toMatchObject({ tool: "claude", event_type: "session_end" });
+      await iterator.return(undefined);
+    }
+  });
+
+  test("session state and text keep reused ids separate, including automatic denials and session ends", () => {
+    const state = createWatchDashboardState();
+    const format = createSessionWatchFormatter();
+    const track = (tool: string, eventType: string, metadata: Record<string, unknown> = {}) => {
+      const event = createEvent({ tool, sessionId: "shared", eventType, metadata });
+      applyEventToWatchDashboardState(state, event);
+      return format(event);
+    };
+    track("claude", "session_start", { cwd: "/work/site" });
+    expect(track("codex", "session_start", { cwd: "/work/docs" })).toContain("active=2");
+    expect(track("claude", "permission_auto_denied")).toContain("deny=1");
+    const end = track("claude", "session_end", { reason: "exit", duration_seconds: 7 });
+    expect(end).toContain("END");
+    expect(end).toContain("exit 7s events=3 deny=1");
+    expect(end).toContain("active=1");
+    const dashboard = snapshotWatchDashboard(state);
+    expect(dashboard.totalSessions).toBe(2);
+    expect(dashboard.activeSessionRows[0]).toMatchObject({ tool: "codex", project: "docs", denialCount: 0 });
+    expect(dashboard.historicalSessionRows[0]).toMatchObject({
+      tool: "claude",
+      project: "site",
+      status: "attention",
+      stopReason: "exit",
+      durationSeconds: 7,
+    });
+  });
+
   test("session watch formatter summarizes state transitions", () => {
     const formatSessionEvent = createSessionWatchFormatter();
 

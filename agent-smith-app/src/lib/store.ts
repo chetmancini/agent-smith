@@ -70,7 +70,7 @@ export function readEventsSince(eventsFile: string, offset = 0): EventChunk {
 
 export function readAllEvents(paths: AgentSmithPaths, filters: EventFilters = {}): AgentSmithEvent[] {
   const { events } = readEventsSince(paths.eventsFile, 0);
-  const filtered = events.filter((event) => matchesEvent(event, filters));
+  const filtered = filterEvents(events, filters);
 
   if (!filters.limit || filtered.length <= filters.limit) {
     return filtered;
@@ -87,17 +87,35 @@ export function currentEventFileSize(eventsFile: string): number {
   return statSync(eventsFile).size;
 }
 
-export function matchesEvent(event: AgentSmithEvent, filters: EventFilters = {}): boolean {
-  if (filters.tool && event.tool !== filters.tool) {
-    return false;
-  }
+export function sessionKey(event: AgentSmithEvent): string {
+  return JSON.stringify([event.tool, event.session_id]);
+}
 
-  if (filters.project) {
+// Store display context separately so watch --json still streams the original payload.
+const inheritedProject = Symbol("inheritedProject");
+type WatchedEvent = AgentSmithEvent & { [inheritedProject]?: string };
+
+export function watchProject(event: WatchedEvent): string | null {
+  return projectFromEvent(event) ?? event[inheritedProject] ?? null;
+}
+
+export function filterEvents(
+  events: WatchedEvent[],
+  filters: EventFilters,
+  projects = new Map<string, string>(),
+): AgentSmithEvent[] {
+  // Match rollup: use the first known project per host/session when cwd is absent.
+  // Discover it before filtering or taking the tail, even for out-of-order starts.
+  for (const event of events) {
     const project = projectFromEvent(event);
-    if (project !== filters.project) {
-      return false;
-    }
+    if (!project) continue;
+    const key = sessionKey(event);
+    if (!projects.has(key)) projects.set(key, project);
   }
-
-  return true;
+  return events.filter((event) => {
+    if (filters.tool && event.tool !== filters.tool) return false;
+    const project = projects.get(sessionKey(event));
+    if (project && !projectFromEvent(event)) event[inheritedProject] = project;
+    return !filters.project || watchProject(event) === filters.project;
+  });
 }
