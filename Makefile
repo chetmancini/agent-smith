@@ -19,7 +19,7 @@ APP_ARGS ?=
 TOOL_ARG := $(if $(TOOL),--tool $(TOOL),)
 VERSION ?=
 
-.PHONY: help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard
+.PHONY: help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
 
 help:
 	@$(MAKE) --no-print-directory _help HELP_MODE=full
@@ -78,6 +78,7 @@ _help:
 		print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
 		print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
 		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
+		print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
 		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
 		printf '\n%b%s%b\n' "$$note_on" "Run \`make help\` for the full maintainer target list." "$$title_off"; \
 	else \
@@ -98,6 +99,7 @@ _help:
 		print_row "make agent-analyze TOOL=codex" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
 		print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
 		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
+		print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
 		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
 		print_section "Validation"; \
 		print_row "make shell-test" "Run the Bats suites for hooks, scripts, and metrics"; \
@@ -295,6 +297,9 @@ agent-upgrade-settings:
 
 dashboard:
 	@$(APP_BUN) run ./agent-smith-app/src/cli.ts dashboard $(TOOL_ARG) $(APP_ARGS)
+
+review:
+	@AGENT_CLI="$(AGENT_CLI)" $(APP_BUN) run ./agent-smith-app/src/cli.ts review $(TOOL_ARG) $(APP_ARGS)
 
 improve loop:
 	@AGENT_CLI="$(AGENT_CLI)" $(APP_BUN) run ./agent-smith-app/src/cli.ts $@ $(TOOL_ARG) --sessions "$(SESSIONS)" $(APP_ARGS)

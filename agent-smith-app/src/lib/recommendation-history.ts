@@ -49,6 +49,8 @@ export interface RecordRecommendationOutcomeInput {
   applySummary: string;
   evaluationSummary?: string;
   changedFiles?: string[];
+  project?: string;
+  reviewId?: number;
 }
 
 interface RecommendationHistoryDbRow {
@@ -72,7 +74,7 @@ interface ExistingHistoryRow {
   last_seen_run_id: string | null;
 }
 
-function openHistoryDatabase(paths: AgentSmithPaths): Database {
+export function openHistoryDatabase(paths: AgentSmithPaths): Database {
   ensureMetricsLayout(paths);
   const db = new Database(paths.dbFile, { create: true });
   db.exec("PRAGMA journal_mode = WAL;");
@@ -123,10 +125,37 @@ function openHistoryDatabase(paths: AgentSmithPaths): Database {
       changed_files_json TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS review_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo_root TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      project TEXT NOT NULL,
+      recommendation_id TEXT NOT NULL,
+      proposal TEXT NOT NULL,
+      targets TEXT,
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      superseded INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_review_scope ON review_queue(repo_root, tool, project, recommendation_id);
+
+    CREATE TABLE IF NOT EXISTS review_claims (
+      review_id INTEGER PRIMARY KEY REFERENCES review_queue(id),
+      hostname TEXT NOT NULL,
+      pid INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS recommendation_signals (
+      attempt_id INTEGER PRIMARY KEY REFERENCES recommendation_attempts(id),
+      signal TEXT NOT NULL,
+      project TEXT
+    );
+
     CREATE INDEX IF NOT EXISTS idx_recommendation_attempts_scope
       ON recommendation_attempts(repo_root, tool, fingerprint, recorded_at DESC);
   `);
 
+  hardenPrivateFile(paths.dbFile);
   return db;
 }
 
@@ -454,8 +483,9 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
 
       const summary = input.evaluationSummary?.trim() || input.applySummary.trim();
 
-      db.query(
-        `
+      const attempt = db
+        .query(
+          `
           INSERT INTO recommendation_attempts (
             repo_root,
             tool,
@@ -471,20 +501,37 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
             changed_files_json
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
-      ).run(
-        input.repoRoot,
-        input.tool,
-        fingerprint,
-        input.runId,
-        input.iterationIndex,
-        now,
-        input.state,
-        input.recommendation.id,
-        input.recommendation.title,
-        input.applySummary,
-        input.evaluationSummary ?? null,
-        JSON.stringify(input.changedFiles ?? []),
-      );
+        )
+        .run(
+          input.repoRoot,
+          input.tool,
+          fingerprint,
+          input.runId,
+          input.iterationIndex,
+          now,
+          input.state,
+          input.recommendation.id,
+          input.recommendation.title,
+          input.applySummary,
+          input.evaluationSummary ?? null,
+          JSON.stringify(input.changedFiles ?? []),
+        );
+
+      if (input.reviewId !== undefined) {
+        const update = db
+          .query(`UPDATE review_queue SET status = ?
+          WHERE id = ? AND repo_root = ? AND tool = ? AND status = 'applying'`)
+          .run(input.state, input.reviewId, input.repoRoot, input.tool);
+        if (!update.changes) throw new Error("Review is no longer in progress");
+        db.query("DELETE FROM review_claims WHERE review_id=?").run(input.reviewId);
+      }
+      if (input.recommendation.signal && input.changedFiles?.length) {
+        db.query("INSERT INTO recommendation_signals (attempt_id, signal, project) VALUES (?, ?, ?)").run(
+          attempt.lastInsertRowid,
+          input.recommendation.signal,
+          input.project ?? null,
+        );
+      }
 
       db.query(
         `

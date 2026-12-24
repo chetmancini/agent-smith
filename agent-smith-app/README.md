@@ -58,6 +58,7 @@ bun run pack:check
 - `report`: summarize the SQLite store with operator-focused health, active sessions, hotspots, and recent failures
 - `dashboard` shows activity trends, issues, and recorded fix outcomes in the terminal, JSON, or offline HTML.
 - `improve`: assemble telemetry plus schema/config evidence and ask the active agent for structured recommendations
+- `review` lists deferred actions and lets you inspect, approve, dismiss or reopen one by ID.
 - `loop`: run bounded analysis -> apply -> evaluate iterations using the active agent, auto-applying only actions marked safe unless you opt into unsafe actions
 - `watch`: launch a multi-pane TUI by default on a real terminal, with session/event text fallbacks for scripts
 - `demo`: run an isolated full-loop sandbox that simulates Claude fixing a tiny todo app, emits tool-call telemetry, writes reports, drives the loop, and keeps the watch open until `q`; inside tmux it opens a side pane for the `Claude Working` log and otherwise falls back to an embedded pane
@@ -77,7 +78,8 @@ Open the HTML file locally. Switch the trend between sessions, tool calls and is
 - The CLI ingests queued events before taking a snapshot. It needs no model, network connection or web server. Generate another report to see later activity.
 - `--days N` counts UTC calendar days ending on the newest matching event or fix. Browser date filters stay anchored to the snapshot. Sessions count once overall and once per period in which they had activity. Projects use directory basenames.
 - Tool calls count recorded attempts. Issues include failures, permission denials and repeated test failures. A tool and command failure with the same call ID in one session and project count once. Clarifications and compactions appear separately. Capture varies by host.
-- A resolved fix is an attempt accepted by the loop evaluator. Fixes are tracked by repository and agent. There is no assumed one-to-one link between an issue and a fix.
+- A resolved fix is an attempt accepted by the loop evaluator. For edits with a tracked signal, **Fixes** also compares the share of sessions with failures, permission denials, clarifications, context compression or test loops, depending on what the recommendation targeted.
+- Each comparison uses the same agent and project (the explicit project filter or the repository basename) within the visible 14 days on either side of the recorded attempt. It counts each session once and excludes sessions spanning the edit, the comparison window or the selected date range. Partial sessions still appear in the activity totals. Fewer than five sessions on either side yields **insufficient data**. An empty sample has a null rate in JSON. New activity can change these results. A lower rate alone cannot establish that an edit caused the change. Older attempts without a signal remain unmeasured.
 - Usage shows input and output tokens and estimated USD cost where session totals exist. It excludes sessions spanning multiple projects or starting before the selected window. Run the shell rollup to update transcript costs.
 - `--output FILE` creates a new private file and defaults to HTML. Use `--format text|json|html` to choose a format. Existing files are left intact.
 
@@ -90,3 +92,28 @@ Reports include project names, tools, timestamps and recommendation titles. Sess
 Use `--sessions` to change the 50-session window and `--limit` to change the five-example limit. `--project` filters evidence by directory basename. `--repo-root` sets the agent working directory, defaulting to the caller's directory. `--refresh-schema` refreshes once per host. `--include-settings` adds a redacted settings snapshot. Telemetry examples may contain sensitive text even with settings omitted.
 
 `loop` requests one safe Markdown prompt or workflow change per iteration and checks for actual target changes. It lists deferred actions for review. `--include-unsafe` allows additional repository-local targets. The agent runs with its host's permissions. Review the resulting diff and validation output.
+
+### Review queue
+
+Each deferred action gets a local review ID. Use the same repository root and metrics directory as the loop. The default list includes pending, stale and in-progress proposals for all hosts in that repository. Pass `--tool codex` to narrow it or `--format json` for structured output.
+
+```bash
+agent-smith review list --repo-root /path/to/site
+agent-smith review show 12 --repo-root /path/to/site
+agent-smith review dismiss 12 --repo-root /path/to/site
+agent-smith review list --all --repo-root /path/to/site
+agent-smith review reopen 12 --repo-root /path/to/site
+agent-smith review approve 12 --repo-root /path/to/site
+```
+
+**Approve runs the original host immediately.** It applies just the selected action, checks the target changes and reported validation, then asks for evaluation when files changed and checks did not fail. It records the outcome in loop history. It never starts another iteration. Inspect the diff afterward. Listing, showing, dismissing and reopening do not invoke an agent.
+
+- Matching actions on unchanged files reuse their review IDs within the same repository, host and project, even if the agent changes the recommendation ID. A dismissal stays in effect for that version. Reopen a dismissed, blocked or unchanged (`no_changes`) action to reconsider it.
+- A proposal becomes stale after 30 days, when a newer version replaces it, or when a target is created, removed, edited or replaced with a symlink. Run the loop for a fresh proposal. Actions without eligible local targets are available for manual review only.
+- The private local SQLite database retains the proposed action, rationale, evidence and target digests. Review text and JSON can contain sensitive information. The offline dashboard excludes queue contents.
+
+#### Recover an interrupted approval
+
+If an approval stays in `applying` after a crash, run `agent-smith review show 12` with the affected ID. Confirm that the host agent has stopped and inspect the working tree for partial edits, including new files. Then run `agent-smith review recover 12 --inspected` on the original machine.
+
+Recovery checks that the recorded CLI process has exited and moves the action to `blocked` without running the agent. It refuses recovery if it cannot verify the owner, including for claims recorded before ownership tracking. Use `review reopen 12` to retry an unchanged proposal. If the targets changed, run the loop for a fresh proposal.

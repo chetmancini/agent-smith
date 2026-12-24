@@ -27,7 +27,7 @@ make dashboard APP_ARGS='--output activity.html'
 make dashboard TOOL=claude APP_ARGS='--days 30 --project site'
 ```
 
-The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and check which changes the loop marked resolved. Reports work offline without calling a model. The demo also writes a sample dashboard.
+The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session volume, tool calls, recurring issues and improvement attempts. Choose a project, inspect the affected sessions and compare the share of sessions with the targeted problem before and after each measured change. Reports work offline without calling a model. The demo also writes a sample dashboard.
 
 ## Improvement loop
 
@@ -46,7 +46,7 @@ make loop TOOL=codex SESSIONS=25 APP_ARGS='--repo-root /path/to/site --project s
 
 The target directory defaults to the working directory. Use `--repo-root PATH` to choose where agents inspect local config and make edits. The independent `--project NAME` filter selects telemetry by directory basename. Without it, evidence covers the host's most recent 50 sessions across projects. `SESSIONS` changes this window and `--limit` controls the number of examples.
 
-The default loop selects only Markdown prompt or workflow edits marked safe with explicit targets inside the repository. It lists other proposals for review. `--include-unsafe` opts into additional local edits. Agent Smith checks target contents before and after applying changes and stops on reported validation failures. A blocked loop exits with a nonzero status and stops subsequent agents. The host CLI still controls filesystem access. Review your working tree after each run.
+The default loop selects only Markdown prompt or workflow edits marked safe with explicit targets inside the repository. It saves deferred actions in the [review queue](agent-smith-app/README.md#review-queue). Run `make review` to list them or `make review APP_ARGS='show 12'` to inspect an ID. Use the same `--repo-root` as the loop. Approving an ID immediately runs its host agent. `--include-unsafe` opts into additional local edits. Agent Smith checks target contents before and after applying changes and stops on reported validation failures. A blocked loop exits with a nonzero status and stops subsequent agents. The host CLI still controls filesystem access. Review your working tree after each run.
 
 The selected model receives examples such as commands, errors and prompt snippets, plus config paths, key names and validation status. Config values are omitted unless you pass `--include-settings`, which masks common secret-bearing keys. Review sensitive telemetry before using an agent-backed command.
 
