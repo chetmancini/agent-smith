@@ -448,6 +448,14 @@ metrics_on_tool_failure() {
 	fi
 }
 
+# Call from: hooks/permission-request.sh
+metrics_on_permission_request() {
+	[ "$AGENT_METRICS_ENABLED" = "1" ] || return 0
+	local escaped_tool
+	escaped_tool=$(json_escape "${1:-unknown}")
+	emit_metric "$(metrics_tool_name)" "permission_request" "{\"tool_name\":\"${escaped_tool}\"}"
+}
+
 # Call from: hooks/permission-denied.sh
 # Args: <tool_name>
 metrics_on_permission_denied() {

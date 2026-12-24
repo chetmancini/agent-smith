@@ -196,7 +196,8 @@ The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for
 | Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ | (stub) |
 | Tool failures | ✓ | ✓ |  | ✓ | ✓ | ✓ |
-| Permission denials | ✓ | ✓ |  | ✓ |  | (via PreToolUse) |
+| Permission requests | ✓ | ✓ |  |  |  |  |
+| Permission denials |  |  |  | ✓ |  |  |
 | Permission grants |  |  |  | ✓ |  |  |
 | Session errors |  |  |  | ✓ |  | ✓ (Stop) |
 | File-edited telemetry |  |  |  | ✓ |  | ✓ (PostToolUse) |
@@ -296,12 +297,15 @@ When `--include-settings` is enabled for agent-backed analysis, Agent Smith reda
 | `session_error` | OpenCode session crashes |
 | `tool_failure` | Tool execution fails |
 | `command_failure` | Shell command exits non-zero |
+| `permission_request` | Claude Code or Gemini CLI displays a permission prompt |
 | `permission_denied` | Permission request is denied |
 | `permission_granted` | OpenCode permission is granted |
 | `file_edited` | OpenCode edit telemetry fires |
 | `clarifying_question` | Prompt is vague or ambiguous |
 | `test_failure_loop` | Repeated test failures after edits |
 | `context_compression` | Host compacts or compresses context |
+
+Older Claude Code and Gemini CLI hooks recorded permission prompts as `permission_denied`. Those historical entries remain unchanged because the prompt alone does not reveal the decision.
 
 Not every host exposes every event. Metrics are tagged by initiating agent, and analysis stays scoped per agent.
 

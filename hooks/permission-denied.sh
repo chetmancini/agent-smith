@@ -1,5 +1,5 @@
 #!/bin/bash
-# PermissionRequest hook: log permission denial events as metrics
+# Record a confirmed denial only. Permission dialogs use permission-request.sh.
 # Never blocks the agent — exits 0 always
 
 set -euo pipefail

@@ -79,6 +79,32 @@ EOF
     assert_metrics_file_has_only_session_id "$expected_sid"
 }
 
+@test "Claude and Gemini permission prompts only emit requests" {
+    local claude_command gemini_command
+    claude_command=$(jq -er '.hooks.PermissionRequest[0].hooks[0].command' "$HOOKS_DIR/hooks.json")
+    gemini_command=$(jq -er '.hooks.Notification[] | select(.matcher == "ToolPermission") | .hooks[0].command' \
+        "$PROJECT_ROOT/gemini-extension/hooks/hooks.json")
+    [[ "$claude_command" == *'/hooks/permission-request.sh' ]]
+    [[ "$gemini_command" == 'AGENT_SMITH_TOOL=gemini '*'hooks${/}permission-request.sh' ]]
+
+    echo '{"session_id":"dialog","tool_name":"Write"}' | \
+        AGENT_SMITH_TOOL=claude bash "$HOOKS_DIR/permission-request.sh"
+    echo '{"sessionId":"dialog","details":{"toolName":"run_shell_command"}}' | \
+        AGENT_SMITH_TOOL=gemini bash "$HOOKS_DIR/permission-request.sh"
+
+    assert_metrics_file_has_only_session_id "$(expected_session_id dialog)"
+    jq -es 'map([.tool, .event_type, .metadata.tool_name]) == [
+        ["claude","permission_request","Write"], ["gemini","permission_request","Bash"]
+    ]' "$METRICS_FILE"
+}
+
+@test "confirmed denials stay distinct from permission requests" {
+    echo '{"session_id":"deny","tool_name":"Edit"}' | bash "$HOOKS_DIR/permission-denied.sh"
+    echo '{"session_id":"deny","tool_name":"Bash","reason":"policy"}' | bash "$HOOKS_DIR/permission-auto-denied.sh"
+    assert_metrics_file_has_only_session_id "$(expected_session_id deny)"
+    jq -es 'map(.event_type) == ["permission_denied","permission_auto_denied"]' "$METRICS_FILE"
+}
+
 @test "non-lifecycle hook emitters reuse the active session_id" {
     local session_hint="non-lifecycle-session"
     local expected_sid fakebin
