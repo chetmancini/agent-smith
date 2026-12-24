@@ -372,7 +372,13 @@ exit "$LAUNCH_STATUS"
     expect(html).not.toContain(malicious);
     expect(html).not.toMatch(/sensitive-session|private command|sensitive error|private prompt|private\/root/);
     expect(html).not.toContain("<script src=");
-    expect(html.match(/data:font\/woff2;base64,/g)).toHaveLength(2);
+    const fonts = [...html.matchAll(/data:font\/woff2;base64,([A-Za-z0-9+/=]+)/g)];
+    expect(fonts).toHaveLength(2);
+    for (const [, encoded] of fonts) {
+      const font = Buffer.from(encoded, "base64");
+      expect(font.toString("ascii", 0, 4)).toBe("wOF2");
+      expect(font.readUInt32BE(8)).toBe(font.length);
+    }
     expect(html).toContain("font-src data:");
     expect(html).toContain("SIL OPEN FONT LICENSE");
     const payload = JSON.parse(html.match(/id="snapshot" type="application\/json">(.+?)<\/script>/)?.[1] ?? "");

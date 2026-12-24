@@ -1,14 +1,15 @@
 import css from "./dashboard.css" with { type: "text" };
-import display from "./fonts/big-shoulders-display-latin-800-normal.woff2" with { type: "bytes" };
-import mono from "./fonts/ibm-plex-mono-latin-500-normal.woff2" with { type: "bytes" };
+// Bun 1.4 emits raw fonts as separate files. Text imports keep the CLI self-contained.
+import display from "./fonts/big-shoulders-display-latin-800-normal.woff2.base64" with { type: "text" };
+import mono from "./fonts/ibm-plex-mono-latin-500-normal.woff2.base64" with { type: "text" };
 import displayLicense from "./fonts/big-shoulders-display-OFL.txt" with { type: "text" };
 import monoLicense from "./fonts/ibm-plex-mono-OFL.txt" with { type: "text" };
 import { type Snapshot, summarize } from "./model";
 import { mountDashboard } from "./view";
 
-function face(name: string, weight: number, bytes: Uint8Array, license: string) {
+function face(name: string, weight: number, base64: string, license: string) {
   return `/* ${name} · ${license} */
-  @font-face{font-family:"${name}";font-weight:${weight};font-display:swap;src:url(data:font/woff2;base64,${Buffer.from(bytes).toString("base64")}) format("woff2")}`;
+  @font-face{font-family:"${name}";font-weight:${weight};font-display:swap;src:url(data:font/woff2;base64,${base64.trim()}) format("woff2")}`;
 }
 
 export function renderHtml(source: Snapshot): string {
