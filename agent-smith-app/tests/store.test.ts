@@ -3,7 +3,7 @@ import fs, { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEvent } from "../src/lib/events";
-import { currentEventOffset, readEventsSince } from "../src/lib/store";
+import { readEventsSince, seedWatchProjects } from "../src/lib/store";
 
 describe("incremental JSONL reads", () => {
   let dir: string;
@@ -47,13 +47,13 @@ describe("incremental JSONL reads", () => {
     const prefix = "bad\n\n";
     writeFileSync(file, prefix);
     appendFileSync(file, bytes.subarray(0, split));
-    expect(currentEventOffset(file)).toBe(prefix.length);
+    expect(seedWatchProjects(file, new Map())).toBe(prefix.length);
     const first = readEventsSince(file);
     expect(first).toEqual({ events: [], nextOffset: prefix.length, skippedLines: 1 });
     appendFileSync(file, bytes.subarray(split));
     const second = readEventsSince(file, first.nextOffset);
     expect(second).toEqual({ events: [event], nextOffset: prefix.length + bytes.length, skippedLines: 0 });
-    expect(currentEventOffset(file)).toBe(second.nextOffset);
+    expect(seedWatchProjects(file, new Map())).toBe(second.nextOffset);
     writeFileSync(file, "bad\n");
     expect(readEventsSince(file, second.nextOffset)).toEqual({ events: [], nextOffset: 4, skippedLines: 1 });
   });

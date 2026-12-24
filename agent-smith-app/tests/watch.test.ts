@@ -75,6 +75,30 @@ describe("watch", () => {
     controller.abort();
   });
 
+  test("plain watch inherits projects from earlier starts without replaying history", async () => {
+    const paths = resolvePaths();
+    for (const [tool, cwd] of [
+      ["claude", "/work/site"],
+      ["codex", "/work/docs"],
+    ]) {
+      appendEvent(paths, createEvent({ tool, sessionId: "shared", eventType: "session_start", metadata: { cwd } }));
+    }
+    const iterator = watchEvents(paths, { pollMs: 5 });
+    const first = iterator.next();
+    await Bun.sleep(10);
+    appendEvent(paths, createEvent({ tool: "claude", sessionId: "shared", eventType: "command_failure" }));
+    appendEvent(paths, createEvent({ tool: "codex", sessionId: "shared", eventType: "session_stop" }));
+    const failure = (await first).value;
+    const stop = (await iterator.next()).value;
+    await iterator.return(undefined);
+    if (!failure || !stop) throw new Error("missing live events");
+    expect(failure.event_type).toBe("command_failure");
+    expect(formatWatchedEvent(failure)).toContain("site");
+    expect(stop.event_type).toBe("session_stop");
+    expect(createSessionWatchFormatter()(stop)).toContain("docs");
+    expect(JSON.parse(JSON.stringify(failure)).metadata).toEqual({});
+  });
+
   test("plain watch keeps the partial line at startup without replaying older events", async () => {
     const paths = resolvePaths();
     appendEvent(paths, createEvent({ eventType: "old" }));

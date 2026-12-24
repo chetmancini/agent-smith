@@ -3,7 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentSmithPaths } from "./paths";
 import { eventSnippet, type AgentSmithEvent } from "./events";
 import { resolvePaths } from "./paths";
-import { currentEventOffset, filterEvents, readEventsSince, sessionKey, watchProject } from "./store";
+import { filterEvents, readEventsSince, seedWatchProjects, sessionKey, watchProject } from "./store";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
 
 export interface WatchOptions {
@@ -119,15 +119,15 @@ export async function* watchEvents(
 ): AsyncGenerator<AgentSmithEvent> {
   const projects = options.projects ?? new Map<string, string>();
   let offset = options.startOffset;
-  if (!options.projects && (options.project || (offset === undefined && options.tail))) {
+  if (offset === undefined && options.tail && options.tail > 0) {
     const seed = readEventsSince(paths.eventsFile);
     const recent = filterEvents(seed.events, options, projects);
-    if (offset === undefined && options.tail && options.tail > 0) {
-      yield* recent.slice(-options.tail);
-    }
-    offset ??= seed.nextOffset;
+    yield* recent.slice(-options.tail);
+    offset = seed.nextOffset;
+  } else if (offset === undefined || (!options.projects && offset > 0)) {
+    const nextOffset = seedWatchProjects(paths.eventsFile, projects);
+    offset ??= nextOffset;
   }
-  offset ??= currentEventOffset(paths.eventsFile);
 
   while (!options.signal?.aborted) {
     const chunk = readEventsSince(paths.eventsFile, offset);
