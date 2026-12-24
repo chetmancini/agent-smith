@@ -1,7 +1,12 @@
 #!/usr/bin/env bun
 
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 
 import {
   type SupportedAgentTool,
@@ -65,11 +70,14 @@ function defaultIo(): CliIO {
   };
 }
 
+const openUsage = "agent-smith open [--tool TOOL] [--project NAME] [--days N] [--include-details]";
+
 function usage(theme: TerminalTheme = createTerminalTheme()): string {
   return `${theme.bold(theme.accent("Usage:"))}
   agent-smith emit <event_type> [--tool TOOL] [--session-id ID] [--session-hint TEXT] [--metadata JSON|--metadata-file FILE|--metadata-stdin]
   agent-smith rollup [--json]
   agent-smith report [--tool TOOL] [--project NAME] [--limit N] [--format text|json|html]
+  ${openUsage}  Open the dashboard in your browser
   agent-smith dashboard [--tool TOOL] [--project NAME] [--days N] [--include-details] [--format text|html|json] [--output FILE]
   agent-smith improve [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--format text|json]
   agent-smith loop [--tool TOOL|all] [--repo-root PATH] [--project NAME] [--sessions N] [--limit N] [--include-settings] [--refresh-schema] [--iterations N] [--include-unsafe] [--format text|json]
@@ -258,8 +266,30 @@ function handleRollup(args: string[], io: CliIO, theme: TerminalTheme): number {
   return 0;
 }
 
-function handleReport(command: "report" | "dashboard", args: string[], io: CliIO, theme: TerminalTheme): number {
-  const dashboard = command === "dashboard";
+function openDashboard(html: string, io: CliIO): number {
+  const file = resolve(tmpdir(), `agent-smith-${randomUUID()}.html`);
+  writeFileSync(file, html, { mode: 0o600, flag: "wx" });
+  const [launcher, ...args] =
+    process.platform === "win32"
+      ? ["rundll32.exe", "url.dll,FileProtocolHandler", pathToFileURL(file).href]
+      : [process.platform === "darwin" ? "open" : "xdg-open", file];
+  const result = spawnSync(launcher, args, { stdio: "ignore" });
+  if (result.status !== 0) {
+    const reason = result.error?.message ?? result.signal ?? `exit ${result.status}`;
+    io.stderr(`Could not open the dashboard with ${launcher} (${reason}). Open this file in your browser.\n${file}\n`);
+    return 1;
+  }
+  io.stdout(`Opened dashboard: ${file}\n`);
+  return 0;
+}
+
+function handleReport(
+  command: "report" | "dashboard" | "open",
+  args: string[],
+  io: CliIO,
+  theme: TerminalTheme,
+): number {
+  const dashboard = command !== "report";
   const scope: Scope = {};
   let format: string | undefined;
   let output: string | undefined;
@@ -268,6 +298,13 @@ function handleReport(command: "report" | "dashboard", args: string[], io: CliIO
   while (args.length) {
     const flag = args.shift() as string;
     switch (flag) {
+      case "--help":
+      case "-h":
+        if (command !== "open") break;
+        io.stdout(
+          `${openUsage}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory.\n`,
+        );
+        return 0;
       case "--tool":
         scope.tool = shiftTelemetryToolValue(args, flag);
         continue;
@@ -275,6 +312,7 @@ function handleReport(command: "report" | "dashboard", args: string[], io: CliIO
         scope.project = shiftValue(args, flag);
         continue;
       case "--format":
+        if (command === "open") break;
         format = shiftValue(args, flag);
         if (!["text", "html", "json"].includes(format))
           throw new CliUsageError(`Unsupported ${command} format: ${format}`);
@@ -288,7 +326,7 @@ function handleReport(command: "report" | "dashboard", args: string[], io: CliIO
         details = true;
         continue;
       case "--output":
-        if (!dashboard) break;
+        if (command !== "dashboard") break;
         output = shiftValue(args, flag);
         continue;
       case "--days":
@@ -309,6 +347,7 @@ function handleReport(command: "report" | "dashboard", args: string[], io: CliIO
   }
 
   const data = collectDashboard(resolvePaths(), scope, details);
+  if (command === "open") return openDashboard(renderHtml(data), io);
   let content: string;
   if (format === "html") content = renderHtml(data);
   else {
@@ -928,6 +967,7 @@ export async function runCli(
       return await handleEmit(args, io);
     case "rollup":
       return handleRollup(args, io, theme);
+    case "open":
     case "dashboard":
     case "report":
       return handleReport(command, args, io, theme);

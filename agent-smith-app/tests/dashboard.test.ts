@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli";
@@ -301,6 +301,60 @@ describe("dashboard", () => {
     expect(JSON.stringify(data)).not.toMatch(/internal summary|hidden.md|private\/location/);
     expect(collectDashboard(resolvePaths(), {}, true).fixes[0].detail).toBe("internal summary");
   });
+  test("open documents the browser shortcut and rejects export-only options", async () => {
+    expect(await cli("--help")).toContain("agent-smith open");
+    expect(await cli("open", "--help")).toContain("default browser");
+    await expect(cli("open", "--format", "text")).rejects.toThrow("Unknown open argument");
+    await expect(cli("open", "--output", "custom.html")).rejects.toThrow("Unknown open argument");
+    await expect(cli("open", "--days", "0")).rejects.toThrow("--days");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "open launches fresh private reports from any directory and prints a fallback path on failure",
+    () => {
+      const temp = join(root, "temp & reports");
+      mkdirSync(temp);
+      const launcher = join(root, process.platform === "darwin" ? "open" : "xdg-open");
+      const log = join(root, "launched");
+      writeFileSync(
+        launcher,
+        `#!/bin/sh
+test "$#" -eq 1 && test -s "$1" || exit 2
+printf '%s' "$1" > "$LAUNCH_LOG"
+exit "$LAUNCH_STATUS"
+`,
+        { mode: 0o700 },
+      );
+      const launch = (status: number, ...args: string[]) =>
+        Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/cli.ts"), "open", ...args], {
+          cwd: root,
+          env: { ...process.env, PATH: root, TMPDIR: temp, LAUNCH_LOG: log, LAUNCH_STATUS: String(status) },
+        });
+      emit("session_start", "codex", "01", { cwd: "/work/site" });
+      emit("session_start", "claude", "01", { cwd: "/work/site" });
+      const first = launch(0, "--tool", "codex", "--project", "site", "--days", "7");
+      expect(first.exitCode).toBe(0);
+      const file = readFileSync(log, "utf8");
+      expect(first.stdout.toString()).toContain(file);
+      expect(file).toStartWith(temp);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      const html = readFileSync(file, "utf8");
+      const payload = JSON.parse(html.match(/id="snapshot" type="application\/json">(.+?)<\/script>/)?.[1] ?? "");
+      expect(payload.scope).toEqual({ tool: "codex", project: "site", days: 7 });
+      expect(payload.activity).toHaveLength(1);
+      expect(payload.activity[0].tool).toBe("codex");
+
+      const second = launch(3);
+      const fallback = readFileSync(log, "utf8");
+      expect(second.exitCode).toBe(1);
+      expect(second.stderr.toString()).toContain(fallback);
+      expect(second.stdout.toString()).toBe("");
+      expect(fallback).not.toBe(file);
+      expect(readFileSync(fallback, "utf8")).toContain("<!doctype html>");
+      expect(readFileSync(file, "utf8")).toBe(html);
+    },
+  );
+
   test("exports an offline private HTML file and protects existing files and raw telemetry", async () => {
     const path = join(root, "report.html");
     const malicious = '</script><script>alert("injected")</script>';

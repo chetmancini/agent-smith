@@ -20,7 +20,9 @@ Agent Smith:
 
 ## Activity dashboard
 
-Run `make dashboard` for a terminal summary or save an interactive report that opens directly in a browser.
+With the [CLI](agent-smith-app/README.md#distribution) on your PATH, run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity.
+
+From this checkout, run `make dashboard` for a terminal summary or save an interactive report for later.
 
 ```bash
 make dashboard APP_ARGS='--output activity.html'

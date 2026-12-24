@@ -33,6 +33,7 @@ bun run build:compile
 bun run src/cli.ts emit session_start --tool codex --session-id abc123 --metadata '{"cwd":"/tmp/project"}'
 bun run src/cli.ts rollup
 bun run src/cli.ts report
+bun run src/cli.ts open
 bun run src/cli.ts dashboard --output activity.html
 bun run src/cli.ts improve --tool all --sessions 50 --format json
 bun run src/cli.ts loop --tool codex --repo-root /path/to/site --project site --iterations 2
@@ -56,6 +57,7 @@ bun run pack:check
 - `emit`: append typed JSONL events
 - `rollup`: ingest JSONL into SQLite with incremental byte offsets
 - `report`: summarize the SQLite store with operator-focused health, active sessions, hotspots, and recent failures
+- `open` launches the interactive dashboard in your default browser.
 - `dashboard` shows activity trends, issues, and recorded fix outcomes in the terminal, JSON, or offline HTML.
 - `improve`: assemble telemetry plus schema/config evidence and ask the active agent for structured recommendations
 - `review` lists deferred actions and lets you inspect, approve, dismiss or reopen one by ID.
@@ -70,7 +72,11 @@ Run `agent-smith watch` in a terminal. The trace shows events per minute for the
 
 ## Activity dashboard
 
+Run `agent-smith open` from any directory. Each run opens a fresh snapshot in your default browser and prints the path to the private HTML file in the system temporary directory. If the browser can't launch, open the printed path manually. Use `dashboard --output` to save a permanent copy.
+
 ```bash
+agent-smith open
+agent-smith open --tool claude --project site --days 7
 agent-smith dashboard
 agent-smith dashboard --output activity.html
 agent-smith dashboard --tool claude --project site --days 30 --format json
