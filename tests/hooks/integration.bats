@@ -704,6 +704,63 @@ JSONL
     [ ! -f "$METRICS_DIR/.cost_snapshot_${expected_sid}" ]
 }
 
+@test "rollup retries a final snapshot until the matching host session arrives" {
+    local queue="$METRICS_DIR/.transcript_paths"
+    local snapshot="$METRICS_DIR/.cost_snapshot_grok_late"
+    local cursor="$METRICS_DIR/.cost_cursor_grok_late"
+    printf 'late\t%s\tgrok\n' "$TEST_TMPDIR/missing" > "$queue"
+    printf '42\t7\t0\t0\tmodel\t1\t0.25\n' > "$snapshot"
+    printf '1\t100\n' > "$cursor"
+    echo '{"ts":"2026-01-01T00:00:00Z","tool":"claude","session_id":"late","event_type":"session_start","metadata":{}}' > "$METRICS_FILE"
+    run bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    assert_success
+    [ -f "$snapshot" ]
+    [ -f "$cursor" ]
+    [ "$(cat "$queue")" = "$(printf 'late\t%s\tgrok' "$TEST_TMPDIR/missing")" ]
+
+    echo '{"ts":"2026-01-01T00:00:01Z","tool":"grok","session_id":"late","event_type":"session_start","metadata":{}}' > "$METRICS_FILE"
+    run bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    assert_success
+    [ "$(sqlite3 "$METRICS_DIR/rollup.db" 'SELECT tool,input_tokens FROM sessions ORDER BY tool')" = $'claude|0\ngrok|42' ]
+    [ ! -s "$queue" ]
+    [ ! -e "$snapshot" ]
+    [ ! -e "$cursor" ]
+}
+
+@test "rollup retains usage through failed updates with a live and then missing transcript" {
+    local db="$METRICS_DIR/rollup.db" transcript="$TEST_TMPDIR/transcript.jsonl"
+    local sid snapshot cursor
+    sid=$(expected_session_id retry)
+    snapshot="$METRICS_DIR/.cost_snapshot_$sid"
+    cursor="$METRICS_DIR/.cost_cursor_$sid"
+    start_claude_session retry
+    run bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    assert_success
+    sqlite3 "$db" "CREATE TRIGGER fail_cost BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'test failure'); END;"
+    echo '{"type":"assistant","message":{"model":"test","usage":{"input_tokens":77,"output_tokens":2}}}' > "$transcript"
+    printf '%s\t%s\tclaude\n' "$sid" "$transcript" > "$METRICS_DIR/.transcript_paths"
+    printf '77\t2\t0\t0\ttest\t1\t0\n' > "$snapshot"
+    printf '1\t100\n' > "$cursor"
+
+    for state in live missing; do
+        if [ "$state" = missing ]; then rm "$transcript"; fi
+        run bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+        assert_success
+        [ -f "$snapshot" ]
+        [ -f "$cursor" ]
+        grep -q "$sid" "$METRICS_DIR/.transcript_paths"
+        [ "$(sqlite3 "$db" 'SELECT input_tokens FROM sessions')" = 0 ]
+    done
+
+    sqlite3 "$db" "DROP TRIGGER fail_cost"
+    run bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    assert_success
+    [ "$(sqlite3 "$db" 'SELECT input_tokens FROM sessions')" = 77 ]
+    [ ! -s "$METRICS_DIR/.transcript_paths" ]
+    [ ! -e "$snapshot" ]
+    [ ! -e "$cursor" ]
+}
+
 @test "rollup prices mixed-model sessions per-entry, not per-session" {
     local session_hint="mixed-model-session"
     local transcript="$TEST_TMPDIR/transcript.jsonl"

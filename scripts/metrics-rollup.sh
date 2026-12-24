@@ -18,6 +18,25 @@ harden_private_file() {
 	chmod 600 "$path" 2>/dev/null || true
 }
 
+# A successful sqlite3 exit alone does not mean the session was ingested yet.
+persist_session_cost() {
+	local match=$1 input=$2 output=$3 cached=$4 created=$5 model=$6 turns=$7 cost=$8
+	local changed
+	changed=$(sqlite3 -batch -bail "$DB_FILE" "
+		UPDATE sessions SET
+			input_tokens = ${input},
+			output_tokens = ${output},
+			cache_read_tokens = ${cached},
+			cache_create_tokens = ${created},
+			estimated_cost_usd = ${cost},
+			model = '${model//\'/\'\'}',
+			assistant_turns = ${turns}
+		WHERE ${match};
+		SELECT changes();
+	" 2>/dev/null) || return 1
+	[ "$changed" = 1 ]
+}
+
 # Parse args
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -54,8 +73,7 @@ agent_smith_metrics_apply_reporting_views "$DB_FILE"
 # Transcripts grow during a session, so rollup may run multiple times before
 # a session ends (e.g., via analyze-trigger). We always recalculate cost from
 # the current transcript contents — later runs pick up new turns. Entries are
-# kept in .transcript_paths until the transcript file disappears (session ended
-# and cleanup occurred) or a configurable age threshold is reached.
+# kept in .transcript_paths while the transcript exists or a snapshot needs retry.
 TRANSCRIPT_PATHS_FILE="${METRICS_DIR}/.transcript_paths"
 if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 	# Source metrics.sh for _estimate_cost
@@ -78,8 +96,8 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 		:
 	else
 
-		# Track entries to keep (transcript still exists)
-		KEEP_FILE="${TRANSCRIPT_PATHS_FILE}.keep"
+		# Do not share the retry list with another rollup claiming later arrivals.
+		KEEP_FILE="${WORK_FILE}.keep"
 		: >"$KEEP_FILE" 2>/dev/null || true
 
 		# Older rows omit the tool. Only attribute those when the id is unambiguous.
@@ -96,22 +114,16 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 			# If the transcript is gone, check for a cost snapshot written by
 			# the Stop hook. This covers sessions where rollup never ran while
 			# the transcript existed (short sessions, cleanup races).
+			snapshot="${METRICS_DIR}/.cost_snapshot_${cost_key}"
+			cursor="${METRICS_DIR}/.cost_cursor_${cost_key}"
 			if [ ! -f "$tp" ]; then
-				snapshot="${METRICS_DIR}/.cost_snapshot_${cost_key}"
 				if [ -f "$snapshot" ]; then
-					IFS=$'\t' read -r s_in s_out s_cr s_cc s_model s_turns s_cost <"$snapshot"
-					sqlite3 "$DB_FILE" "
-					UPDATE sessions SET
-						input_tokens = ${s_in:-0},
-						output_tokens = ${s_out:-0},
-						cache_read_tokens = ${s_cr:-0},
-						cache_create_tokens = ${s_cc:-0},
-						estimated_cost_usd = ${s_cost:-0},
-						model = '${s_model//\'/\'\'}',
-						assistant_turns = ${s_turns:-0}
-					WHERE ${session_match};
-				" 2>/dev/null || true
-					rm -f "$snapshot" 2>/dev/null || true
+					if IFS=$'\t' read -r s_in s_out s_cr s_cc s_model s_turns s_cost <"$snapshot" &&
+						persist_session_cost "$session_match" "$s_in" "$s_out" "$s_cr" "$s_cc" "$s_model" "$s_turns" "$s_cost"; then
+						rm -f "$snapshot" "$cursor" 2>/dev/null || true
+					else
+						printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
+					fi
 				fi
 				continue
 			fi
@@ -160,22 +172,9 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 				cost=$(awk "BEGIN { printf \"%.6f\", $cost + $entry_cost }")
 			done < <(printf '%s' "$aggregated" | jq -r '.per_entry[] | [.input, .output, .cache_read, .cache_create, .model] | @tsv')
 
-			# Update the sessions row — always overwrite with latest transcript state
-			sqlite3 "$DB_FILE" "
-			UPDATE sessions SET
-				input_tokens = ${input_tok},
-				output_tokens = ${output_tok},
-				cache_read_tokens = ${cache_read},
-				cache_create_tokens = ${cache_create},
-				estimated_cost_usd = ${cost},
-				model = '${model//\'/\'\'}',
-				assistant_turns = ${turns}
-			WHERE ${session_match};
-		" 2>/dev/null || true
-
-			# Cost is now durable in the DB. Clean up snapshot and cursor if they exist
-			# (redundant now that DB has fresh transcript-based data).
-			rm -f "${METRICS_DIR}/.cost_snapshot_${cost_key}" "${METRICS_DIR}/.cost_cursor_${cost_key}" 2>/dev/null || true
+			if persist_session_cost "$session_match" "$input_tok" "$output_tok" "$cache_read" "$cache_create" "$model" "$turns" "$cost"; then
+				rm -f "$snapshot" "$cursor" 2>/dev/null || true
+			fi
 
 			# Keep entry while transcript still exists (for recalculation as session grows).
 			printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
