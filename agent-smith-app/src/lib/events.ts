@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { posix, win32 } from "node:path";
 
 export type AgentTool = "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok" | "unknown";
 
@@ -115,19 +116,16 @@ export function parseEventLine(line: string): AgentSmithEvent | null {
   }
 }
 
+// Events and saved attempts may have been collected on a different operating system.
+export function projectFromPath(cwd: string): string | null {
+  if (!cwd.trim()) return null;
+  const windows = /^[a-z]:[\\/]|^\\|^\/\//i.test(cwd);
+  return (windows ? win32.parse(cwd).base : posix.basename(cwd)) || null;
+}
+
 export function projectFromEvent(event: AgentSmithEvent): string | null {
   const cwd = event.metadata.cwd;
-  if (typeof cwd !== "string" || cwd.trim().length === 0) {
-    return null;
-  }
-
-  const trimmed = cwd.replace(/\/+$/, "");
-  if (trimmed.length === 0) {
-    return null;
-  }
-
-  const lastSlash = trimmed.lastIndexOf("/");
-  return lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+  return typeof cwd === "string" ? projectFromPath(cwd) : null;
 }
 
 export function eventSnippet(event: AgentSmithEvent): string {

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { appendFileSync, readdirSync, renameSync, statSync, rmSync, openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
 
-import { type AgentSmithEvent, eventSnippet, projectFromEvent, parseEventLine } from "./events";
+import { type AgentSmithEvent, eventSnippet, projectFromEvent, projectFromPath, parseEventLine } from "./events";
 import { resolvePaths, type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./paths";
 import { readEventsSince } from "./store";
 
@@ -144,6 +144,27 @@ function initializeSchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS idx_events_project ON events(project);
     CREATE INDEX IF NOT EXISTS idx_events_bucket ON events(substr(ts, 1, 10), tool, event_type, session_id);
   `);
+  const version = db.query("PRAGMA user_version").get() as { user_version: number };
+  if (version.user_version < 1) {
+    // Earlier rollups used only '/' for basenames. Use original directories to
+    // recover mixed-separator labels, including those inherited by later events.
+    for (const table of ["sessions", "events"]) {
+      const rows = db
+        .query(`
+        SELECT id, cwd, project FROM ${table}
+        WHERE instr(project, char(92)) OR project GLOB '[A-Za-z]:' OR cwd LIKE '//%'
+      `)
+        .iterate() as Iterable<{ id: number; cwd: string | null; project: string | null }>;
+      const update = db.query(`UPDATE ${table} SET project=? WHERE id=?`);
+      for (const row of rows) {
+        const source = row.cwd || (table === "sessions" ? row.project : null);
+        const project = source ? projectFromPath(source) : null;
+        if (project !== row.project) update.run(project, row.id);
+      }
+    }
+    inheritProjects(db);
+    db.exec("PRAGMA user_version = 1");
+  }
 }
 
 // Shell hooks often supply cwd only on session_start. Keep explicit per-event projects.
