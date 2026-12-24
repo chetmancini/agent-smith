@@ -215,6 +215,42 @@ describe("loop", () => {
     rmSync(sandbox, { recursive: true, force: true });
   });
 
+  test("rolls back the attempt and history together when the counter update fails", () => {
+    const paths = resolvePaths();
+    const input = {
+      paths,
+      repoRoot,
+      tool: "codex",
+      runId: "first",
+      iterationIndex: 1,
+      recommendation: makeRecommendation(repoRoot, "atomic", "README.md"),
+      applySummary: "updated",
+    };
+    recordRecommendationOutcome({ ...input, state: "resolved" });
+    const db = new Database(paths.dbFile);
+    try {
+      db.exec(`CREATE TRIGGER fail_counter BEFORE UPDATE OF total_attempts ON recommendation_history
+        BEGIN SELECT RAISE(ABORT, 'counter update failed'); END`);
+      const attempt = () => recordRecommendationOutcome({ ...input, runId: "second", state: "blocked" });
+      expect(attempt).toThrow("counter update failed");
+      const attempts = db.query("SELECT state FROM recommendation_attempts ORDER BY id");
+      expect(attempts.all()).toEqual([{ state: "resolved" }]);
+      expect(readHistoryRow()).toMatchObject({ total_attempts: 1, last_state: "resolved", regression_count: 0 });
+      db.exec("DROP TRIGGER fail_counter");
+      attempt();
+      expect(attempts.all()).toEqual([{ state: "resolved" }, { state: "blocked" }]);
+      expect(readHistoryRow()).toMatchObject({
+        total_attempts: 2,
+        resolved_count: 1,
+        blocked_count: 1,
+        regression_count: 1,
+        last_state: "blocked",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   test("loop applies safe recommendations and feeds prior iteration context back into analysis", async () => {
     let analysisCalls = 0;
     const payload = await runLoopCli(repoRoot, ({ prompt }) => {

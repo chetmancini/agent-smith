@@ -68,7 +68,6 @@ interface RecommendationHistoryDbRow {
 }
 
 interface ExistingHistoryRow {
-  total_attempts: number;
   last_state: RecommendationHistoryState;
   last_seen_run_id: string | null;
 }
@@ -203,12 +202,12 @@ function ensureHistoryRow(
     recommendation: ImprovementRecommendation;
     now: string;
   },
-): { fingerprint: string; totalAttempts: number; lastState: RecommendationHistoryState } {
+): string {
   const shape = recommendationShape(input.repoRoot, input.recommendation);
   const existing = db
     .query(
       `
-        SELECT total_attempts, last_state, last_seen_run_id
+        SELECT last_state, last_seen_run_id
         FROM recommendation_history
         WHERE repo_root = ? AND tool = ? AND fingerprint = ?
       `,
@@ -249,7 +248,7 @@ function ensureHistoryRow(
       input.runId,
     );
 
-    return { fingerprint: shape.fingerprint, totalAttempts: 0, lastState: "seen" };
+    return shape.fingerprint;
   }
 
   const nextState =
@@ -287,7 +286,7 @@ function ensureHistoryRow(
     shape.fingerprint,
   );
 
-  return { fingerprint: shape.fingerprint, totalAttempts: existing.total_attempts, lastState: nextState };
+  return shape.fingerprint;
 }
 
 function formatHistorySummary(row: RecommendationHistoryDbRow): string {
@@ -443,89 +442,90 @@ export function syncSeenRecommendations(
 export function recordRecommendationOutcome(input: RecordRecommendationOutcomeInput): void {
   const db = openHistoryDatabase(input.paths);
   try {
-    const now = new Date().toISOString();
-    const ensured = ensureHistoryRow(db, {
-      repoRoot: input.repoRoot,
-      tool: input.tool,
-      runId: input.runId,
-      recommendation: input.recommendation,
-      now,
+    const transaction = db.transaction(() => {
+      const now = new Date().toISOString();
+      const fingerprint = ensureHistoryRow(db, {
+        repoRoot: input.repoRoot,
+        tool: input.tool,
+        runId: input.runId,
+        recommendation: input.recommendation,
+        now,
+      });
+
+      const summary = input.evaluationSummary?.trim() || input.applySummary.trim();
+
+      db.query(
+        `
+          INSERT INTO recommendation_attempts (
+            repo_root,
+            tool,
+            fingerprint,
+            run_id,
+            iteration_index,
+            recorded_at,
+            state,
+            recommendation_id,
+            title,
+            apply_summary,
+            evaluation_summary,
+            changed_files_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      ).run(
+        input.repoRoot,
+        input.tool,
+        fingerprint,
+        input.runId,
+        input.iterationIndex,
+        now,
+        input.state,
+        input.recommendation.id,
+        input.recommendation.title,
+        input.applySummary,
+        input.evaluationSummary ?? null,
+        JSON.stringify(input.changedFiles ?? []),
+      );
+
+      db.query(
+        `
+          UPDATE recommendation_history
+          SET recommendation_id = ?,
+              title = ?,
+              priority = ?,
+              category = ?,
+              last_seen_at = ?,
+              last_seen_run_id = ?,
+              last_state = ?,
+              last_summary = ?,
+              total_attempts = total_attempts + 1,
+              resolved_count = resolved_count + ?,
+              blocked_count = blocked_count + ?,
+              stalled_count = stalled_count + ?,
+              last_attempted_at = ?,
+              last_resolved_at = CASE WHEN ? = 'resolved' THEN ? ELSE last_resolved_at END
+          WHERE repo_root = ? AND tool = ? AND fingerprint = ?
+        `,
+      ).run(
+        input.recommendation.id,
+        input.recommendation.title,
+        input.recommendation.priority,
+        input.recommendation.category,
+        now,
+        input.runId,
+        input.state,
+        summary,
+        input.state === "resolved" ? 1 : 0,
+        input.state === "blocked" ? 1 : 0,
+        input.state === "stalled" ? 1 : 0,
+        now,
+        input.state,
+        now,
+        input.repoRoot,
+        input.tool,
+        fingerprint,
+      );
     });
-
-    const summary = input.evaluationSummary?.trim() || input.applySummary.trim();
-
-    db.query(
-      `
-        INSERT INTO recommendation_attempts (
-          repo_root,
-          tool,
-          fingerprint,
-          run_id,
-          iteration_index,
-          recorded_at,
-          state,
-          recommendation_id,
-          title,
-          apply_summary,
-          evaluation_summary,
-          changed_files_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-    ).run(
-      input.repoRoot,
-      input.tool,
-      ensured.fingerprint,
-      input.runId,
-      input.iterationIndex,
-      now,
-      input.state,
-      input.recommendation.id,
-      input.recommendation.title,
-      input.applySummary,
-      input.evaluationSummary ?? null,
-      JSON.stringify(input.changedFiles ?? []),
-    );
-
-    db.query(
-      `
-        UPDATE recommendation_history
-        SET recommendation_id = ?,
-            title = ?,
-            priority = ?,
-            category = ?,
-            last_seen_at = ?,
-            last_seen_run_id = ?,
-            last_state = ?,
-            last_summary = ?,
-            total_attempts = ?,
-            resolved_count = resolved_count + ?,
-            blocked_count = blocked_count + ?,
-            stalled_count = stalled_count + ?,
-            last_attempted_at = ?,
-            last_resolved_at = CASE WHEN ? = 'resolved' THEN ? ELSE last_resolved_at END
-        WHERE repo_root = ? AND tool = ? AND fingerprint = ?
-      `,
-    ).run(
-      input.recommendation.id,
-      input.recommendation.title,
-      input.recommendation.priority,
-      input.recommendation.category,
-      now,
-      input.runId,
-      input.state,
-      summary,
-      ensured.totalAttempts + 1,
-      input.state === "resolved" ? 1 : 0,
-      input.state === "blocked" ? 1 : 0,
-      input.state === "stalled" ? 1 : 0,
-      now,
-      input.state,
-      now,
-      input.repoRoot,
-      input.tool,
-      ensured.fingerprint,
-    );
-
+    transaction.immediate();
     hardenPrivateFile(input.paths.dbFile);
   } finally {
     db.close();
