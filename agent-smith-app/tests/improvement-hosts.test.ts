@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -112,7 +113,8 @@ esac
     expect(empty.data.stopReason).toBe("no_sessions");
   });
 
-  test("stops all further edits when a host reports failed validation", async () => {
+  test.each([true, false])("stops all further edits after failed validation (target changed: %s)", async (changed) => {
+    writeFileSync(join(repo, "README.md"), "original\n");
     for (const tool of ["pi", "grok"] as const) {
       appendEvent(resolvePaths(env), createEvent({ tool, sessionId: tool, eventType: "session_start" }));
       writeFileSync(
@@ -120,7 +122,7 @@ esac
         `#!/bin/bash
 case "\${!#}" in
   *"reasoning engine"*) echo '{"summary":"analysis","recommendations":[{"id":"edit","priority":"high","category":"workflow","title":"Edit","rationale":"clarify","evidence":[],"actions":[{"type":"workflow_change","description":"edit","targetFiles":["README.md"],"safeToAutoApply":true}]}]}' ;;
-  *"applying one"*) echo "${tool}" >> README.md
+  *"applying one"*) ${changed ? `echo "${tool}" >> README.md` : ":"}
     echo '{"summary":"applied","validation":[{"command":"check","outcome":"failed"}]}' ;;
   *) exit 2 ;;
 esac
@@ -133,7 +135,15 @@ esac
     expect(data.reports).toHaveLength(1);
     expect(data.reports[0].stopReason).toBe("blocked");
     expect(data.skipped).toContain("grok");
-    expect(readFileSync(join(repo, "README.md"), "utf8")).toBe("pi\n");
+    expect(readFileSync(join(repo, "README.md"), "utf8")).toBe(changed ? "original\npi\n" : "original\n");
+    const db = new Database(resolvePaths(env).dbFile, { readonly: true });
+    try {
+      expect(db.query("SELECT tool, state, changed_files_json FROM recommendation_attempts").all()).toEqual([
+        { tool: "pi", state: "blocked", changed_files_json: JSON.stringify(changed ? ["README.md"] : []) },
+      ]);
+    } finally {
+      db.close();
+    }
   });
 
   test("rejects invalid session windows and iterations", async () => {

@@ -463,7 +463,8 @@ export async function runImprovementLoop(
       env,
       runAgent,
     });
-    if (apply.changedFiles.length === 0) {
+    const failed = apply.validation.filter((check) => check.outcome === "failed");
+    if (!failed.length && apply.changedFiles.length === 0) {
       noChange = apply;
       const noChangeState: RecommendationHistoryState = totalAttempts >= 2 ? "stalled" : "no_changes";
       recordRecommendationOutcome({
@@ -484,7 +485,6 @@ export async function runImprovementLoop(
       break;
     }
 
-    const failed = apply.validation.filter((check) => check.outcome === "failed");
     const evaluation: LoopEvaluationResult = failed.length
       ? {
           summary: "Validation failed. Review the changes before continuing.",
