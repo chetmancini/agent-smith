@@ -428,6 +428,25 @@ export function loadRecommendationHistory(
       }
     }
 
+    // Selection loads all rows after syncSeenRecommendations. Different Unicode
+    // collation in Blood and Bun can give a multi-action proposal a second key.
+    // A runtime switch must never retry blocked work on the same targets.
+    if (input.limit === null) {
+      const aliases = db
+        .query(`
+        SELECT DISTINCT h.fingerprint FROM recommendation_history h
+        JOIN recommendation_history old ON old.repo_root=h.repo_root AND old.tool=h.tool
+          AND old.category=h.category AND old.action_count=h.action_count
+          AND lower(trim(old.recommendation_id))=lower(trim(h.recommendation_id))
+          AND old.target_files_json=h.target_files_json AND old.fingerprint<>h.fingerprint
+        WHERE h.repo_root=? AND h.tool=? AND h.action_count>1
+          AND length(CAST(h.target_files_json AS blob))<>length(h.target_files_json)
+          AND old.last_state IN ('blocked','stalled')
+      `)
+        .all(input.repoRoot, input.tool) as { fingerprint: string }[];
+      for (const alias of aliases) blockedFingerprints.add(alias.fingerprint);
+    }
+
     return {
       byFingerprint,
       attemptedCounts,

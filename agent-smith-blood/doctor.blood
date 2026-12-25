@@ -1,0 +1,274 @@
+namespace smith
+
+@derive(std.Json)
+priv struct HostCheck {
+    id: str,
+    label: str,
+    status: str,
+    detail: str,
+}
+
+@derive(std.Json)
+priv struct HostDiagnosis {
+    host: str,
+    binary: str,
+    installed: bool,
+    binaryPath: Option<str>,
+    status: str,
+    summary: str,
+    checks: Vec<HostCheck>,
+}
+
+@derive(std.Json)
+priv struct DoctorResult {
+    repoRoot: str,
+    overallStatus: str = "skip",
+    hosts: Vec<HostDiagnosis> = [],
+}
+
+priv fn doctor_check(id: str, label: str, pass: bool, yes: str, no: str) -> HostCheck {
+    HostCheck { id: id.clone(), label: label.clone(), status: if pass { "pass" } else { "fail" },
+        detail: if pass { yes.clone() } else { no.clone() } }
+}
+
+priv fn doctor_file(id: str, label: str, path: str) -> HostCheck needs { std.sys.Fs } {
+    doctor_check(id, label, host_exists(path), "$path exists", "$path is missing")
+}
+
+priv fn doctor_claude(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
+    let base = "$home/.claude"
+    let market = host_read("$base/plugins/known_marketplaces.json")
+    let installed = host_get(host_read("$base/plugins/installed_plugins.json"), "plugins")
+    let enabled = host_get(host_read("$base/settings.json"), "enabledPlugins")
+    let plugin = "agent-smith@agent-smith"
+    [
+        doctor_file("claude_repo_manifest", "Repo Claude manifest", "$root/.claude-plugin/plugin.json"),
+        doctor_file("claude_repo_hooks", "Repo Claude hooks file", "$root/hooks/hooks.json"),
+        doctor_check("claude_marketplace_known", "Claude marketplace source",
+            host_str(host_get(host_get(market, "agent-smith"), "source"), "repo") == "chetmancini/agent-smith",
+            "Claude knows the agent-smith marketplace source", "Claude marketplace source for agent-smith is missing or points elsewhere"),
+        doctor_check("claude_plugin_installed", "Claude installed plugin", !host_get(installed, plugin).is_null(),
+            "$plugin is present in installed_plugins.json", "$plugin is not present in ~/.claude/plugins/installed_plugins.json"),
+        doctor_check("claude_plugin_enabled", "Claude enabled plugin", host_get(enabled, plugin).as_bool() ?? false,
+            "$plugin is enabled in ~/.claude/settings.json", "$plugin is not enabled in ~/.claude/settings.json"),
+    ]
+}
+
+priv fn doctor_gemini(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs, std.sys.Env } {
+    let extension = "$root/gemini-extension"
+    let path = "${host_env("GEMINI_CLI_HOME", "$home/.gemini")}/extensions/agent-smith/.gemini-extension-install.json"
+    let cfg = host_read(path)
+    let source = host_str(cfg, "source")
+    let mode = if host_str(cfg, "type").trim().is_empty() { "install" } else { host_str(cfg, "type") }
+    let resolved = host_resolve(host_cwd() ?? ".", source)
+    let reason = if cfg.is_null() { "$path is missing or invalid JSON" }
+        else if source.trim().is_empty() { "$path does not record an extension source path" }
+        else { "Gemini points at $resolved, not $extension" }
+    [
+        doctor_file("gemini_repo_manifest", "Repo Gemini extension manifest", "$extension/gemini-extension.json"),
+        doctor_file("gemini_repo_hooks", "Repo Gemini hooks file", "$extension/hooks/hooks.json"),
+        doctor_check("gemini_extension_installed", "Gemini extension link", !source.trim().is_empty() && resolved == extension,
+            "Gemini $mode source points at $extension", "$reason; run `gemini extensions link ./gemini-extension` from the repo root"),
+    ]
+}
+
+priv fn doctor_plugin(home: str) -> bool needs { std.sys.Fs } {
+    let plugins = "$home/.codex/plugins"
+    if host_exists("$plugins/agent-smith/.codex-plugin/plugin.json") { return true }
+    for market in std.sys.Fs.list("$plugins/cache") ?? [] {
+        let base = "$plugins/cache/${market.name}/agent-smith"
+        for version in std.sys.Fs.list(base) ?? [] {
+            if host_exists("$base/${version.name}/.codex-plugin/plugin.json") { return true }
+        }
+    }
+    false
+}
+
+priv fn doctor_market(path: str) -> bool needs { std.sys.Fs } {
+    let plugins = host_get(host_read(path), "plugins")
+    for i in 0..plugins.len() {
+        let item = plugins.at(i) ?? .Null
+        if host_str(item, "name") != "agent-smith" { continue }
+        let source = host_get(item, "source")
+        if (source.as_str() ?? host_str(source, "path")) == "./.codex/plugins/agent-smith" { return true }
+    }
+    false
+}
+
+priv fn doctor_codex(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
+    let path = "$home/.codex/config.toml"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let cfg = host_parse(text, true) ?? std.json.Value.Null
+    let features = host_get(cfg, "features")
+    let enabled = host_get(features, "hooks").as_bool() ?? (host_get(features, "codex_hooks").as_bool() ?? true)
+    let trusted = host_str(host_get(host_get(cfg, "projects"), root), "trust_level") == "trusted"
+    let market = "$root/.agents/plugins/marketplace.json"
+    let personal = "$home/.agents/plugins/marketplace.json"
+    let plugin = "$home/.codex/plugins/agent-smith"
+    let scope = host_exists(market)
+    [
+        doctor_file("codex_repo_manifest", "Repo Codex manifest", "$root/.codex-plugin/plugin.json"),
+        doctor_file("codex_repo_hooks", "Repo Codex hooks file", "$root/.codex/hooks.json"),
+        doctor_check("codex_plugin_install_surface", "Codex plugin marketplace",
+            scope || (host_exists(plugin) && doctor_market(personal)),
+            if scope { "$market is available for repo-scoped install" } else { "$personal points to $plugin" },
+            "Add a repo marketplace at $market or run agent-smith install-codex"),
+        doctor_check("codex_plugin_installed", "Installed Codex plugin", doctor_plugin(home),
+            "Agent Smith is installed for Codex", "Agent Smith is not installed yet; open the Plugin Directory and install it from the marketplace"),
+        doctor_check("codex_config_present", "Codex user config", !text.is_empty(), "$path exists", "$path is missing"),
+        doctor_check("codex_hooks_enabled", "Codex hooks feature", !text.is_empty() && !cfg.is_null() && enabled,
+            "Hooks enabled by configuration or default. Check /hooks for trust status.",
+            "Check [features].hooks and TOML syntax in ~/.codex/config.toml"),
+        doctor_check("codex_repo_trusted", "Trusted repo checkout", trusted,
+            "$root is trusted in ~/.codex/config.toml", "$root is not marked trusted in ~/.codex/config.toml"),
+    ]
+}
+
+priv fn doctor_open_source(cfg: std.json.Value, home: str, root: str, path: str) -> (bool, str) needs { std.sys.Fs } {
+    if cfg.is_null() { return (false, "$path is missing or invalid JSON") }
+    let plugins = host_get(cfg, "plugin")
+    if !plugins.is_array() { return (false, "plugin must be an array in opencode.json") }
+    for i in 0..plugins.len() {
+        let .Some(name) = (plugins.at(i) ?? std.json.Value.Null).as_str() else { continue }
+        if name == "agent-smith-opencode" { return (true, "opencode.json directly enables \"agent-smith-opencode\"") }
+        let raw = std.text.strip_prefix(name, "file:") ?? name.clone()
+        let expanded = if raw.starts_with("~/") { "$home/${raw[2..raw.len()]}" } else { raw }
+        let source = if expanded == "~" { std.path.normalize(home) } else { host_resolve(std.path.parent(path) ?? ".", expanded) }
+        if !host_exists(source) { continue }
+        if source == "$root/opencode-plugin" { return (true, "opencode.json points directly at $source") }
+        if host_str(host_read("$source/package.json"), "name") == "agent-smith-opencode" {
+            return (true, "plugin source $source resolves to agent-smith-opencode")
+        }
+        for child in std.sys.Fs.list(source) ?? [] {
+            if host_str(host_read("$source/${child.name}/package.json"), "name") == "agent-smith-opencode" {
+                return (true, "plugin source $source contains agent-smith-opencode")
+            }
+        }
+    }
+    (false, "opencode.json does not point to \"agent-smith-opencode\" or a plugin source containing it")
+}
+
+priv fn doctor_opencode(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
+    let pkg = "$root/opencode-plugin/package.json"
+    let path = "$home/.config/opencode/opencode.json"
+    let cfg = host_read(path)
+    let (ok, detail) = doctor_open_source(cfg, home, root, path)
+    [
+        doctor_check("opencode_repo_package", "Repo OpenCode package", host_str(host_read(pkg), "name") == "agent-smith-opencode",
+            "$pkg exposes agent-smith-opencode", "$pkg is missing or does not declare agent-smith-opencode"),
+        doctor_check("opencode_config_present", "OpenCode user config", !cfg.is_null(),
+            "$path exists", "$path is missing or invalid JSON"),
+        doctor_check("opencode_plugin_configured", "OpenCode plugin configuration", ok, detail, detail),
+    ]
+}
+
+priv fn doctor_pi(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
+    let base = "$home/.pi/agent"
+    let path = "$base/settings.json"
+    let cfg = host_read(path)
+    let packages = host_get(cfg, "packages")
+    let found = ""
+    let others: Vec<str> = []
+    for i in 0..packages.len() {
+        let .Some(value) = (packages.at(i) ?? std.json.Value.Null).as_str() else { continue }
+        let resolved = host_resolve(base, value)
+        if resolved == root { found = value.clone() }
+        else if host_pi_repo(resolved) { others.push(value.clone()) }
+    }
+    let reason = if cfg.is_null() && host_exists(path) { "invalid Pi settings JSON: $path" }
+        else if cfg.get_view("packages").is_some() && !packages.is_array() { "Pi settings packages must be an array: $path" }
+        else if !others.is_empty() { "$path points Agent Smith at ${std.text.join(others, ", ")} instead of $root" }
+        else { "$path does not install this Agent Smith checkout" }
+    [
+        doctor_file("pi_repo_extension", "Repo Pi extension", "$root/.pi/extensions/agent-smith/index.ts"),
+        doctor_file("pi_repo_schema", "Bundled Pi settings schema", "$root/schemas/pi-settings.schema.json"),
+        doctor_check("pi_repo_commands", "Repo Agent Smith prompts", host_exists("$root/commands"),
+            "$root/commands exists for Pi prompt discovery", "$root/commands is missing"),
+        doctor_check("pi_repo_skills", "Repo Agent Smith skills", host_exists("$root/skills"),
+            "$root/skills exists for Pi skill discovery", "$root/skills is missing"),
+        doctor_check("pi_package_installed", "Pi package install", !found.is_empty(), "$path installs $found", reason),
+    ]
+}
+
+priv fn doctor_grok(root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
+    let hooks = "$root/.grok/hooks/hooks.json"
+    let plugin = "$root/grok-plugin"
+    let checks: Vec<HostCheck> = [
+        doctor_check("grok_repo_hooks", "Repo Grok hooks file", host_exists(hooks),
+            "$hooks exists (project hooks for Grok)",
+            "$hooks is missing; run `agent-smith install-grok` (or `make grok-install`) or ensure .grok/hooks/hooks.json for telemetry"),
+        doctor_check("grok_repo_plugin", "Repo Grok plugin dir", host_exists(plugin),
+            "$plugin exists for grok plugin install",
+            "$plugin is missing (optional; .grok/hooks/ + .grok/skills/ suffice for project use; run install-grok for cross-project plugin)"),
+    ]
+    if host_exists("$plugin/plugin.json") {
+        checks.push(doctor_file("grok_repo_plugin_manifest", "Repo Grok plugin manifest", "$plugin/plugin.json"))
+    }
+    checks
+}
+
+priv fn doctor_summary(tool: str, ok: bool) -> str {
+    match tool {
+        "claude" => if ok { "Claude binary found and Agent Smith is installed and enabled" }
+            else { "Claude binary found, but Agent Smith is not fully installed or enabled" },
+        "gemini" => if ok { "Gemini binary found and Agent Smith extension is linked to this checkout" }
+            else { "Gemini binary found, but Agent Smith still needs the Gemini extension linked from this checkout" },
+        "codex" => if ok { "Codex binary found and Agent Smith is installed and ready" }
+            else { "Codex binary found, but Agent Smith still needs Codex setup or install steps" },
+        "opencode" => if ok { "OpenCode binary found and Agent Smith plugin configuration is present" }
+            else { "OpenCode binary found, but Agent Smith plugin configuration is incomplete" },
+        "pi" => if ok { "Pi binary found and Agent Smith is installed for cross-project Pi sessions" }
+            else { "Pi binary found, but Agent Smith is not fully installed into Pi" },
+        _ => if ok { "Grok binary found and Agent Smith hooks available for project" }
+            else { "Grok binary found, but run `agent-smith install-grok` (or `make grok-install`) to register the plugin for hooks + skills" },
+    }
+}
+
+priv fn doctor_run(root: str, home: str) -> DoctorResult needs { std.sys.Fs, std.sys.Env } {
+    let report = DoctorResult { repoRoot: root.clone() }
+    for tool in host_tools() {
+        let binary = std.sys.which(tool, .BinaryOnly)
+        let row = HostDiagnosis { host: tool.clone(), binary: tool.clone(), installed: binary.is_some(),
+            binaryPath: move binary, status: "skip", summary: "$tool is not installed; skipped host-specific validation", checks: [] }
+        if row.installed {
+            row.checks = match tool {
+                "claude" => doctor_claude(home, root),
+                "gemini" => doctor_gemini(home, root),
+                "codex" => doctor_codex(home, root),
+                "opencode" => doctor_opencode(home, root),
+                "pi" => doctor_pi(home, root),
+                _ => doctor_grok(root),
+            }
+            row.status = "pass"
+            for check in row.checks {
+                if check.status == "fail" { row.status = "fail" }
+            }
+            let ok = row.status == "pass" || (tool == "grok" && row.checks[0].status == "pass")
+            row.summary = doctor_summary(tool, ok)
+            if report.overallStatus != "fail" { report.overallStatus = row.status.clone() }
+        }
+        report.hosts.push(move row)
+    }
+    report
+}
+
+pub fn doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process }
+    fails { Error, std.sys.IoError } {
+    for i in 1..args.len() {
+        if args[i] != "--json" { fail Error { message: "Unknown doctor argument: ${args[i]}" } }
+    }
+    let report = doctor_run(host_repo()?, host_home()?)
+    if args.contains("--json") {
+        std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+    } else {
+        let out = "Agent Smith Doctor (${report.overallStatus})\nRepo root: ${report.repoRoot}\n"
+        for row in report.hosts {
+            out.push("\n${row.host}: ${row.status}\n  binary: ${row.binaryPath ?? "not installed"}\n  summary: ${row.summary}\n")
+            for check in row.checks {
+                out.push("  - [${check.status}] ${check.label}: ${check.detail}\n")
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+    if report.overallStatus == "fail" { 1 } else { 0 }
+}

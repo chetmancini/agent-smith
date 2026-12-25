@@ -1,0 +1,89 @@
+# Agent Smith in Blood
+
+The checkout launcher and host adapters select the native executable when it is available. The [TypeScript app](../agent-smith-app/README.md) remains available as a fallback and reference. Both versions use `~/.config/agent-smith` unless you set `METRICS_DIR`. They share ingestion cursors, session IDs, costs, review decisions and loop history. Either implementation can migrate the database on first use.
+
+If you used the earlier prototype, its separate `~/.config/agent-smith-blood` directory stays untouched. Set `METRICS_DIR` to that directory to revisit those records. No automatic merge takes place.
+
+## Build and try it
+
+Run these commands from the repository root. The build uses [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16+ on a 64-bit POSIX host, SQLite development headers and library with JSON support and Bun. The first build may fetch the locked Blood TOML package. The tests also use the repository's usual Bash, Bats, jq and sqlite3 tools.
+
+```sh
+make deps
+make blood-build
+./agent-smith --runtime
+./agent-smith --version
+./agent-smith demo --delay-ms 0 --no-watch --json
+make blood-test
+```
+
+The build fetches the locked TOML dependency and generates the embedded dashboard source. Run `make blood-build` once before invoking `blood test` directly in this directory. `make blood-package` creates a tarball of the executable and license plus a SHA-256 checksum in `agent-smith-blood/dist/`. The executable needs the system SQLite library.
+
+The demo leaves a temporary project with reports and an offline dashboard. It simulates recommendations, applies two edits in that project and checks the saved files. It does not call a model or start Git or tmux.
+
+### Compare a local log
+
+```sh
+bun agent-smith-blood/compare.ts --log /path/to/events.jsonl
+```
+
+The [comparison runner](compare.ts) copies the input once, duplicates that snapshot and starts each CLI twice with its own temporary home and metrics directory. It compares rollup counts, byte cursors, every event, session and daily aggregate, excluding generated ingestion times and absolute storage paths. It prints timings, peak RSS and counts. On a row mismatch it reports the table and row number without printing the telemetry. It removes the temporary databases and logs on exit. Allow room for two copies, both indexed databases and their journals.
+
+The comparison reads JSONL only. Existing SQLite history, pending batches and transcript costs elsewhere on disk are outside that snapshot. A log previously drained by the shell rollup may be empty.
+
+### Select a runtime
+
+```sh
+./agent-smith --runtime
+AGENT_SMITH_RUNTIME=typescript ./agent-smith paths --json
+AGENT_SMITH_RUNTIME=blood ./agent-smith paths --json
+```
+
+The default `auto` mode prefers the checkout binary. Make commands build it when Blood is installed. The launcher and hooks never compile during startup. An absolute `AGENT_SMITH_BLOOD_BIN` selects a specific executable. Explicit `typescript` selection takes precedence. A missing explicitly requested binary fails CLI commands, while hooks keep collecting through their existing fallback. Failed native commands are never replayed automatically.
+
+To try the whole collection path without touching your normal store, use a temporary metrics directory.
+
+```sh
+(
+  export METRICS_DIR="$(mktemp -d)"
+  printf '%s\n' '{"session_id":"example","cwd":"/tmp/demo"}' | bash hooks/session-start.sh
+  ./agent-smith rollup --json
+  make dashboard
+)
+```
+
+The host must be using this checkout's adapters. Pi uses its extension to invoke the hooks. OpenCode requires the local plugin rebuilt with `make opencode-build`. Its TypeScript callbacks still translate host events and send metadata to Blood over stdin. Shell hooks retain their registration and dispatch code. Automatic analysis is disabled by default. When explicitly enabled, the hook checks the threshold under a lock before starting the report in the background. Automatic LLM runs can use the existing `run-agent-skill.sh` adapter.
+
+**A temporary metrics directory isolates telemetry only.** Both versions use the host configuration files and `~/.config/agent-smith/schemas`. Schema refresh can use curl and validation can use ajv. Install commands change real host registrations. Test hooks can execute local tests. Analysis with `--llm`, improvement, loops and review approvals can invoke an agent, send context or change files. Use disposable homes, repositories and mock CLIs for experiments with these workflows, as the comparison suites do.
+
+## What runs in Blood
+
+| Area | Implementation |
+| --- | --- |
+| Telemetry | [Hooks](hook.blood), [event decoding and positional reads](events.blood), [watch](watch.blood), [demo](demo.blood) |
+| Storage | [Migrations](database.blood), [transactional rollup](rollup.blood), [transcript usage and retry](costs.blood), [SQLite bindings](sqlite.blood) |
+| Reporting | [Reports](report.blood), [dashboard queries and rendering](dashboard.blood), [legacy analysis](analysis.blood) |
+| Hosts | [Detection](hosts.blood), [doctor](doctor.blood), [installers](install.blood), [schema validation and settings plans](schema.blood) |
+| Automation | [Evidence and host commands](improve.blood), [loop](loop.blood), [review and recovery](review.blood) |
+
+The CLI uses a small [C bridge](sqlite.c) to the system SQLite and POSIX APIs. Bun generates the shared offline browser UI and fonts [at build time](dashboard-assets.ts). The executable embeds the template and runs without Bun, including HTML output and the demo. Host installation, bundled schemas and skill dispatch use repository assets.
+
+A poll reads a fixed snapshot in 64 KiB blocks, keeping at most a block and the current record for framing. Only a newline advances the committed cursor. Shorter files restart at zero. Rollup commits inserts, session updates, daily totals and the cursor together. `rollup --drain` also claims complete logs and processes transcript costs. If a claim fails, the next run picks it up. A marker protects committed claims until cleanup. As with TypeScript, replacing a file with one of equal or greater length at the same path can defeat truncation detection in the persisted rollup. Watch tracks file identity and a 128-byte checkpoint. It can miss intermediate rotations between polls or in-place rewrites with an identical checkpoint.
+
+## Validation and limits
+
+`make blood-test` runs Blood tests, checks and lint, then compares the real executables using temporary data. The [report](dashboard-compare.ts), [live](live-parity.ts), [host](hosts-parity.ts) and [automation](automation-parity.ts) suites cover filtering, offline HTML, partial UTF-8, resume, simulated sessions, mock installs, settings redaction, approvals and recovery. It also runs the OpenCode, hook, schema and runtime selection tests. The host suites use mock agents and temporary installations. They do not validate live provider behavior.
+
+Blood expects RFC 3339 timestamps. JavaScript accepts some additional dates and whitespace. JSON number serialization, Unicode clipping, terminal colors, analysis wording and generated demo artifacts can differ. Blood rejects backslash-separated automation targets, treats malformed agent output more strictly and omits malformed settings from prompts. Unicode filenames can sort differently across runtimes. Both check for previously blocked or stalled multi-action proposals on the same targets before retrying.
+
+## SQLite benchmark
+
+Run `make blood-bench` to print CSV. The table shows medians from three paired trials on an Apple M4 Pro with 48 GiB RAM, macOS 26.5.2 arm64, Bun 1.5.0 and Blood 0.0.22. Each trial starts with fresh databases and alternates which implementation runs first. Each measurement includes process startup through database close. Fixture creation and checks of event counts, session totals, daily totals and offsets happen outside the timed section. OS caches are left in place.
+
+| Workload | TypeScript wall | Blood wall | TypeScript peak RSS | Blood peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Initial 128 MiB | 5,223 ms | 4,714 ms | 168.84 MiB | 89.50 MiB |
+| Append 8 MiB | 1,122 ms | 848 ms | 113.89 MiB | 53.59 MiB |
+| No new bytes at 136 MiB | 57.85 ms | 7.67 ms | 39.86 MiB | 3.41 MiB |
+
+Both readers seek and stream into SQLite. These numbers include the different runtimes and SQLite libraries. The repeated [synthetic block](../agent-smith-app/benchmarks/telemetry/fixture.ts) reuses session IDs, so a log with many distinct sessions can behave differently. The [reader-only experiment](../agent-smith-app/benchmarks/telemetry/README.md) isolates decoding and I/O.

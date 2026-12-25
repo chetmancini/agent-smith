@@ -1,0 +1,54 @@
+namespace smith
+
+// Unsupported metrics are null unless the log contains an actual observation.
+// A host that appears only in fix history has no eligible activity.
+priv fn dashboard_coverage(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE TEMP TABLE hosts AS SELECT tool FROM activity UNION SELECT tool FROM fixes;
+        CREATE TEMP TABLE observations AS
+          SELECT tool,kind,count(*) AS n FROM raw WHERE kind!='usage' GROUP BY tool,kind
+          UNION ALL SELECT tool,'usage',count(*) FROM usage GROUP BY tool;
+        CREATE TEMP TABLE cells AS
+        WITH configured AS (
+          SELECT h.tool,m.key,m.signal,
+            CASE
+              WHEN h.tool NOT IN ('claude','codex','pi','opencode','grok','gemini') THEN 'unknown'
+              WHEN m.key IN ('session_start','command_failure','clarifying_question') THEN 'supported'
+              WHEN m.key='tool_attempt' AND h.tool IN ('claude','gemini','pi','grok') THEN 'limited'
+              WHEN m.key='tool_failure' AND h.tool IN ('codex','pi','gemini') THEN 'limited'
+              WHEN m.key='tool_failure' THEN 'supported'
+              WHEN m.key='usage' AND h.tool!='opencode' THEN 'limited'
+              WHEN m.key='test_failure_loop' AND h.tool!='codex' THEN 'supported'
+              WHEN m.key='permission_request' AND h.tool IN ('gemini','claude') THEN 'supported'
+              WHEN m.key='context_compression' AND h.tool!='claude' THEN 'supported'
+              WHEN m.key='subagent_start' AND h.tool IN ('claude','codex','grok') THEN 'supported'
+              WHEN m.key IN ('permission_denied','permission_granted','file_edited','session_error')
+                AND h.tool='opencode' THEN 'supported'
+              ELSE 'unavailable' END AS support
+          FROM hosts h CROSS JOIN metrics m
+        )
+        SELECT c.*,
+          CASE WHEN support='limited' THEN CASE WHEN c.key='usage' THEN 'Requires a compatible transcript and shell rollup'
+            WHEN c.tool='claude' THEN 'Bash, Edit, Write and Agent'
+            WHEN c.tool='codex' THEN 'Bash only'
+            WHEN c.tool='pi' THEN 'Bash, edit and write'
+            WHEN c.tool='grok' THEN 'Terminal and replace'
+            WHEN c.key='tool_failure' THEN 'Shell only' ELSE 'Shell, write and replace' END END AS note,
+          coalesce(o.n,CASE WHEN support IN ('limited','supported') AND c.tool IN (SELECT tool FROM activity)
+            THEN 0 END) AS n
+        FROM configured c LEFT JOIN observations o ON o.tool=c.tool AND o.kind=c.key;
+        CREATE UNIQUE INDEX cell_entry ON cells(key,tool);
+        """)?
+}
+
+priv fn dashboard_capabilities(db: u64, html: bool) -> str needs { Sql } fails { Error } {
+    let count = if html { "" } else { ",'count',n" }
+    let total = if html { "" } else { ",'total',(SELECT sum(n) FROM cells WHERE key=m.key)" }
+    dashboard_array(db, """
+        SELECT json_patch(json_object('key',m.key,'label',label,'hosts',
+          (SELECT json_group_array(json_patch(json_object('tool',tool,'support',support$count),json_object('note',note)))
+            FROM (SELECT * FROM cells WHERE key=m.key ORDER BY tool))$total),
+            json_object('signal',m.signal)) AS obj
+          FROM metrics m ORDER BY m.rowid
+        """)?
+}

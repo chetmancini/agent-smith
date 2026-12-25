@@ -1,0 +1,151 @@
+namespace smith
+
+priv fn usage() -> str {
+    """
+    Usage: agent-smith COMMAND [options]
+      paths [--json]
+      emit TYPE [--tool HOST] [--session-id ID | --session-hint TEXT] [--ts RFC3339]
+                [--metadata JSON | --metadata-file FILE | --metadata-stdin]
+      rollup [--json] [--drain]
+      report [--tool HOST] [--project NAME] [--limit N] [--format text|json|html]
+      dashboard [--tool HOST] [--project NAME] [--days N] [--include-details] [--format text|json|html] [--output FILE]
+      watch [--tool HOST] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
+      hook EVENT [--tool HOST]
+      analyze-config [--sessions N] [--tool HOST] [--project NAME] [--llm] [--include-settings]
+      demo [--demo-dir PATH] [--delay-ms N] [--no-watch] [--json]
+      improve | loop [--tool HOST|all] [--repo-root PATH] [--project NAME] [--sessions N]
+                     [--limit N] [--include-settings] [--refresh-schema] [--format text|json]
+        loop also accepts [--iterations N] [--include-unsafe]
+      review [list [--all] | show ID | dismiss ID | approve ID | reopen ID | recover ID --inspected]
+             [--tool HOST] [--repo-root PATH] [--format text|json]
+      doctor [--json]
+      refresh-schemas [--tool HOST] [--json]
+      validate-agent-config | validate-schemas [--tool HOST] [--refresh] [--json]
+      upgrade-settings | update-settings [--tool HOST] [--refresh|--no-refresh] [--format text|json]
+      install-codex | install-pi | install-grok [--repo-root PATH] [--json]
+
+    Default storage is ~/.config/agent-smith. METRICS_DIR overrides it.
+    """
+}
+
+priv fn paths_json(dir: str) -> str {
+    let paths = std.json.object()
+    paths.push("metricsDir", .Str(dir.clone()))
+    paths.push("eventsFile", .Str(std.path.join(dir, "events.jsonl")))
+    paths.push("dbFile", .Str(std.path.join(dir, "rollup.db")))
+    paths.push("reportsDir", .Str(std.path.join(dir, "reports")))
+    paths.finish().encode()
+}
+
+priv fn session_key(hint: str) -> str needs { std.sys.Clock } {
+    if !hint.is_empty() {
+        let hash = std.enc.hex_32(std.crypto.sha256(hint))
+        return hash[0..12].clone()
+    }
+    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d%H%M%S")
+    "$stamp-${std.os.current_pid()}"
+}
+
+priv fn emit_cli(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    if args.len() < 2 || args[1].is_empty() { fail Error { message: "emit requires an event type" } }
+    let tool = "unknown"
+    let session = ""
+    let hint = ""
+    let ts = now_iso()
+    let raw = "{}"
+    let source = "--metadata"
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--metadata-stdin" {
+            source = arg.clone()
+            continue
+        }
+        if i == args.len() || args[i].is_empty() { fail Error { message: "missing value for $arg" } }
+        let value = args[i]
+        i += 1
+        if arg == "--tool" { tool = value.clone() }
+        else if arg == "--session-id" { session = value.clone() }
+        else if arg == "--session-hint" { hint = value.clone() }
+        else if arg == "--ts" {
+            let .Some(parsed) = iso_time(value) else { fail Error { message: "invalid timestamp $value" } }
+            ts = move parsed
+        } else if arg == "--metadata" || arg == "--metadata-file" {
+            raw = value.clone()
+            source = arg.clone()
+        } else { fail Error { message: "unknown emit argument: $arg" } }
+    }
+    if session.is_empty() { session = session_key(hint) }
+    if source == "--metadata-stdin" { raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? }
+    if source == "--metadata-file" { raw = std.sys.Fs.read_text(raw)? }
+    let metadata = std.json.Value.parse(raw)?
+    if !metadata.is_object() { fail Error { message: "metadata must be a JSON object" } }
+    let event = Event { ts: move ts, tool: move tool, session_id: move session,
+        event_type: args[1].clone(), metadata: move metadata }
+    append_event(dir, event)?
+    std.sys.Stdio.write_out("{\"ok\":true,\"paths\":${paths_json(dir)},\"event\":${std.json.encode(event)}}\n")?
+    0
+}
+
+priv fn run_cli(args: Vec<str>) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Signals }
+    fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        std.sys.Stdio.write_out("${usage()}\n")?
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        std.sys.Stdio.write_out("agent-smith ${smith_version()} (Blood)\n")?
+        return 0
+    }
+    let command = args[0]
+    let dir = if std.sys.Env.var("METRICS_DIR") is .Some(override_dir) { override_dir }
+        else { std.path.join(host_home()?, ".config/agent-smith") }
+    if dir.is_empty() { fail Error { message: "empty METRICS_DIR" } }
+    if command == "emit" { return emit_cli(args, dir)? }
+    if command == "paths" || command == "rollup" {
+        for i in 1..args.len() {
+            if args[i] != "--json" && !(command == "rollup" && args[i] == "--drain") {
+                fail Error { message: "unknown $command argument: ${args[i]}" }
+            }
+        }
+        if command == "paths" {
+            if args.contains("--json") { std.sys.Stdio.write_out("${paths_json(dir)}\n")? }
+            else {
+                std.sys.Stdio.write_out("metricsDir: $dir\neventsFile: ${std.path.join(dir, "events.jsonl")}\ndbFile: ${std.path.join(dir, "rollup.db")}\nreportsDir: ${std.path.join(dir, "reports")}\n")?
+            }
+        } else {
+            let scan = rollup(dir, args.contains("--drain"))?
+            if args.contains("--drain") { rollup_costs(dir)? }
+            if args.contains("--json") {
+                std.sys.Stdio.write_out("{\"ingestedEvents\":${scan.count},\"skippedLines\":${scan.skipped},\"nextOffset\":${scan.offset}}\n")?
+            } else {
+                std.sys.Stdio.write_out("Rolled up ${scan.count} events, skipped ${scan.skipped} malformed lines, next offset ${scan.offset}\n")?
+            }
+        }
+        return 0
+    }
+    if command == "analyze-config" { analyze_config(args, dir)?; return 0 }
+    if command == "hook" && args.len() == 2 && args[1] == "analyze-trigger" { analyze_trigger(dir)?; return 0 }
+    if command == "watch" || command == "demo" || command == "hook" { return live(args, dir)? }
+    if command == "report" || command == "dashboard" { return reports(args, dir)? }
+    if command == "improve" || command == "loop" || command == "review" {
+        return automation(args, dir)?
+    }
+    hosts(args, dir)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sql } {
+        Sql.private_umask()
+        run_cli(std.os.args()) catch {
+            Error { message } => { std.sys.Stdio.eprintln("Agent Smith: $message"); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Agent Smith: I/O error: $path"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Agent Smith: malformed input"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Agent Smith: invalid JSON"); 1 }
+        }
+    }
+}

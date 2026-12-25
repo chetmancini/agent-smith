@@ -6,9 +6,17 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+source "$SCRIPT_DIR/lib/runtime.sh"
+agent_smith_select_runtime "$SCRIPT_DIR/.."
+
+if [[ -n "$SMITH_NATIVE" ]]; then
+	exec "$SMITH_NATIVE" rollup --drain
+fi
+
 METRICS_DIR="${METRICS_DIR:-${HOME}/.config/agent-smith}"
 DB_FILE="${METRICS_DIR}/rollup.db"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/metrics-db.sh
 source "${SCRIPT_DIR}/lib/metrics-db.sh"
 

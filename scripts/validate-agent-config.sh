@@ -3,6 +3,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+source "$SCRIPT_DIR/lib/runtime.sh"
+agent_smith_select_runtime "$SCRIPT_DIR/.."
+
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=scripts/lib/agent-tool.sh
 source "${SCRIPT_DIR}/lib/agent-tool.sh"
@@ -35,6 +39,13 @@ EOF
 		;;
 	esac
 done
+
+if [[ -n "$SMITH_NATIVE" ]]; then
+	if [ -n "$TOOL" ]; then set -- --tool "$TOOL"; fi
+	if [ "$REFRESH" = 1 ]; then set -- "$@" --refresh; fi
+	export AGENT_SMITH_REPO_ROOT="${AGENT_SMITH_REPO_ROOT:-$PLUGIN_ROOT}"
+	exec "$SMITH_NATIVE" validate-agent-config --shell "$@"
+fi
 
 TOOL="$(agent_smith_detect_tool "$TOOL")"
 SCHEMA_PATH="$(agent_smith_schema_cache_path "$TOOL")"

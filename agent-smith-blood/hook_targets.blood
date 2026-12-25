@@ -1,0 +1,134 @@
+namespace smith
+
+priv struct HookRun {
+    file: str,
+    command: str,
+    passed: bool,
+}
+
+priv fn hook_inside(root: str, path: str) -> bool {
+    root != "/" && path.starts_with("$root/") && !path.contains("\n") && !path.contains("\r")
+}
+
+// Resolve both the edited source and the test target inside the caller's
+// workspace. A symlink must not select a file in another project.
+priv fn hook_file(root: str, path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    if !hook_inside(root, resolved) { return "" }
+    let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return "" }
+    if stat.kind == .File { resolved } else { "" }
+}
+
+priv fn hook_test_root(workspace: str, dir: str) -> str needs { std.sys.Fs } {
+    let root = dir.clone()
+    while hook_inside(workspace, root) {
+        for name in ["package.json", "Cargo.toml", "go.mod", ".git"] {
+            if host_exists(std.path.join(root, name)) { return root }
+        }
+        root = std.path.parent(root) ?? ""
+    }
+    workspace.clone()
+}
+
+priv fn hook_js_runner(root: str) -> str needs { std.sys.Fs } {
+    for suffix in ["ts", "js", "mts"] {
+        if !hook_file(root, "$root/vitest.config.$suffix").is_empty() { return "vitest" }
+    }
+    for suffix in ["ts", "js", "json"] {
+        if !hook_file(root, "$root/jest.config.$suffix").is_empty() { return "jest" }
+    }
+    let manifest = hook_file(root, "$root/package.json")
+    if manifest.is_empty() { return "" }
+    let package_json = std.sys.Fs.read_text(manifest) ?? ""
+    if package_json.contains("\"vitest\"") { return "vitest" }
+    if package_json.contains("\"jest\"") { return "jest" }
+    ""
+}
+
+priv fn hook_test_args(root: str, source: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.path.parent(source) ?? ""
+    let name = std.path.file_name(source) ?? ""
+    let ext = std.path.extension(name) ?? ""
+    if ext.is_empty() || name.len() <= ext.len() + 1 { return [] }
+    let stem = name[0..name.len()-ext.len()-1].clone()
+    let candidates: Vec<str> = []
+    match ext {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" => {
+            if stem.ends_with(".test") || stem.ends_with(".spec") || source.contains("/__tests__/") { return [] }
+            candidates = ["$dir/$stem.test.$ext", "$dir/$stem.spec.$ext", "$dir/__tests__/$stem.test.$ext",
+                "$dir/__tests__/$stem.$ext", "$root/tests/$stem.test.$ext", "$root/test/$stem.test.$ext"]
+            if ext == "tsx" || ext == "jsx" {
+                let alt = if ext == "tsx" { "ts" } else { "js" }
+                candidates.push("$dir/$stem.test.$alt")
+                candidates.push("$dir/$stem.spec.$alt")
+            }
+        },
+        "py" => {
+            if stem.starts_with("test_") || stem.ends_with("_test") { return [] }
+            candidates = ["$dir/test_$stem.py", "$dir/${stem}_test.py", "$root/tests/test_$stem.py",
+                "$root/test/test_$stem.py", "$root/tests/${stem}_test.py"]
+        },
+        "go" => {
+            if stem.ends_with("_test") { return [] }
+            candidates = ["$dir/${stem}_test.go"]
+        },
+        "rs" => {
+            if hook_file(root, "$root/Cargo.toml").is_empty() { return [] }
+            if host_exists("$root/tests") || (std.sys.Fs.read_text(source) ?? "").contains("#[cfg(test)]") {
+                return ["cargo", "test"]
+            }
+            return []
+        },
+        "rb" => {
+            if stem.ends_with("_test") || stem.ends_with("_spec") { return [] }
+            let rel = std.path.relative(root, dir)
+            candidates = ["$root/spec/${stem}_spec.rb", "$root/test/${stem}_test.rb",
+                "$root/spec/$rel/${stem}_spec.rb", "$root/test/$rel/${stem}_test.rb"]
+        },
+        _ => return [],
+    }
+    for candidate in candidates {
+        let target = hook_file(root, candidate)
+        if target.is_empty() { continue }
+        if ext == "py" { return ["pytest", target, "-x", "-q", "--tb=short"] }
+        if ext == "go" { return ["go", "test", dir, "-run", ".", "-count=1"] }
+        if ext == "rb" {
+            if target.ends_with("_spec.rb") && std.sys.which("rspec", .AllowScripts).is_some() {
+                return ["rspec", target, "--format", "progress"]
+            }
+            return ["ruby", "-Itest", target]
+        }
+        match hook_js_runner(root) {
+            "vitest" => return ["npx", "--no-install", "vitest", "run", target, "--reporter=verbose"],
+            "jest" => return ["npx", "--no-install", "jest", "--runTestsByPath", target, "--passWithNoTests"],
+            _ => return [],
+        }
+    }
+    []
+}
+
+priv fn hook_run_test(payload: std.json.Value) -> Option<HookRun>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = hook_input(payload)
+    let path = hook_field(input, ["file_path","filePath","path","target_file"], hook_field(payload, ["file_path","filePath"], ""))
+    if path.is_empty() { return .None }
+    let workspace = std.sys.Fs.resolve(".")?
+    let source = hook_file(workspace, path)
+    if source.is_empty() { return .None }
+    let root = hook_test_root(workspace, std.path.parent(source) ?? "")
+    let argv = hook_test_args(root, source)
+    if argv.is_empty() { return .None }
+    let .Some(program) = std.sys.which(argv[0], .AllowScripts) else { return .None }
+    let command = std.sys.command(program)
+    command.cwd = root
+    command.args = argv.slice(1, argv.len())
+    command.timeout_ns = 55000000000
+    let display = std.text.join(argv, " ")
+    std.sys.Stdio.eprintln("Testing: ${watch_safe(display)}")
+    let output = std.sys.run_bytes(command, 1048576)?
+    std.sys.Stdio.write_err_bytes(output.stdout)?
+    std.sys.Stdio.write_err_bytes(output.stderr)?
+    let passed = output.status == .Code(0) && !output.truncated && !output.timed_out
+    std.sys.Stdio.eprintln(if passed { "Tests passed" } else { "Tests failed — review output above" })
+    .Some(HookRun { file: source, command: display, passed })
+}

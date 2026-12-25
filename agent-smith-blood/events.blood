@@ -1,0 +1,182 @@
+namespace smith
+
+@derive(std.Json)
+pub struct Event {
+    pub ts: str,
+    pub tool: str,
+    pub session_id: str,
+    pub event_type: str,
+    pub metadata: std.json.Value,
+}
+
+@derive(Copy)
+pub struct Scan {
+    pub count: u64 = 0,
+    pub skipped: u64 = 0,
+    pub offset: u64 = 0,
+}
+
+pub fn parse_event(line: [u8]) -> Option<Event> {
+    let event: Event = std.json.decode_bytes<Event>(line) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !event.metadata.is_object() { return .None }
+    let .Some(ts) = iso_time(event.ts) else { return .None }
+    event.ts = move ts
+    .Some(move event)
+}
+
+pub fn iso_time(raw: str) -> Option<str> {
+    let time = std.time.parse_rfc3339(raw) catch {
+        std.Malformed { .. } => return .None
+    }
+    // Match Date.toISOString's UTC millisecond precision.
+    let utc = std.time.format_civil(std.time.utc(time), "%FT%T.%N")
+    .Some("${utc[0..23]}Z")
+}
+
+priv fn consume(line: [u8], mut scan: Scan, visit: Event -> () fails E) fails E {
+    let trimmed = std.bytes.trim_ascii(line)
+    if trimmed.len == 0 { return }
+    if parse_event(trimmed) is .Some(event) {
+        visit(event)?
+        scan.count += 1
+    } else {
+        scan.skipped += 1
+    }
+}
+
+pub fn scan_events(path: str, offset: u64, visit: Event -> () fails E) -> Scan
+    needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let result = Scan {}
+    let cursor = scan_lines(path, offset) { line => consume(line, mut result, visit)? }?
+    result.offset = cursor
+    result
+}
+
+// Split at byte boundaries before decoding. Events and transcripts share this reader.
+pub fn scan_lines(path: str, offset: u64, visit: [u8] -> () fails E) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0,
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    scan_file_lines(fd, std.sys.Fs.size(fd)?, offset, visit)?
+}
+
+// A watch poll can resolve out-of-order project names and select its tail on
+// the same open file and snapshot, even if a drain renames it between passes.
+pub fn scan_file_lines(fd: std.os.Fd, size: u64, offset: u64, visit: [u8] -> () fails E) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let position = if offset > size { 0 } else { offset }
+    let cursor = position
+    let block = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    while position < size {
+        block.clear()
+        let n = std.sys.Fs.read_at(fd, position, std.num.min(size - position, 65536), mut block)?
+        if n == 0 { break }
+        let bytes = block.view_of()
+        let start: u64 = 0
+        while start < n {
+            let end = std.bytes.find_byte(bytes, start, n, 10)
+            if end == n {
+                pending.push_bytes(bytes[start..n])
+                break
+            }
+            if pending.is_empty() {
+                visit(bytes[start..end])?
+            } else {
+                pending.push_bytes(bytes[start..end])
+                visit(pending.view_of())?
+                pending.clear()
+            }
+            start = end + 1
+            // Commit only through LF. Re-read any unfinished bytes on the next poll.
+            cursor = position + start
+        }
+        position += n
+    }
+    cursor
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let utc = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
+    "${utc[0..23]}Z"
+}
+
+pub fn event_field(event: Event, key: str) -> Option<str> {
+    let .Some(v) = event.metadata.get_view(key) else { return .None }
+    v.as_str()
+}
+
+pub fn project_name(cwd: str) -> str {
+    if cwd.trim().is_empty() { return "" }
+    let windows = cwd.starts_with("\\") || cwd.starts_with("//") ||
+        (cwd.len() >= 3 && cwd.byte(1) == 58 && (cwd.byte(2) == 92 || cwd.byte(2) == 47))
+    let path = if windows { cwd.replace("\\", "/") } else { cwd.clone() }
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 { end -= 1 }
+    if windows && end == 2 && path.byte(1) == 58 { return "" }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47 { start -= 1 }
+    path[start..end].clone()
+}
+
+pub fn event_project(event: Event) -> str {
+    project_name(event_field(event, "cwd") ?? "")
+}
+
+pub fn event_snippet(event: Event) -> str {
+    if event.event_type == "tool_attempt" {
+        let name = (event_field(event, "tool_name") ?? "").trim()
+        for key in ["command", "file_path"] {
+            let detail = (event_field(event, key) ?? "").trim()
+            if !detail.is_empty() { return if name.is_empty() { detail } else { "$name $detail" } }
+        }
+        if !name.is_empty() { return name }
+    }
+    for key in ["command", "file_path", "error", "prompt_snippet", "tool_name", "stop_reason"] {
+        let detail = (event_field(event, key) ?? "").trim()
+        if !detail.is_empty() { return detail }
+    }
+    ""
+}
+
+pub fn ensure_layout(dir: str) needs { Sql, std.sys.Fs } fails { std.sys.IoError, Error } {
+    for path in [dir.clone(), std.path.join(dir, "reports")] {
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Fs.make_dir_all(path)?
+            protect(path, 448)?
+        }
+        if std.sys.Fs.lstat(path)?.kind != .Dir {
+            fail Error { message: "expected a metrics directory at $path" }
+        }
+    }
+}
+
+pub fn append_event(dir: str, event: Event) needs { Sql, std.sys.Fs } fails { std.sys.IoError, Error } {
+    ensure_layout(dir)?
+    let path = std.path.join(dir, "events.jsonl")
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    protect(path, 384)?
+    std.sys.Fs.write_all(fd, "${std.json.encode(event)}\n")?
+}
+
+test "only complete lines advance the byte cursor" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("events", "bad\n \r\npartial")?
+        let scan = scan_events("events", 0) { _ => () }?
+        assert scan.offset == 7
+        assert scan.count == 0
+        assert scan.skipped == 1
+    }
+}
+
+test "projects retain POSIX backslashes and handle drives" {
+    assert project_name("D:\\code\\demo/") == "demo"
+    assert project_name("/tmp/a\\b") == "a\\b"
+    assert project_name("C:\\") == ""
+}

@@ -1,0 +1,65 @@
+namespace smith
+
+priv fn report_test_db() -> u64 needs { Sql } fails { Error } {
+    let db = db_open(":memory:")?
+    errdefer db_close(db)
+    initialize_schema(db)?
+    db_exec(db, """
+        INSERT INTO sessions(tool,session_id,project,event_count,input_tokens)
+          VALUES ('claude','private-session','first',4,2000),('codex','private-session','second',1,1000);
+        INSERT INTO events(ts,tool,session_id,project,event_type,metadata,snippet) VALUES
+          ('2026-04-11T00:00:00Z','claude','private-session','first','session_start','{}',NULL),
+          ('2026-04-13T00:00:00Z','claude','private-session','second','tool_failure','{"tool_use_id":"1"}','sensitive'),
+          ('2026-04-13T00:01:00Z','claude','private-session','second','command_failure','{"tool_use_id":"1"}',NULL),
+          ('2026-04-13T00:02:00Z','claude','private-session','first','tool_attempt','{}',NULL),
+          ('2026-04-13T00:03:00Z','codex','private-session','second','session_start','{}',NULL);
+        """)?
+    db
+}
+
+test "project reports use only matching events and host session pairs" {
+    provide { Sql } {
+        let db = report_test_db()?
+        defer db_close(db)
+        report_scope(db,"","second",0)?
+        let summary = report_signal(db,"failureCount")?
+        assert summary == "{\"sessions\":1,\"events\":2}"
+        let attention = report_sessions(db, "WHERE alerts>0", 1)?
+        let row = std.json.Cursor.new(attention).index(0)?
+        assert row.str_or("status","")? == "active-attention"
+        assert row.str_or("tool","")? == "claude"
+        assert row.u64_or("eventCount",0)? == 2
+        assert row.str_or("lastSnippet","")? == "sensitive"
+    }
+}
+
+test "dashboard hides ids and details, marks clipped sessions and separates missing coverage from zero" {
+    provide { Sql } {
+        let db = report_test_db()?
+        defer db_close(db)
+        dashboard_events(db,ReportOptions { days: 2 })?
+        dashboard_fixes(db)?
+        dashboard_activity(db)?
+        dashboard_coverage(db)?
+        let raw = "{${dashboard_snapshot(db,false)?},${dashboard_summary(db)?}}"
+        let doc = std.json.Cursor.new(raw)
+        assert !raw.contains("private-session")
+        assert !raw.contains("sensitive")
+        assert !raw.contains("2026-04-11")
+        assert raw.contains("\"clipped\":true")
+        assert dashboard_len(doc,"issues")? == 1
+        assert dashboard_len(doc,"sessions")? == 2
+        assert dashboard_len(doc,"buckets")? == 2
+        assert doc.field("usage")?.u64_or("input",0)? == 1000
+        let calls = doc.field("coverage")?.index(1)?.field("hosts")?
+        assert calls.index(0)?.opt_u64("count")? == .Some(1)
+        assert calls.index(1)?.opt_u64("count")?.is_none()
+        assert doc.field("coverage")?.index(5)?.field("hosts")?.index(0)?.opt_u64("count")?.is_none()
+        assert doc.field("coverage")?.index(6)?.field("hosts")?.index(0)?.opt_u64("count")? == .Some(0)
+    }
+}
+
+test "dashboard activity never prints terminal controls or cuts double-width glyphs in half" {
+    assert dashboard_fit("東京",3) == "東…"
+    assert dashboard_fit("multi\nline",12) == "multi line"
+}

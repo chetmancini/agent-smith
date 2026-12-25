@@ -1,0 +1,302 @@
+namespace smith
+
+// Same model families and per-million estimates as hooks/lib/metrics.sh.
+// Price each assistant turn separately because sessions can switch models.
+@derive(std.Json)
+priv struct Usage {
+    input: u64 = 0,
+    output: u64 = 0,
+    read: u64 = 0,
+    create: u64 = 0,
+    model: str = "unknown",
+    turns: u64 = 0,
+    cost: f64 = 0.0,
+    valid: bool = true,
+}
+
+priv fn usage_tokens(usage: std.json.Value, key: str) -> u64 {
+    let .Some(v) = usage.get_view(key) else { return 0 }
+    std.num.min(v.as_u64() ?? 0, 1000000000000)
+}
+
+priv fn usage_line(mut total: Usage, line: [u8]) {
+    if std.bytes.trim_ascii(line).len == 0 { return }
+    let entry = std.json.Value.parse_bytes(line) catch {
+        std.json.Bad { .. } => { total.valid = false; return }
+    }
+    let .Some(kind) = entry.get_view("type") else { return }
+    if (kind.as_str() ?? "") != "assistant" { return }
+    let .Some(message) = entry.get_view("message") else { return }
+    let .Some(usage) = message.get_view("usage") else { return }
+    if !usage.is_object() { return }
+    let model = if message.get_view("model") is .Some(m) { m.as_str() ?? "unknown" } else { "unknown" }
+    let input = usage_tokens(usage, "input_tokens")
+    let output = usage_tokens(usage, "output_tokens")
+    let read = usage_tokens(usage, "cache_read_input_tokens")
+    let create = usage_tokens(usage, "cache_creation_input_tokens")
+    let rate: f64 = if model.starts_with("claude-opus-4-6") { 15.0 }
+        else if model.starts_with("claude-sonnet-4-6") || model.starts_with("claude-sonnet-4-5") { 3.0 }
+        else if model.starts_with("claude-haiku-4-5") { 0.8 }
+        else { 0.0 }
+    total.cost += rate * (input.to_f64() + 5.0 * output.to_f64() +
+        0.1 * read.to_f64() + 1.25 * create.to_f64()) / 1000000.0
+    total.input += input
+    total.output += output
+    total.read += read
+    total.create += create
+    total.turns += 1
+    total.model = model.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+}
+
+priv fn usage_tsv(t: Usage) -> str {
+    if !t.valid || t.turns == 0 { return "" }
+    "${t.input}\t${t.output}\t${t.read}\t${t.create}\t${t.model}\t${t.turns}\t${std.text.fmt_f64_fixed(t.cost, 6)}"
+}
+
+// Keep the offset and its totals in the same atomically replaced file. The
+// seven-column snapshot remains readable by the existing shell rollup.
+@derive(std.Json)
+priv struct CostCursor {
+    source: str,
+    offset: u64 = 0,
+    total: Usage = Usage {},
+}
+
+priv fn read_usage(path: str, cursor: str) -> CostCursor
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = std.enc.hex_32(std.crypto.sha256(path))
+    let state = CostCursor { source: key.clone() }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return state,
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { return state }
+    let size = std.sys.Fs.size(fd)?
+    if std.sys.Fs.exists(cursor)? {
+        let raw = std.sys.Fs.read_text(cursor) ?? ""
+        if (try std.json.decode<CostCursor>(raw)) is .Ok(saved) {
+            if saved.source == key && saved.offset <= size { state = move saved }
+        }
+    }
+    let end = scan_file_lines(fd, size, state.offset) { line => usage_line(mut state.total, line) }?
+    state.offset = end
+    state
+}
+
+priv fn valid_cost_name(s: str) -> bool {
+    for c in s.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cost_key(sid: str, host: str) -> str {
+    if host.is_empty() || host == "claude" { sid.clone() } else { "${host}_$sid" }
+}
+
+pub struct CostSession {
+    pub sid: str,
+    pub host: str,
+}
+
+pub fn snapshot_cost(dir: str, identity: CostSession, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sid = identity.sid
+    let host = identity.host
+    if sid.is_empty() || !valid_cost_name(sid) || !valid_cost_name(host) || path.is_empty() { return }
+    let key = cost_key(sid, host)
+    let cursor = std.path.join(dir, ".cost_cursor_$key")
+    std.sys.Fs.with_lock(std.path.join(dir, ".transcript_paths.lock"), .Exclusive) {
+        let state = read_usage(path, cursor)?
+        if !state.total.valid || state.offset == 0 { return }
+        let data = usage_tsv(state.total)
+        if !data.is_empty() {
+            std.sys.write_text(std.path.join(dir, ".cost_snapshot_$key"), "$data\n")?
+        }
+        std.sys.write_text(cursor, std.json.encode(state))?
+    }?
+}
+
+priv fn update_cost(db: u64, data: str, sid: str, host: str) -> bool needs { Sql } fails { Error } {
+    let params = data.split("\t")
+    if params.len() != 7 { return false }
+    params.push(sid.clone())
+    params.push(host.clone())
+    let rows = db_rows(db, """
+        UPDATE sessions SET input_tokens=?1,output_tokens=?2,cache_read_tokens=?3,
+          cache_create_tokens=?4,model=?5,assistant_turns=?6,estimated_cost_usd=?7
+        WHERE session_id=?8 AND
+          ((?9<>'' AND tool=?9) OR (?9='' AND (SELECT count(*) FROM sessions WHERE session_id=?8)=1))
+        RETURNING session_id
+        """, params)?
+    rows != "[]"
+}
+
+priv fn retry_cost(db: u64, dir: str, line: str) -> bool
+    needs { Sql, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let parts = line.split("\t")
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    let sid = parts[0]
+    let path = parts[1]
+    let host = if parts.len() > 2 { parts[2].clone() } else { "" }
+    if !valid_cost_name(sid) || !valid_cost_name(host) { return false }
+    let key = cost_key(sid, host)
+    let snapshot = std.path.join(dir, ".cost_snapshot_$key")
+    let alive = std.sys.Fs.exists(path)?
+    let cursor = std.path.join(dir, ".cost_cursor_$key")
+    let data = if alive { usage_tsv(read_usage(path, cursor)?.total) }
+        else if std.sys.Fs.exists(snapshot)? { std.sys.Fs.read_text(snapshot)?.trim() }
+        else { return false }
+    if !update_cost(db, data, sid, host)? { return true }
+    for file in [snapshot, cursor] {
+        if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+    }
+    alive
+}
+
+pub fn rollup_costs(dir: str) needs { Sql, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    db_exec(db, reporting_views_sql())?
+    let queue = std.path.join(dir, ".transcript_paths")
+    // Keep a recoverable claim while new sessions append to the live queue.
+    std.sys.Fs.with_lock("$queue.lock", .Exclusive) {
+        let work = "$queue.blood-processing"
+        if !std.sys.Fs.exists(work)? {
+            if !std.sys.Fs.exists(queue)? { return }
+            std.sys.Fs.rename(queue, work)?
+        }
+        let keep = ""
+        for line in std.sys.Fs.read_text(work)?.lines() {
+            let retry = retry_cost(db, dir, line) catch {
+                Error { .. } => true,
+                std.sys.IoError { .. } => true,
+                std.Malformed { .. } => true
+            }
+            if retry { keep.push("$line\n") }
+        }
+        if !keep.is_empty() {
+            let fd = std.sys.Fs.open(queue, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, keep)?
+        }
+        std.sys.Fs.remove(work)?
+    }?
+}
+
+test "usage is priced by turn" {
+    let usage = Usage {}
+    usage_line(mut usage, "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":1000}}}")
+    usage_line(mut usage, "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"output_tokens\":1000}}}")
+    assert usage.turns == 2
+    assert std.text.fmt_f64_fixed(usage.cost, 6) == "0.030000"
+}
+
+test "cost cursors resume before partial assistant turns and reset after truncation" {
+    provide { std.sys.MemFs } {
+        let first = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":17}}}\n"
+        let next = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"output_tokens\":8}}}"
+        std.sys.write_text("log", "$first$next")?
+        let a = read_usage("log", "cursor")?
+        assert a.offset == first.len()
+        assert a.total.turns == 1
+        std.sys.write_text("cursor", std.json.encode(a))?
+        std.sys.write_text("log", "$first$next\n")?
+        let b = read_usage("log", "cursor")?
+        assert b.total.turns == 2
+        assert b.total.input == 17
+        assert b.total.output == 8
+        std.sys.write_text("cursor", std.json.encode(b))?
+        assert read_usage("log", "cursor")?.total.turns == 2
+        std.sys.write_text("log", "$next\n")?
+        assert read_usage("log", "cursor")?.total.input == 0
+    }
+}
+
+priv fn reporting_views_sql() -> str {
+    """
+    BEGIN IMMEDIATE;
+    CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
+    DROP VIEW IF EXISTS reporting_events;
+    CREATE VIEW reporting_events AS
+    SELECT
+        id,
+        ts,
+        tool,
+        session_id,
+        event_type,
+        metadata,
+        json_extract(metadata, '$.cwd') AS cwd,
+        json_extract(metadata, '$.project_type') AS project_type,
+        json_extract(metadata, '$.transcript_hash') AS transcript_hash,
+        json_extract(metadata, '$.stop_reason') AS stop_reason,
+        json_extract(metadata, '$.duration_seconds') AS duration_seconds,
+        json_extract(metadata, '$.prompt_snippet') AS prompt_snippet,
+        json_extract(metadata, '$.is_vague') AS is_vague,
+        json_extract(metadata, '$.tool_name') AS tool_name,
+        json_extract(metadata, '$.error') AS error,
+        json_extract(metadata, '$.command') AS command,
+        json_extract(metadata, '$.exit_code') AS exit_code,
+        json_extract(metadata, '$.stderr_snippet') AS stderr_snippet,
+        json_extract(metadata, '$.stdout_snippet') AS stdout_snippet,
+        json_extract(metadata, '$.file_path') AS file_path,
+        json_extract(metadata, '$.turn_id') AS turn_id,
+        json_extract(metadata, '$.tool_use_id') AS tool_use_id,
+        json_extract(metadata, '$.failure_count') AS failure_count,
+        json_extract(metadata, '$.test_command') AS test_command,
+        json_extract(metadata, '$.trigger') AS trigger,
+        json_extract(metadata, '$.transcript_lines') AS transcript_lines,
+        json_extract(metadata, '$.error_type') AS error_type,
+        json_extract(metadata, '$.agent_id') AS agent_id,
+        json_extract(metadata, '$.agent_type') AS agent_type,
+        json_extract(metadata, '$.mode') AS mode,
+        json_extract(metadata, '$.sessions') AS analysis_sessions,
+        COALESCE(
+            json_extract(metadata, '$.stderr_snippet'),
+            json_extract(metadata, '$.error'),
+            ''
+        ) AS stderr_or_error
+    FROM events;
+
+    DROP VIEW IF EXISTS reporting_sessions;
+    CREATE VIEW reporting_sessions AS
+    SELECT
+        id,
+        session_id,
+        tool,
+        started_at,
+        stopped_at,
+        duration_seconds,
+        stop_reason,
+        event_count,
+        failure_count,
+        test_loop_count,
+        clarification_count,
+        denial_count,
+        auto_denial_count,
+        cwd,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_create_tokens,
+        estimated_cost_usd,
+        model,
+        assistant_turns,
+        compression_count,
+        ended_at,
+        end_reason,
+        CASE
+            WHEN cwd IS NULL OR RTRIM(cwd, '/') = '' THEN NULL
+            ELSE REPLACE(
+                RTRIM(cwd, '/'),
+                RTRIM(RTRIM(cwd, '/'), REPLACE(RTRIM(cwd, '/'), '/', '')),
+                ''
+            )
+        END AS project
+    FROM sessions;
+    COMMIT;
+    """
+}

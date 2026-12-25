@@ -1,0 +1,70 @@
+namespace smith
+
+priv fn report_width() -> u64 needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return 88 }
+    let tty = std.sys.Fs.open("/dev/tty", .ReadNonBlock) catch { std.sys.IoError { .. } => return 88 }
+    defer std.sys.Fs.close_quiet(move tty)
+    let dimensions = std.sys.Tty.winsize(tty) catch { std.sys.IoError { .. } => return 88 }
+    std.num.clamp(dimensions.cols.to_u64(),32,96)
+}
+
+priv fn report_colors() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("NO_COLOR").is_some() { return false }
+    for name in ["FORCE_COLOR","CLICOLOR_FORCE"] {
+        if std.sys.Env.var(name) is .Some(force) { return force != "0" }
+    }
+    std.sys.Env.var("CLICOLOR") != .Some("0") && std.sys.Stdio.is_tty(1)
+}
+
+// Strip terminal control sequences before adding our own styling. JSON and the
+// HTML snapshot preserve the original data for consumers that need it.
+priv fn report_clean(value: str) -> str {
+    let out = ""
+    let escape = false
+    let csi = false
+    let osc = false
+    for c in value.chars() {
+        if osc {
+            if c == 7 || c == 156 || (escape && c == 92) { osc = false }
+            escape = c == 27
+        } else if csi {
+            if c >= 64 && c <= 126 { csi = false }
+        } else if escape || c == 155 || c == 157 {
+            escape = false
+            csi = c == 91 || c == 155
+            osc = c == 93 || c == 157
+        } else if c == 27 { escape = true }
+        else if c < 32 || (c >= 127 && c <= 159) { out.push(" ") }
+        else { std.text.push_scalar(mut out,c) }
+    }
+    out
+}
+
+priv fn report_string(row: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    report_clean(row.str_or(key,fallback)?)
+}
+
+priv fn report_style(text: str) -> str {
+    let out = ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i != 0 { out.push("\n") }
+        let line = lines[i]
+        let code = if i == 0 { "1;36" }
+          else if line.starts_with("─") || line.starts_with("Metrics dir:") { "2" }
+          else if line.starts_with("0") && line.contains("▌") { "1;32" }
+          else if line.starts_with("  attention") || line.starts_with("  active-attention") || line == "Needs attention" { "33" }
+          else if line.starts_with("  active") || line == "Active sessions" { "32" }
+          else if line == "Failure hotspots" || line == "Recent failures" { "1;31" }
+          else if i > 0 && lines[i-1].is_empty() && !line.is_empty() { "1;34" }
+          else { "" }
+        if code.is_empty() { out.push(line) }
+        else { out.push("\x1b[${code}m$line\x1b[0m") }
+    }
+    out
+}
+
+test "terminal presentation removes injected controls and multiline text" {
+    assert report_clean("ab\x1b[31mred\x1b[0m\nnext") == "abred next"
+    assert report_clean("x\x1b]0;hidden\x07y") == "xy"
+}

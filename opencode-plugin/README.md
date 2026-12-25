@@ -54,7 +54,11 @@ The native plugin captures events that have no Claude Code equivalent:
 
 ## How It Works
 
-Metrics are written to `~/.config/agent-smith/events.jsonl`, the same location used by the shell hooks for Claude Code, Gemini CLI, and Codex. This means all your metrics from all agents end up in one unified database.
+Metrics are written to `~/.config/agent-smith/events.jsonl` alongside the other agents' events. Set `METRICS_DIR` to use a different directory for both metrics and session state.
+
+In a local checkout the plugin uses the built `agent-smith-blood/agent-smith` executable automatically. The standalone npm package writes events directly in TypeScript. Set `AGENT_SMITH_BLOOD_BIN` to an absolute executable path to use Blood from either installation. If the executable is missing, the plugin keeps collecting events in TypeScript.
+
+Set `AGENT_SMITH_RUNTIME=typescript` to force the TypeScript writer even when a binary is configured. Use `AGENT_SMITH_RUNTIME=blood` or leave it unset to prefer Blood.
 
 Run analysis with:
 

@@ -1,0 +1,485 @@
+namespace smith
+
+priv struct WatchOptions {
+    tool: str = "",
+    project: str = "",
+    tail: u64 = 0,
+    poll_ms: u64 = 1000,
+    mode: str = "",
+    json: bool = false,
+}
+
+priv fn watch_options(args: Vec<str>, interactive: bool) -> WatchOptions fails { Error } {
+    let opts = WatchOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--json" {
+            opts.json = true
+            continue
+        }
+        if i == args.len() || args[i].is_empty() { fail Error { message: "Missing value for $flag" } }
+        let value = args[i].clone()
+        i += 1
+        match flag {
+            "--tool" => opts.tool = value,
+            "--project" => opts.project = value,
+            "--view" => {
+                if value != "events" && value != "sessions" && value != "tui" {
+                    fail Error { message: "Unsupported watch view: $value" }
+                }
+                opts.mode = value
+            },
+            "--tail" | "--poll-ms" => {
+                let n = std.num.parse_u64(value) catch {
+                    _ => fail Error { message: "Invalid integer for $flag: $value" }
+                }
+                if flag == "--tail" { opts.tail = n }
+                else { opts.poll_ms = std.num.clamp(n, 1, 2147483647) }
+            },
+            _ => fail Error { message: "Unknown watch argument: $flag" },
+        }
+    }
+    if opts.mode.is_empty() {
+        opts.mode = if opts.json { "events" } else if interactive { "tui" } else { "sessions" }
+    }
+    if opts.json && opts.mode == "tui" { fail Error { message: "--json cannot be combined with --view tui" } }
+    if opts.mode == "tui" && !interactive { fail Error { message: "watch --view tui requires an interactive terminal" } }
+    opts
+}
+
+priv fn live_text(value: std.json.Value, field: str) -> str {
+    let .Some(item) = value.get_view(field) else { return "" }
+    item.as_str() ?? ""
+}
+
+// Never print terminal control sequences from event metadata.
+priv fn watch_safe(s: str) -> str {
+    let text = ""
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { text.push(" ") }
+        else { std.text.push_char(mut text, c) }
+    }
+    text
+}
+
+priv fn watch_fit(s: str, width: u64) -> str {
+    let out = ""
+    let used: u64 = 0
+    for c in s.chars() {
+        used += std.text.char_width(c)
+        if used > width { break }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+priv fn watch_pad(s: str, width: u64) -> str {
+    let n = std.text.str_width(s)
+    if n >= width { return s.clone() }
+    "$s${std.text.repeat(" ", width - n)}"
+}
+
+priv fn watch_key(e: Event) -> str { "${e.tool.len()}:${e.tool}${e.session_id}" }
+
+priv struct WatchState {
+    offset: u64 = 0,
+    anchor: Vec<u8> = [],
+    projects: Map<str, str> = Map.new(),
+    sessions: Map<str, WatchSession> = Map.new(),
+    active: u64 = 0,
+    attention: u64 = 0,
+    events: u64 = 0,
+    recent: Vec<str> = [],
+    rates: Map<i64, WatchBucket> = Map.new(),
+}
+
+priv struct WatchSession {
+    active: bool = false,
+    events: u64 = 0,
+    failures: u64 = 0,
+    denials: u64 = 0,
+    asks: u64 = 0,
+    loops: u64 = 0,
+    compressions: u64 = 0,
+    duration: str = "-",
+    reason: str = "unknown",
+    last: str = "",
+    updated: u64 = 0,
+}
+
+priv fn watch_attention(session: WatchSession) -> bool {
+    session.failures + session.denials + session.loops + session.compressions > 0
+}
+
+priv fn watch_duration(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds % 60 == 0 { return "${seconds / 60}m" }
+    "${seconds / 60}m${seconds % 60}s"
+}
+
+priv fn watch_counts(session: WatchSession) -> str {
+    let out = "events=${session.events}"
+    if session.failures > 0 { out.push(" fail=${session.failures}") }
+    if session.denials > 0 { out.push(" deny=${session.denials}") }
+    if session.asks > 0 { out.push(" ask=${session.asks}") }
+    if session.loops > 0 { out.push(" loop=${session.loops}") }
+    if session.compressions > 0 { out.push(" compress=${session.compressions}") }
+    out
+}
+
+priv fn watch_update(mut state: WatchState, event: Event, project: str) -> str {
+    let key = watch_key(event)
+    let s = state.sessions.remove(key) ?? WatchSession {}
+    let alert = watch_attention(s)
+    let kind = event.event_type.clone()
+    let label = "EVENT"
+    let detail = event_snippet(event)
+    if detail.is_empty() { detail = kind.clone() }
+    watch_record_rate(mut state, event.ts)
+    state.events += 1
+    s.events += 1
+    s.updated = state.events
+    match kind {
+        "session_start" => {
+            label = "START"
+            detail = "session opened"
+            if !s.active { state.active += 1 }
+            s.active = true
+            s.duration = "-"
+            s.reason = "unknown"
+        },
+        "session_stop" | "session_end" => {
+            label = if kind == "session_stop" { "STOP" } else { "END" }
+            if s.active { state.active -= 1 }
+            s.active = false
+            let reason = live_text(event.metadata, "stop_reason")
+            if reason.is_empty() { reason = live_text(event.metadata, "reason") }
+            if !reason.is_empty() { s.reason = reason }
+            if event.metadata.get_view("duration_seconds") is .Some(val) {
+                if val.as_u64() is .Some(n) { s.duration = watch_duration(n) }
+            }
+            detail = "${s.reason} ${s.duration} ${watch_counts(s)}"
+        },
+        "tool_failure" | "command_failure" | "session_error" | "stop_failure" => {
+            label = "FAIL"
+            s.failures += 1
+            detail.push(" fail=${s.failures}")
+        },
+        "permission_denied" | "permission_auto_denied" => {
+            label = "DENY"
+            s.denials += 1
+            detail.push(" deny=${s.denials}")
+        },
+        "clarifying_question" => {
+            label = "ASK"
+            s.asks += 1
+            detail.push(" ask=${s.asks}")
+        },
+        "test_failure_loop" => {
+            label = "LOOP"
+            s.loops += 1
+            detail.push(" loop=${s.loops}")
+        },
+        "context_compression" => {
+            label = "COMPRESS"
+            s.compressions += 1
+            detail.push(" compress=${s.compressions}")
+        },
+        _ => {},
+    }
+    if !alert && watch_attention(s) { state.attention += 1 }
+    let prefix = "${watch_pad(event.tool, 8)} ${watch_pad(project, 18)} ${watch_fit(event.session_id, 8)}"
+    s.last = watch_safe("$prefix  ${watch_counts(s)}")
+    state.sessions.insert(move key, move s)
+    let safe = watch_safe(detail)
+    let brief = if std.text.str_width(safe) > 80 { "${watch_fit(safe, 79)}…" } else { safe }
+    watch_safe("${event.ts[11..19]} ${watch_pad(label, 8)} $prefix active=${state.active} $brief")
+}
+
+priv fn watch_event_line(event: Event, project: str) -> str {
+    let line = "${event.ts[11..19]} ${watch_pad(event.tool, 8)} ${watch_pad(project, 18)} ${watch_pad(event.event_type, 20)} ${watch_fit(event.session_id, 8)}"
+    let snippet = event_snippet(event)
+    if !snippet.is_empty() { line.push(" $snippet") }
+    watch_safe(line)
+}
+
+priv fn watch_project(state: WatchState, event: Event) -> str {
+    let explicit = event_project(event)
+    if !explicit.is_empty() { return explicit }
+    state.projects.lookup(watch_key(event)) ?? ""
+}
+
+priv fn watch_show(mut state: WatchState, event: Event, opts: WatchOptions)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.json {
+        std.sys.Stdio.write_out("${std.json.encode(event)}\n")?
+        return
+    }
+    let project = watch_project(state, event)
+    if project.is_empty() { project = "-" }
+    if opts.mode == "events" {
+        std.sys.Stdio.write_out("${watch_event_line(event, project)}\n")?
+        return
+    }
+    let line = watch_update(mut state, event, project)
+    if opts.mode == "tui" {
+        if state.recent.len() == 24 { state.recent = state.recent.slice(1, 24) }
+        state.recent.push(move line)
+    } else { std.sys.Stdio.write_out("$line\n")? }
+}
+
+priv fn watch_close(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+// Retain one open descriptor between polls. Rollup can rename and unlink the
+// log before the next poll, including records appended since our last read.
+priv fn watch_poll(mut state: WatchState, mut held: Option<std.os.Fd>, file: str, opts: WatchOptions, seed: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let next = std.sys.Fs.open(file, .Read) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if held is .Some(old) {
+                if !seed { watch_read(mut state, old, file, opts, false)? }
+            }
+            return
+        },
+        _ => ?
+    }
+    let previous = std.mem.replace(mut held, .Some(move next))
+    defer watch_close(move previous)
+    if held is .Some(fd) {
+        if !seed {
+            if previous is .Some(old) {
+                let id = std.sys.Fs.stat_fd(old)?.file_id()
+                if id.is_some() && id != std.sys.Fs.stat_fd(fd)?.file_id() {
+                    watch_read(mut state, old, file, opts, false)?
+                    state.offset = 0
+                    state.anchor.clear()
+                }
+            }
+        }
+        watch_read(mut state, fd, file, opts, seed)?
+    }
+}
+
+// Also detect a truncate-and-refill between polls when the inode survives.
+// The checkpoint is raw bytes because the window can split a UTF-8 code point.
+priv fn watch_anchor(fd: std.os.Fd, offset: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.num.min(offset, 128)
+    let bytes = std.bytes.Bytes.new()
+    if size > 0 { let _ = std.sys.Fs.read_at(fd, offset - size, size, mut bytes)? }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// Resolve the first known project before filtering, including out-of-order starts.
+// On a plain follow, seed only the project map and byte cursor, discarding history.
+priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchOptions, seed: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let start = state.offset
+    if size < start || watch_anchor(fd, start)? != state.anchor { start = 0 }
+    if !seed && start == size { state.offset = size; return }
+    let seed_only = seed && opts.tail == 0 && opts.mode != "tui"
+    if !opts.json || !opts.project.is_empty() || seed_only {
+        let end = scan_file_lines(fd, size, start) { line =>
+            if parse_event(std.bytes.trim_ascii(line)) is .Some(event) {
+                if opts.tool.is_empty() || opts.tool == event.tool {
+                    let project = event_project(event)
+                    if !project.is_empty() {
+                        let key = watch_key(event)
+                        if !state.projects.contains(key) { state.projects.insert(move key, move project) }
+                    }
+                }
+            }
+        }?
+        if seed_only { state.offset = end; state.anchor = watch_anchor(fd, end)?; return }
+    }
+
+    // Keep at most the requested number of filtered events. No preallocation
+    // based on user input, and no queue on subsequent incremental polls.
+    let limit = if seed { opts.tail } else { 0 }
+    let tail: Vec<Event> = []
+    let oldest: u64 = 0
+    let cursor = scan_file_lines(fd, size, start) { line =>
+        if parse_event(std.bytes.trim_ascii(line)) is .Some(event) {
+            if (opts.tool.is_empty() || opts.tool == event.tool) &&
+               (opts.project.is_empty() || watch_project(state, event) == opts.project) {
+                if limit == 0 { watch_show(mut state, event, opts)? }
+                else if tail.len() < limit { tail.push(move event) }
+                else {
+                    tail.set(oldest, move event) catch {
+                        std.NotFound {} => fail std.sys.IoError { kind: .Invalid, path: file.clone() }
+                    }
+                    oldest = (oldest + 1) % limit
+                }
+            }
+        }
+    }?
+    for i in 0..tail.len() { watch_show(mut state, tail[(oldest + i) % tail.len()], opts)? }
+    state.offset = cursor
+    state.anchor = watch_anchor(fd, cursor)?
+}
+
+pub fn live(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Tty, std.sys.Signals }
+    fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    if args[0] == "hook" { return run_hook(args, dir)? }
+    if args[0] == "demo" { return run_demo(args)? }
+    let opts = watch_options(args, std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1))?
+    let file = std.path.join(dir, "events.jsonl")
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    if opts.mode == "tui" {
+        watch_terminal(file, opts, signals)?
+    } else {
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        watch_poll(mut state, mut held, file, opts, true)?
+        while std.sys.Signals.wait(signals, .Some(opts.poll_ms * 1000000))?.is_none() {
+            watch_poll(mut state, mut held, file, opts, false)?
+        }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct WatchBucket {
+    minute: i64,
+    count: u64,
+}
+
+// Absolute minute tags keep the 15-slot ring bounded, even after an idle gap.
+// A late event must never replace a newer bucket in the same slot.
+priv fn watch_record_rate(mut state: WatchState, ts: str) {
+    let instant = std.time.parse_rfc3339(ts) catch { std.Malformed { .. } => return }
+    let minute = instant.ns / 60000000000
+    let slot = minute % 15
+    let bucket = state.rates.lookup(slot) ?? WatchBucket { minute, count: 0 }
+    if bucket.minute > minute { return }
+    let count = if bucket.minute == minute { bucket.count + 1 } else { 1 }
+    state.rates.insert(slot, WatchBucket { minute, count })
+}
+
+priv fn watch_rate(state: WatchState, now: i64) -> str {
+    let counts: Vec<u64> = []
+    let maximum: u64 = 1
+    for i in 0..15 {
+        let minute = now - 14 + i.to_i64()
+        let bucket = state.rates.lookup(minute % 15) ?? WatchBucket { minute, count: 0 }
+        let count = if bucket.minute == minute { bucket.count } else { 0 }
+        maximum = std.num.max(maximum, count)
+        counts.push(count)
+    }
+    let blocks = ["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let chart = ""
+    for count in counts {
+        chart.push(blocks[(count * 8 + maximum - 1) / maximum])
+    }
+    "EV/MIN  $chart  ${counts[14]} now  /  15m"
+}
+
+priv fn watch_frame(state: WatchState, cols: u64, rows: u64, minute: i64) -> str {
+    let width = if cols < 2 { 1 } else { cols - 1 }
+    let frame = "\x1b[H\x1b[2J\x1b[7m"
+    frame.push(watch_fit(" Σ AGENT SMITH   ● LIVE   ${state.events} events ", width))
+    frame.push("\x1b[0m")
+    if rows <= 1 { return frame }
+    let summary = "${state.active} active   ${state.attention} attention   ${state.sessions.len() - state.active} finished"
+    frame.push("\r\n${watch_fit(summary, width)}")
+    if rows < 10 {
+        if rows > 2 { frame.push("\r\n${watch_fit("Q quit   R refresh", width)}") }
+        return frame
+    }
+    frame.push("\r\n${watch_fit(watch_rate(state, minute), width)}")
+    let indices: Vec<u64> = []
+    let sessions = state.sessions.values_view()
+    for i in 0..sessions.len { indices.push(i) }
+    indices.sort_by { a, b =>
+        let x = sessions[a]
+        let y = sessions[b]
+        if x.active != y.active { if x.active { .Less } else { .Greater } }
+        else if x.active && watch_attention(x) != watch_attention(y) {
+            if watch_attention(x) { .Less } else { .Greater }
+        } else { std.num.by_key(b, a) { i => sessions[i].updated } }
+    }
+    // Three header lines, three section titles and a pinned footer.
+    let budget = rows - 7
+    let active = std.num.min(std.num.max(1, state.active), (budget + 2) / 3)
+    let history = std.num.min(std.num.max(1, indices.len() - state.active), (budget - active) / 2)
+    for section in 0..2 {
+        let title = if section == 0 { "01  ACTIVE SESSIONS" } else { "02  HISTORY" }
+        frame.push("\r\n\x1b[32m${watch_fit(title, width)}\x1b[0m")
+        let count = if section == 0 { active } else { history }
+        if (section == 0 && state.active == 0) || (section == 1 && state.active == indices.len()) {
+            let empty = if section == 0 { "   No active sessions" } else { "   No finished sessions" }
+            frame.push("\r\n${watch_fit(empty, width)}")
+            continue
+        }
+        let offset = if section == 0 { 0 } else { state.active }
+        for i in 0..count {
+            let session = sessions[indices[offset + i]]
+            let symbol = if watch_attention(session) { "!" } else if session.active { "●" } else { "✓" }
+            frame.push("\r\n${watch_fit("$symbol  ${session.last}", width)}")
+        }
+    }
+    frame.push("\r\n\x1b[32m${watch_fit("03  RECENT EVENTS", width)}\x1b[0m")
+    for i in 0..budget - active - history {
+        frame.push("\r\n")
+        if i < state.recent.len() { frame.push(watch_fit(state.recent[state.recent.len() - i - 1], width)) }
+        else if i == 0 { frame.push(watch_fit("   Waiting for telemetry", width)) }
+    }
+    frame.push("\r\n\x1b[7m${watch_fit(" Q quit   R refresh ", width)}\x1b[0m")
+    frame
+}
+
+priv fn watch_terminal(file: str, opts: WatchOptions, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let tty = std.sys.Fs.open("/dev/tty", .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move tty)
+    let mode = std.sys.Tty.raw_mode(tty)?
+    defer { let _ = try std.sys.Tty.restore(tty, mode) }
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
+    defer { let _ = try std.sys.Stdio.write_out("\x1b[?25h\x1b[?1049l") }
+    let state = WatchState {}
+    let held: Option<std.os.Fd> = .None
+    defer watch_close(move held)
+    let reload = true
+    let last: u64 = 0
+    let cols: u64 = 0
+    let rows: u64 = 0
+    let drawn: u64 = 0
+    let minute: i64 = 0
+    let keys = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if reload || now - last >= opts.poll_ms * 1000000 {
+            if reload { state = WatchState {} }
+            watch_poll(mut state, mut held, file, opts, reload)?
+            last = now
+        }
+        let size = std.sys.Tty.winsize(tty)?
+        let current = std.sys.Clock.wall().ns / 60000000000
+        if reload || minute != current || drawn != state.events || cols != size.cols.to_u64() || rows != size.rows.to_u64() {
+            cols = size.cols.to_u64()
+            rows = size.rows.to_u64()
+            minute = current
+            std.sys.Stdio.write_out(watch_frame(state, cols, rows, minute))?
+            drawn = state.events
+            reload = false
+        }
+        if std.sys.Signals.wait(signals, .Some(std.num.min(50, opts.poll_ms) * 1000000))?.is_some() { break }
+        keys.clear()
+        let got = std.sys.Fs.read_some(tty, mut keys) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
+        if got == 0 { break }
+        for c in keys.view_of() {
+            if c == 3 || c == 4 || c == 27 || c == 81 || c == 113 { return }
+            if c == 82 || c == 114 { reload = true }
+        }
+    }
+}

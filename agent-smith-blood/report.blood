@@ -1,0 +1,132 @@
+namespace smith
+
+// All dynamic filters are bound values. The temporary views share one snapshot
+// across the counts, highlighted sessions and examples.
+priv fn report_scope(db: u64, tool: str, project: str, sessions: u64)
+    needs { Sql } fails { Error } {
+    db_exec(db, """
+        BEGIN;
+        CREATE TEMP TABLE filters(tool TEXT, project TEXT, recent INTEGER);
+        """)?
+    let _ = db_rows(db, "INSERT INTO filters VALUES (?,?,?)", [tool.clone(), project.clone(), "$sessions"])?
+    db_exec(db, """
+        CREATE TEMP VIEW matched AS
+          SELECT e.* FROM events e, filters f
+          WHERE (f.tool='' OR f.tool=e.tool) AND (f.project='' OR f.project=e.project);
+        CREATE TEMP TABLE selected AS
+          SELECT tool, session_id FROM matched WHERE (SELECT recent FROM filters)>0
+          GROUP BY tool, session_id ORDER BY max(ts) DESC, max(id) DESC LIMIT (SELECT recent FROM filters);
+        CREATE TEMP VIEW scoped AS
+          SELECT * FROM matched WHERE (SELECT recent FROM filters)=0
+          OR (tool,session_id) IN (SELECT * FROM selected);
+        """)?
+    if project.is_empty() {
+        db_exec(db, """
+            CREATE TEMP VIEW roll AS
+              SELECT s.tool, s.session_id AS sessionId, s.project, s.started_at AS startedAt,
+                s.ended_at AS endedAt, s.duration_seconds AS durationSeconds, s.stop_reason AS stopReason,
+                s.event_count AS eventCount, s.failure_count AS failureCount,
+                s.denial_count+s.auto_denial_count AS denialCount,
+                s.clarification_count AS clarificationCount, s.test_loop_count AS testLoopCount,
+                s.compression_count AS compressionCount
+              FROM sessions s, filters f
+              WHERE (f.tool='' OR s.tool=f.tool)
+                AND (f.recent=0 OR (s.tool,s.session_id) IN (SELECT * FROM selected));
+            """)?
+    } else {
+        db_exec(db, """
+            CREATE TEMP TABLE roll AS
+              SELECT s.tool, s.session_id AS sessionId, e.project,
+                s.started_at AS startedAt, s.ended_at AS endedAt, s.duration_seconds AS durationSeconds,
+                s.stop_reason AS stopReason, count(*) AS eventCount,
+                sum(e.event_type IN ('tool_failure','command_failure','session_error','stop_failure')) AS failureCount,
+                sum(e.event_type IN ('permission_denied','permission_auto_denied')) AS denialCount,
+                sum(e.event_type='clarifying_question') AS clarificationCount,
+                sum(e.event_type='test_failure_loop') AS testLoopCount,
+                sum(e.event_type='context_compression') AS compressionCount
+              FROM scoped e JOIN sessions s USING(tool, session_id) GROUP BY s.tool,s.session_id;
+            """)?
+    }
+    db_exec(db, """
+        CREATE TEMP VIEW classified AS SELECT *,
+          failureCount+denialCount+testLoopCount+compressionCount AS alerts
+          FROM roll;
+        CREATE TEMP VIEW failures AS SELECT * FROM scoped
+          WHERE event_type IN ('tool_failure','command_failure','session_error','stop_failure');
+        """)?
+}
+
+priv fn report_one(db: u64, sql: str) -> str needs { Sql } fails { Error } {
+    let rows = db_rows(db, sql, [])?
+    if rows.len() < 4 { fail Error { message: "Expected a summary row" } }
+    rows[1..rows.len()-1].clone()
+}
+
+priv fn report_signal(db: u64, column: str) -> str needs { Sql } fails { Error } {
+    report_one(db, "SELECT coalesce(sum($column>0),0) AS sessions, coalesce(sum($column),0) AS events FROM roll")?
+}
+
+priv fn report_sessions(db: u64, clause: str, limit: u64) -> str needs { Sql } fails { Error } {
+    db_rows(db, """
+        SELECT sessionId, tool, project, startedAt, endedAt, durationSeconds, stopReason,
+          eventCount, failureCount, denialCount, clarificationCount, testLoopCount, compressionCount,
+          (SELECT snippet FROM scoped se WHERE se.tool=c.tool AND se.session_id=c.sessionId AND snippet IS NOT NULL
+             ORDER BY event_type='session_stop', ts DESC, id DESC LIMIT 1) AS lastSnippet,
+          CASE WHEN endedAt IS NULL THEN CASE WHEN alerts>0 THEN 'active-attention' ELSE 'active' END
+            ELSE CASE WHEN alerts>0 THEN 'attention' ELSE 'completed' END END AS status
+        FROM classified c $clause LIMIT $limit
+        """, [])?
+}
+
+pub fn report_json(dir: str, tool: str, project: str, limit: u64, sessions: u64) -> str
+    needs { Sql } fails { Error } {
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    report_scope(db, tool, project, sessions)?
+    let totals = report_one(db, """
+        SELECT (SELECT count(*) FROM scoped) AS totalEvents, count(*) AS totalSessions FROM roll
+        """)?
+    let health = report_one(db, """
+        SELECT coalesce(sum(endedAt IS NULL),0) AS activeSessions,
+          coalesce(sum(alerts>0),0) AS attentionSessions FROM classified
+        """)?
+    let out = "{\"metricsDir\":${std.json.encode(dir)},${totals[1..totals.len()-1]},\"health\":${health[0..health.len()-1]}"
+    out.push(",\"failures\":${report_signal(db,"failureCount")?}")
+    out.push(",\"permissionDenials\":${report_signal(db,"denialCount")?}")
+    out.push(",\"clarifications\":${report_signal(db,"clarificationCount")?}")
+    out.push(",\"testFailureLoops\":${report_signal(db,"testLoopCount")?}")
+    out.push(",\"contextCompressions\":${report_signal(db,"compressionCount")?}}")
+    let active = report_sessions(db, "WHERE endedAt IS NULL ORDER BY coalesce(startedAt,'') ASC,sessionId ASC", limit)?
+    let attention = report_sessions(db, """
+        WHERE alerts>0 ORDER BY endedAt IS NOT NULL, alerts DESC, coalesce(endedAt,startedAt,'') DESC, sessionId
+        """, limit)?
+    let recent = report_sessions(db, "ORDER BY coalesce(endedAt,startedAt,'') DESC,sessionId", limit)?
+    out.push(",\"activeSessions\":$active,\"attentionSessions\":$attention,\"recentSessions\":$recent")
+    let reasons = db_rows(db, """
+        SELECT stopReason, count(*) AS sessions FROM roll WHERE stopReason IS NOT NULL
+        GROUP BY stopReason ORDER BY sessions DESC, stopReason LIMIT $limit
+        """, [])?
+    let distinct = "count(DISTINCT json_array(tool,session_id)) AS sessions"
+    let hotspots = db_rows(db, """
+        SELECT coalesce(snippet,event_type) AS snippet,count(*) AS count,$distinct
+        FROM failures GROUP BY coalesce(snippet,event_type) ORDER BY count DESC,snippet LIMIT $limit
+        """, [])?
+    let tools = db_rows(db, """
+        SELECT tool, count(*) AS events, $distinct FROM scoped GROUP BY tool ORDER BY events DESC, tool
+        """, [])?
+    let kinds = db_rows(db, """
+        SELECT event_type AS eventType,count(*) AS count,$distinct FROM scoped
+        GROUP BY event_type ORDER BY count DESC,event_type LIMIT $limit
+        """, [])?
+    let projects = db_rows(db, """
+        SELECT project,count(*) AS events,$distinct FROM scoped WHERE project IS NOT NULL
+        GROUP BY project ORDER BY events DESC,project LIMIT $limit
+        """, [])?
+    let failures = db_rows(db, """
+        SELECT ts,tool,session_id AS sessionId,event_type AS eventType,project,snippet
+        FROM failures ORDER BY ts DESC LIMIT $limit
+        """, [])?
+    out.push(",\"stopReasons\":$reasons,\"failureHotspots\":$hotspots,\"tools\":$tools")
+    out.push(",\"eventTypes\":$kinds,\"projects\":$projects,\"recentFailures\":$failures}")
+    out
+}

@@ -1,0 +1,200 @@
+namespace smith
+
+// A simulated operator session. Never launch a real agent, touch the caller's
+// repository or reuse a directory containing another run's files.
+priv struct Demo {
+    root: str,
+    repo: str,
+    metrics: str,
+    reports: str,
+    delay_ms: u64,
+    watch: bool,
+}
+
+priv fn demo_setup(args: Vec<str>) -> Demo
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, Sql }
+    fails { Error, std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let root = std.path.join(base, "agent-smith-demo-${std.sys.Clock.wall().ns}")
+    let watch = true
+    let delay: u64 = 700
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        match flag {
+            "--json" => {},
+            "--no-watch" => watch = false,
+            "--demo-dir" | "--delay-ms" => {
+                if i >= args.len() || args[i].is_empty() { fail Error { message: "Missing value for $flag" } }
+                if flag == "--demo-dir" { root = args[i].clone() }
+                else {
+                    delay = std.num.parse_u64(args[i]) ?? std.u64.MAX
+                    if delay > 2147483647 { fail Error { message: "Invalid delay in milliseconds" } }
+                }
+                i += 1
+            },
+            _ => fail Error { message: "Unknown demo argument: $flag" },
+        }
+    }
+    if watch && (!std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)) {
+        std.sys.Stdio.eprintln("demo watch skipped: terminal is not interactive; running headless demo")
+        watch = false
+    }
+    std.sys.Fs.make_dir_all(root)?
+    if !std.sys.Fs.list(root)?.is_empty() { fail Error { message: "Use an empty directory for the demo: $root" } }
+    root = std.sys.Fs.resolve(root)?
+    let repo = std.path.join(root, "demo-repo")
+    let metrics = std.path.join(root, "metrics")
+    std.sys.Fs.create_dir_mode(repo, 448)?
+    std.sys.Fs.create_dir_mode(std.path.join(root, "home"), 448)?
+    std.sys.Fs.create_dir_mode(metrics, 448)?
+    ensure_layout(metrics)?
+    std.sys.write_text(std.path.join(repo, "AGENTS.md"), "# Demo agent instructions\n")?
+    std.sys.write_text(std.path.join(repo, "README.md"), "# Todo demo app\n")?
+    let reports = std.path.join(metrics, "reports")
+    Demo { root, repo, metrics, reports, delay_ms: delay, watch }
+}
+
+priv fn demo_emit(d: Demo, mut state: WatchState, session: str, kind: str, fields: str)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error, std.json.Bad } {
+    let raw = "{\"cwd\":${std.json.encode(d.repo)},$fields}"
+    let event = Event {
+        ts: now_iso(), tool: "claude", session_id: "demo-$session",
+        event_type: kind.clone(), metadata: std.json.Value.parse(raw)?,
+    }
+    append_event(d.metrics, event)?
+    if d.watch {
+        let line = watch_update(mut state, event, "demo-repo")
+        state.recent.push(move line)
+        std.sys.Stdio.write_err_bytes(watch_frame(state, 94, 22, std.sys.Clock.wall().ns / 60000000000))?
+    }
+    if d.delay_ms > 0 { std.time.sleep(std.time.millis(d.delay_ms.to_i64())) }
+}
+
+priv fn demo_initial(d: Demo, mut state: WatchState)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error, std.json.Bad } {
+    demo_emit(d, mut state, "alpha", "session_start", r#""prompt_snippet":"Fix the todo completion bug""#)?
+    demo_emit(d, mut state, "alpha", "tool_attempt", r#""tool_name":"Bash","command":"ls""#)?
+    demo_emit(d, mut state, "alpha", "tool_attempt", r#""tool_name":"Bash","command":"bun test","tool_use_id":"test-1""#)?
+    let failure = r#""command":"bun test","tool_use_id":"test-1","exit_code":1,"error":"Expected true, received false""#
+    demo_emit(d, mut state, "alpha", "tool_failure", "\"tool_name\":\"Bash\",$failure")?
+    demo_emit(d, mut state, "alpha", "command_failure", failure)?
+    let edit = r#""tool_name":"Edit","file_path":"src/todos.ts""#
+    demo_emit(d, mut state, "alpha", "tool_attempt", edit)?
+    demo_emit(d, mut state, "alpha", "clarifying_question", r#""prompt_snippet":"Should I also update the docs?""#)?
+    demo_emit(d, mut state, "alpha", "permission_denied", r#""tool_name":"Write""#)?
+    demo_emit(d, mut state, "alpha", "session_stop", r#""stop_reason":"end_turn","duration_seconds":43"#)?
+    demo_emit(d, mut state, "bravo", "session_start", r#""prompt_snippet":"Keep retrying the tests""#)?
+    demo_emit(d, mut state, "bravo", "tool_attempt", r#""tool_name":"Bash","command":"cat src/todos.ts""#)?
+    demo_emit(d, mut state, "bravo", "tool_attempt", edit)?
+    demo_emit(d, mut state, "bravo", "tool_attempt", r#""tool_name":"Bash","command":"bun test""#)?
+    demo_emit(d, mut state, "bravo", "test_failure_loop", r#""command":"bun test""#)?
+    demo_emit(d, mut state, "bravo", "tool_attempt", r#""tool_name":"Bash","command":"rg scope AGENTS.md README.md""#)?
+    demo_emit(d, mut state, "bravo", "context_compression", r#""prompt_snippet":"Compressed prior retries""#)?
+    demo_emit(d, mut state, "bravo", "session_stop", r#""stop_reason":"end_turn","duration_seconds":57"#)?
+    demo_emit(d, mut state, "charlie", "session_start", r#""prompt_snippet":"Update docs""#)?
+    demo_emit(d, mut state, "charlie", "tool_attempt", r#""tool_name":"Bash","command":"cat README.md""#)?
+    demo_emit(d, mut state, "charlie", "tool_attempt", r#""tool_name":"Edit","file_path":"README.md""#)?
+    demo_emit(d, mut state, "charlie", "session_stop", r#""stop_reason":"end_turn","duration_seconds":18"#)?
+}
+
+priv fn demo_apply(d: Demo) -> (str, str)
+    needs { Sql, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError, std.Malformed } {
+    let db = db_open(std.path.join(d.metrics, "rollup.db"))?
+    defer db_close(db)
+    auto_init(db)?
+    let ids: Vec<str> = ["tighten-request-contract", "document-full-loop-demo"]
+    let titles = ["Tighten the opening operator contract", "Document the full-loop demo workflow"]
+    let files = ["AGENTS.md", "README.md"]
+    let edits = ["Start with scope, target command, and the validation plan.", "Run `make demo` to watch the full loop."]
+    let recommendations: Vec<str> = []
+    let iterations: Vec<str> = []
+    for i in 0..2 {
+        let id = ids[i].clone()
+        let title = titles[i].clone()
+        let path = std.path.join(d.repo, files[i])
+        let before = std.sys.Fs.read_text(path)?
+        let after = "$before\n${edits[i]}\n"
+        std.sys.write_text(path, after)?
+        if std.sys.Fs.read_text(path)? != after { fail Error { message: "Demo validation failed for $path" } }
+        let changed = std.json.encode<Vec<str>>([files[i].clone()])
+        let _ = db_rows(db, """
+            INSERT INTO recommendation_attempts
+              (repo_root,tool,fingerprint,run_id,iteration_index,recorded_at,state,recommendation_id,
+               title,apply_summary,evaluation_summary,changed_files_json)
+            VALUES (?,'claude',?,'demo',?,?,'resolved',?,?,?,'Verified the saved file',?)
+            """, [d.repo.clone(), id.clone(), "${i+1}", now_iso(), id.clone(), title.clone(), edits[i].clone(), changed.clone()])?
+        recommendations.push("{\"id\":\"$id\",\"title\":\"$title\",\"actions\":[{\"targetFiles\":$changed,\"safeToAutoApply\":true}]}")
+        iterations.push("{\"recommendationId\":\"$id\",\"apply\":{\"changedFiles\":$changed},\"evaluation\":{\"resolved\":true}}")
+    }
+    let improve = "{\"tool\":\"claude\",\"recommendations\":[${std.text.join(recommendations, ",")}]}"
+    let result = "{\"stopReason\":\"completed\",\"completedRecommendationIds\":${std.json.encode(ids)},\"iterations\":[${std.text.join(iterations, ",")}]}"
+    (improve, result)
+}
+
+priv fn run_demo(args: Vec<str>) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let d = demo_setup(args)?
+    let state = WatchState {}
+    demo_initial(d, mut state)?
+    let counts = rollup(d.metrics, false)?
+    let initial = report_json(d.metrics, "claude", "", 5, 0)?
+    let (improvement, result) = demo_apply(d)?
+    demo_emit(d, mut state, "delta", "session_start", r#""prompt_snippet":"Validate the demo instructions""#)?
+    demo_emit(d, mut state, "delta", "tool_attempt", r#""tool_name":"Bash","command":"rg 'make demo' README.md""#)?
+    demo_emit(d, mut state, "delta", "session_stop", r#""stop_reason":"end_turn","duration_seconds":14"#)?
+    let _ = rollup(d.metrics, false)?
+    let final_report = report_json(d.metrics, "claude", "", 5, 0)?
+    let initial_text = report_text(initial)?
+    let final_text = report_text(final_report)?
+    let improve_text = "Agent Smith Improve\n${std.json.format_pretty(improvement)?}\n"
+    let log = """
+        Claude Working (simulated)
+        Claude is running bun test
+        Claude is rolling the captured JSONL events into SQLite
+        Claude is emitting the initial operator report from the rolled-up telemetry store
+        Claude printed the initial operator report:
+        $initial_text
+        Claude is running agentic analysis over telemetry, instructions, and repo context
+        Claude printed the improvement report for operator review:
+        $improve_text
+        Claude emitted the improvement report with 2 safe recommendations and is offering to apply them
+        Operator accepted the safe recommendations; Claude is applying them now
+        Claude is emitting the refreshed final report after the applied changes
+        Claude printed the refreshed final report:
+        $final_text
+        """
+    let out = d.reports.clone()
+    let paths = std.json.object()
+    let names = ["dashboard", "initialReport", "improveReport", "loopReport", "finalReport", "workingLog", "summary"]
+    let files = ["dashboard.html", "demo-initial-report.txt", "demo-improve-report.txt", "demo-loop-report.txt",
+        "demo-final-report.txt", "demo-claude-working.log", "demo-summary.json"]
+    let contents = [dashboard_html(d.metrics)?, initial_text, improve_text, std.json.format_pretty(result)?, final_text, log]
+    let artifacts = ""
+    for i in 0..files.len() {
+        let path = std.path.join(out, files[i])
+        paths.push(names[i], .Str(path.clone()))
+        artifacts.push("  ${names[i]}: $path\n")
+        if i < contents.len() { std.sys.write_text(path, contents[i])? }
+    }
+    let summary = std.json.object()
+    summary.push("demoDir", .Str(d.root.clone()))
+    summary.push("homeDir", .Str(std.path.join(d.root, "home")))
+    summary.push("repoRoot", .Str(d.repo.clone()))
+    summary.push("metricsDir", .Str(d.metrics.clone()))
+    summary.push("initialReport", std.json.Value.parse(initial)?)
+    summary.push("improvementReport", std.json.Value.parse(improvement)?)
+    summary.push("loopReport", std.json.Value.parse(result)?)
+    summary.push("finalReport", std.json.Value.parse(final_report)?)
+    summary.push("changedFiles", std.json.Value.parse(r#"["AGENTS.md","README.md"]"#)?)
+    summary.push("artifacts", std.json.ObjectBuilder.finish(move paths))
+    let json = "${std.json.encode_pretty(std.json.ObjectBuilder.finish(move summary))}\n"
+    std.sys.write_text(std.path.join(out, "demo-summary.json"), json)?
+    if args.contains("--json") { std.sys.Stdio.write_out(json)? }
+    else {
+        std.sys.Stdio.write_out("Agent Smith Demo\nDemo dir: ${d.root}\nRepo root: ${d.repo}\nMetrics dir: ${d.metrics}\n\nFlow\n  Signals: ${counts.count} events across 3 sessions\n  Improve: 2 recommendations\n  Loop: completed after 2 iterations\n  Files changed: AGENTS.md, README.md\n\nArtifacts\n$artifacts")?
+    }
+    0
+}

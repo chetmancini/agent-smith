@@ -1,0 +1,107 @@
+namespace smith
+
+test "watch scopes state by host and keeps inherited metadata out of JSONL" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let start = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/tmp/red"}}"#
+        let end = r#"{"ts":"2026-01-01T00:00:01.000Z","tool":"pi","session_id":"s","event_type":"session_end","metadata":{}}"#
+        let opts = watch_options(["watch", "--json", "--project", "red"], false)?
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        std.sys.write_text("log", "$start\n$end")?
+        watch_poll(mut state, mut held, "log", opts, true)?
+        assert state.offset == start.len() + 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let writer = std.sys.Fs.open("log", .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.write_all(writer, "\n")?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$end\n"
+    }
+}
+
+test "watch wraps the filtered tail in order and discovers projects before selecting" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let a = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"tool_attempt","metadata":{}}"#
+        let b = a.replace("tool_attempt","tool_failure")
+        let c = a.replace("tool_attempt","permission_denied")
+        let other = a.replace("pi", "codex")
+        let start = r#"{"ts":"2026-01-01T00:00:01.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
+        let opts = watch_options(["watch", "--json", "--project", "red", "--tail", "3"], false)?
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        std.sys.write_text("log", "$a\n$a\n$b\n$other\n$c\n$start\n$other\n")?
+        watch_poll(mut state, mut held, "log", opts, true)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$b\n$c\n$start\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("log", "$a\n$b\n$c\n$a\n")?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$a\n$b\n$c\n$a\n"
+    }
+}
+
+test "watch separates hosts and reports stopped session counts" {
+    let state = WatchState {}
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "claude", session_id: "s",
+        event_type: "session_start", metadata: std.json.Value.parse("{}")? }
+    let _ = watch_update(mut state, event, "a")
+    event.tool = "codex"
+    let _ = watch_update(mut state, event, "b")
+    assert state.active == 2
+    event.tool = "claude"
+    event.event_type = "permission_auto_denied"
+    let _ = watch_update(mut state, event, "a")
+    event.event_type = "session_end"
+    event.metadata = std.json.Value.parse(r#"{"duration_seconds":61,"reason":"exit"}"#)?
+    let end = watch_update(mut state, event, "a")
+    assert end.contains("exit 1m1s events=3 deny=1")
+    assert state.active == 1
+    assert state.attention == 1
+    assert state.sessions.len() == 2
+}
+
+test "terminal keeps every section after resize and expires old rate buckets" {
+    let state = WatchState {}
+    assert watch_frame(state, 80, 24, 0).contains("Waiting for telemetry")
+    let event = Event { ts: "1970-01-01T00:15:00.000Z", tool: "claude", session_id: "alpha",
+        event_type: "session_start", metadata: std.json.Value.parse("{}")? }
+    let _ = watch_update(mut state, event, "デモ-project")
+    event.session_id = "beta"
+    event.event_type = "session_stop"
+    let _ = watch_update(mut state, event, "demo")
+    watch_record_rate(mut state, "1970-01-01T00:00:01.000Z")
+    assert watch_rate(state, 15).contains("2 now")
+    assert !watch_rate(state, 30).contains("█")
+    for rows in [14u64, 24, 40] {
+        let frame = watch_frame(state, 48, rows, 15)
+        assert frame.split("\r\n").len() == rows
+        assert frame.contains("ACTIVE SESSIONS")
+        assert frame.contains("HISTORY")
+        assert frame.contains("RECENT EVENTS")
+        assert frame.contains("Q quit   R refresh")
+    }
+}
+
+test "watch reads pending records before switching to a larger replacement" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let a = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
+        let b = r#"{"ts":"2026-01-01T00:00:01.000Z","tool":"pi","session_id":"s","event_type":"tool_failure","metadata":{}}"#
+        let c = b.replace("tool_failure", "session_stop")
+        let opts = watch_options(["watch","--json","--project","red"], false)?
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        std.sys.write_text("log", "$a\n")?
+        watch_poll(mut state, mut held, "log", opts, true)?
+        let writer = std.sys.Fs.open("log", .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.write_all(writer, "$b\n")?
+        std.sys.Fs.rename("log", "claimed")?
+        std.sys.Fs.remove("claimed")?
+        std.sys.write_text("log", "$c\n$c\n")?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$b\n$c\n$c\n"
+    }
+}

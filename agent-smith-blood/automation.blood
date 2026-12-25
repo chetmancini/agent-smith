@@ -1,0 +1,334 @@
+namespace smith
+
+priv struct AutoOptions {
+    root: str,
+    tool: str = "",
+    project: str = "",
+    sessions: u64 = 50,
+    limit: u64 = 5,
+    iterations: u64 = 3,
+    unsafe_actions: bool = false,
+    refresh: bool = false,
+    settings: bool = false,
+    json: bool = false,
+    all: bool = false,
+    inspected: bool = false,
+    action: str = "list",
+    id: str = "",
+}
+
+@derive(std.Json)
+priv struct AutoAction {
+    type: str,
+    description: str,
+    targetFiles: Vec<str>,
+    safeToAutoApply: bool,
+}
+
+@derive(std.Json)
+priv struct AutoRec {
+    id: str,
+    title: str,
+    priority: str,
+    category: str,
+    @std.Json(omit_empty)
+    signal: Option<str> = .None,
+    rationale: str,
+    evidence: Vec<str>,
+    actions: Vec<AutoAction>,
+}
+
+@derive(std.Json)
+priv struct AutoAnalysis {
+    summary: str,
+    recommendations: Vec<AutoRec>,
+}
+
+
+priv fn auto_positive(raw: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(raw) ?? 0
+    if n == 0 || n > 9007199254740991 { fail Error { message: "Expected a positive integer" } }
+    n
+}
+
+priv fn auto_parse(args: Vec<str>) -> AutoOptions needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let options = AutoOptions { root: std.sys.Env.var("AGENT_SMITH_REPO_ROOT") ?? "." }
+    let positions: Vec<str> = []
+    let review = args[0] == "review"
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if review && !flag.starts_with("-") { positions.push(flag.clone()); continue }
+        if review && flag == "--all" { options.all = true; continue }
+        if review && flag == "--inspected" { options.inspected = true; continue }
+        if !review && flag == "--include-settings" { options.settings = true; continue }
+        if !review && flag == "--refresh-schema" { options.refresh = true; continue }
+        if args[0] == "loop" && flag == "--include-unsafe" { options.unsafe_actions = true; continue }
+        if i >= args.len() || args[i].is_empty() { fail Error { message: "Missing value for $flag" } }
+        let value = args[i]
+        i += 1
+        match flag {
+            "--repo-root" => options.root = value.clone(),
+            "--format" if value == "json" || value == "text" => options.json = value == "json",
+            "--tool" if host_tools().contains(value) || (!review && value == "all") => options.tool = value.clone(),
+            "--project" if !review => options.project = value.clone(),
+            "--limit" if !review => options.limit = auto_positive(value)?,
+            "--sessions" if !review => options.sessions = auto_positive(value)?,
+            "--iterations" if args[0] == "loop" => options.iterations = auto_positive(value)?,
+            _ => fail Error { message: "Invalid option $flag $value" },
+        }
+    }
+    if !positions.is_empty() {
+        options.action = positions[0].clone()
+        if options.action == "list" {
+            if positions.len() > 1 { fail Error { message: "Unexpected review ID" } }
+        } else {
+            let actions: Vec<str> = ["show", "approve", "dismiss", "reopen", "recover"]
+            if !actions.contains(options.action) || positions.len() != 2 || options.all {
+                fail Error { message: "Expected a review action and a positive review ID" }
+            }
+            let id = auto_positive(positions[1])?
+            if "$id" != positions[1] { fail Error { message: "Invalid review ID" } }
+            options.id = "$id"
+        }
+    }
+    if options.inspected && options.action != "recover" { fail Error { message: "--inspected only applies to review recover" } }
+    // Match the lexical path.resolve() key used by existing TypeScript histories.
+    options.root = host_resolve(host_cwd()?, options.root)
+    options
+}
+
+priv fn auto_q(s: str) -> str { std.json.encode(s) }
+priv fn auto_list(parts: Vec<str>) -> str { let s = std.text.join(parts, ","); "[$s]" }
+priv fn auto_project(project: str) -> str {
+    if project.is_empty() { "" } else { ",\"project\":${auto_q(project)}" }
+}
+priv fn auto_field(v: std.json.Value, key: str) -> str {
+    let .Some(val) = v.get_view(key) else { return "" }
+    val.as_str() ?? ""
+}
+priv fn auto_rows(db: u64, sql: str, params: Vec<str>) -> Vec<std.json.Value> needs { Sql } fails { Error, std.json.Bad } {
+    std.json.decode<Vec<std.json.Value>>(db_rows(db, sql, params)?)?
+}
+priv fn auto_write(db: u64, sql: str, params: Vec<str>) needs { Sql } fails { Error } {
+    let _ = db_rows(db, sql, params)?
+}
+
+test "automation parses options" {
+    provide { std.sys.Host } {
+        let a = auto_parse(["loop", "--tool", "codex", "--iterations", "2"])?
+        assert a.tool == "codex" && a.iterations == 2
+        assert a.root.starts_with("/")
+        let r = std.json.decode<AutoRec>(r#"{"id":"x","title":"t","priority":"high","category":"prompt","rationale":"r","evidence":[],"actions":[{"type":"prompt_change","description":"f","targetFiles":["x.md"],"safeToAutoApply":true}]}"#)?
+        assert r.actions[0].safeToAutoApply
+        assert !std.json.encode(r).contains("signal")
+    }
+}
+
+priv fn auto_one(mode: str, dir: str, opts: AutoOptions) -> (str, bool)
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(dir, "rollup.db")
+    let db = db_open(path)?
+    defer db_close(db)
+    protect(path, 384)?
+    if mode == "improve" {
+        let (evidence, total) = auto_evidence(db, dir, opts, opts.refresh)?
+        let answer = auto_analyze(opts, evidence, total, "[]")?
+        let out = """
+            {"metricsDir":${auto_q(dir)},"tool":${auto_q(opts.tool)}${auto_project(opts.project)},
+            "evidence":$evidence,"summary":${auto_q(answer.summary)},"recommendations":${std.json.encode(answer.recommendations)}}
+            """
+        return (move out, false)
+    }
+    db_exec(db, "PRAGMA journal_mode=WAL")?
+    auto_init(db)?
+    if mode == "review" { return auto_review(db, opts)? }
+    auto_loop(db, dir, opts)?
+}
+
+priv fn auto_clean(s: str) -> str {
+    let text = ""
+    for ch in s.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) { text.push(" ") }
+        else { std.text.push_char(mut text, ch) }
+    }
+    text
+}
+
+priv fn auto_print(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for line in lines { std.sys.Stdio.write_out("${auto_clean(line)}\n")? }
+}
+
+priv fn auto_review_text(value: std.json.Value, opts: AutoOptions) -> Vec<str> fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    let items: Vec<std.json.Value> = if value.is_array() { std.json.decode<Vec<std.json.Value>>(value.encode())? } else { [value.clone()] }
+    if items.is_empty() { lines.push("No matching reviews.") }
+    for item in items {
+        let raw = item.encode()
+        let cursor = std.json.Cursor.new(raw)
+        let id = cursor.field("id")?.as_u64()?
+        if opts.action == "approve" {
+            let apply = cursor.field("apply")?.decode<AutoApply>()?
+            let state = auto_field(item, "state")
+            lines.push("#$id [$state] ${apply.title}")
+            lines.push(apply.summary.clone())
+            if !apply.changedFiles.is_empty() { lines.push("Files: ${std.text.join(apply.changedFiles, ", ")}") }
+            for check in apply.validation { lines.push("  ${check.outcome} ${check.command}") }
+            if item.get_view("evaluation") is .Some(ev) { lines.push(auto_field(ev, "summary")) }
+            lines.append_cloned(apply.followUps)
+            continue
+        }
+        let rec = cursor.field("recommendation")?.decode<AutoRec>()?
+        let project = cursor.str_or("project", opts.root)?
+        let tool = auto_field(item, "tool")
+        let status = auto_field(item, "status")
+        lines.push("#$id [$status] $tool · $project · ${rec.title}")
+        let reason = auto_field(item, "reason")
+        if !reason.is_empty() { lines.push("  $reason") }
+        for action in rec.actions {
+            let files = if action.targetFiles.is_empty() { "no targets" } else { std.text.join(action.targetFiles, ", ") }
+            lines.push("  ${action.description} ($files)")
+        }
+        if opts.action == "show" {
+            lines.push("  ${rec.priority} · ${rec.category} · ${auto_field(item, "createdAt")}")
+            lines.push("  ${rec.rationale}")
+            if rec.signal is .Some(signal) { lines.push("  Track $signal") }
+            for entry in rec.evidence { lines.push("  - $entry") }
+        }
+    }
+    lines
+}
+
+priv fn auto_improve_text(output: str) -> Vec<str> fails { std.json.Bad } {
+    let answer = std.json.decode<AutoAnalysis>(output)?
+    let cursor = std.json.Cursor.new(output)
+    let total = cursor.field("evidence")?.field("totalSessions")?.as_u64()?
+    let lines: Vec<str> = ["Agent Smith Improve", "Metrics dir: ${cursor.field("metricsDir")?.as_str()?}",
+        "Tool: ${cursor.field("tool")?.as_str()?}", "Sessions: $total"]
+    if cursor.opt_str("project")? is .Some(project) { lines.push("Project: $project") }
+    lines.push("")
+    lines.push("Summary")
+    lines.push("  ${answer.summary}")
+    lines.push("")
+    lines.push("Recommendations")
+    if answer.recommendations.is_empty() { lines.push("  None") }
+    for rec in answer.recommendations {
+        lines.push("  [${rec.priority}] ${rec.title} (${rec.category})")
+        if rec.signal is .Some(signal) { lines.push("    Track: $signal") }
+        lines.push("    Why: ${rec.rationale}")
+        if !rec.evidence.is_empty() { lines.push("    Evidence: ${std.text.join(rec.evidence, " | ")}") }
+        for a in rec.actions {
+            let files = if a.targetFiles.is_empty() { "" } else { " -> ${std.text.join(a.targetFiles, ", ")}" }
+            let safe = if a.safeToAutoApply { " [safe]" } else { "" }
+            lines.push("    Action: ${a.type}$safe ${a.description}$files")
+        }
+    }
+    lines
+}
+
+priv fn auto_loop_text(output: str) -> Vec<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(output)
+    let lines: Vec<str> = ["Agent Smith Loop", "Repository: ${cursor.field("repoRoot")?.as_str()?}",
+        "Metrics dir: ${cursor.field("metricsDir")?.as_str()?}", "Tool: ${cursor.field("tool")?.as_str()?}"]
+    if cursor.opt_str("project")? is .Some(project) { lines.push("Project: $project") }
+    lines.push("Stop reason: ${cursor.field("stopReason")?.as_str()?}")
+    lines.push("Summary: ${cursor.field("finalSummary")?.as_str()?}")
+    if cursor.opt_field("noChange")? is .Some(result) {
+        for task in result.field("followUps")?.decode<Vec<str>>()? { lines.push("  $task") }
+    }
+    let review = cursor.field("review")?
+    let first = true
+    while review.next_elem()? is .Some(item) {
+        if first { lines.push(""); lines.push("For review"); first = false }
+        let rec = item.decode<AutoRec>()?
+        let ids = item.field("reviewIds")?.decode<Vec<u64>>()?
+        lines.push("  ${rec.title} — ${rec.rationale}")
+        if rec.actions.is_empty() && !ids.is_empty() { lines.push("    #${ids[0]} · manual review") }
+        for i in 0..std.num.min(ids.len(), rec.actions.len()) {
+            let action = rec.actions[i]
+            lines.push("    #${ids[i]} · ${action.description} (${std.text.join(action.targetFiles, ", ")})")
+        }
+    }
+    let iterations = cursor.field("iterations")?
+    first = true
+    while iterations.next_elem()? is .Some(item) {
+        if first { lines.push(""); lines.push("Iterations"); first = false }
+        let apply = item.field("apply")?.decode<AutoApply>()?
+        let ev = item.field("evaluation")?.decode<AutoEvaluation>()?
+        let priority = item.field("recommendationPriority")?.as_str()?
+        let category = item.field("recommendationCategory")?.as_str()?
+        lines.push("  ${item.field("index")?.as_u64()?}. [$priority] ${apply.title} ($category)")
+        lines.push("     Analysis: ${item.field("analysisSummary")?.as_str()?}")
+        lines.push("     Apply: ${apply.summary}")
+        lines.push("     Evaluate: ${ev.summary} (${ev.outcome})")
+        for task in apply.followUps { lines.push("     Follow-up: $task") }
+        if ev.nextFocus is .Some(focus) { lines.push("     Next: $focus") }
+        if !apply.changedFiles.is_empty() { lines.push("     Files: ${std.text.join(apply.changedFiles, ", ")}") }
+        let checks: Vec<str> = []
+        for entry in apply.validation { checks.push("${entry.outcome} ${entry.command}") }
+        if !checks.is_empty() { lines.push("     Validation: ${std.text.join(checks, " | ")}") }
+    }
+    lines
+}
+
+priv fn auto_render(mode: str, output: str, opts: AutoOptions) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let lines = match mode {
+        "review" => auto_review_text(std.json.Value.parse(output)?, opts)?,
+        "improve" => auto_improve_text(output)?,
+        _ => auto_loop_text(output)?,
+    }
+    auto_print(lines)?
+}
+
+pub fn automation(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let o = auto_parse(args)?
+    let mode = args[0]
+    if mode == "review" {
+        ensure_layout(dir)?
+    } else {
+        if o.tool != "all" { o.tool = detect_tool(o.tool, o.root)? }
+        let _ = rollup(dir, false)?
+    }
+    if o.tool != "all" {
+        let (raw, failed) = auto_one(mode, dir, o)?
+        if o.json { std.sys.Stdio.write_out("$raw\n")? } else { auto_render(mode, raw, o)? }
+        return if failed { 1 } else { 0 }
+    }
+    let reports: Vec<str> = []
+    let skipped: Vec<str> = []
+    let errors: Vec<str> = []
+    let blocked = false
+    for tool in host_tools() {
+        if blocked || (host_env("AGENT_CLI", "").is_empty() && std.sys.which(tool, .AllowScripts).is_none()) {
+            skipped.push(tool.clone())
+            if !o.json { std.sys.Stdio.write_out("$tool skipped\n")? }
+            continue
+        }
+        o.tool = tool.clone()
+        let (raw, failed) = auto_one(mode, dir, o) catch {
+            Error { message } => {
+                errors.push("{\"tool\":${auto_q(tool)},\"message\":${auto_q(message)}}")
+                if !o.json { std.sys.Stdio.eprintln("$tool: ${auto_clean(message)}") }
+                if mode == "loop" { blocked = true }
+                continue
+            },
+            _ => {
+                errors.push("{\"tool\":${auto_q(tool)},\"message\":\"Invalid agent response or I/O error\"}")
+                if !o.json { std.sys.Stdio.eprintln("$tool: Invalid agent response or I/O error") }
+                if mode == "loop" { blocked = true }
+                continue
+            },
+        }
+        if !o.json { auto_render(mode, raw, o)? }
+        reports.push(move raw)
+        blocked = failed
+    }
+    if o.json {
+        std.sys.Stdio.write_out("{\"reports\":${auto_list(reports)},\"skipped\":${std.json.encode(skipped)},\"errors\":${auto_list(errors)}}\n")?
+    }
+    if blocked || !errors.is_empty() || reports.is_empty() { 1 } else { 0 }
+}

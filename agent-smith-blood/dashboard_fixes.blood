@@ -1,0 +1,45 @@
+namespace smith
+
+priv fn dashboard_fix_rows(db: u64, html: bool) -> str needs { Sql } fails { Error } {
+    let measurement = if html { "" } else { ",'measurement',json((SELECT result FROM measured WHERE id=f.id))" }
+    if !html { dashboard_measurements(db)? }
+    dashboard_array(db, """
+        SELECT json_patch(json_object('tool',tool,'project',project,'at',at,'signal',signal,
+          'title',title,'state',state,'files',files$measurement),json_object('detail',detail))
+          FROM fixes f ORDER BY at DESC,id DESC
+        """)?
+}
+
+priv fn dashboard_measurements(db: u64) needs { Sql } fails { Error } {
+    // A session must be wholly on one side of the change and wholly in the time window.
+    db_exec(db, """
+        CREATE TEMP TABLE measured AS
+        WITH changes AS (
+          SELECT f.id,f.at,f.tool,f.project,f.signal,
+            CASE f.signal WHEN 'failures' THEN 'Failures' WHEN 'permissionDenials' THEN 'Permission denials'
+              WHEN 'clarifications' THEN 'Clarifications' WHEN 'contextCompression' THEN 'Context compression'
+              WHEN 'testFailureLoops' THEN 'Test failure loops' END AS label,
+            max(support IN ('supported','limited')) AS available,max(support='unknown') AS unknown
+          FROM fixes f JOIN cells c USING(tool,signal) WHERE files>0 AND f.project IS NOT NULL GROUP BY f.id
+        ), cohort AS (
+          SELECT f.id, r.sid, max(coalesce(f.signal=r.signal,0)) AS affected,
+            max(r.at)<f.at AS prior, min(r.at)>=f.at AS later
+          FROM changes f JOIN raw r USING(tool,project)
+          WHERE NOT EXISTS(SELECT 1 FROM clipped c WHERE c.sid=r.sid AND c.project=r.project)
+          GROUP BY f.id,r.sid
+          HAVING min(r.at)>=strftime('%Y-%m-%dT%H:%M:%fZ',f.at,'-14 days')
+            AND max(r.at)<strftime('%Y-%m-%dT%H:%M:%fZ',f.at,'+14 days')
+        ), samples AS (
+          SELECT f.*,coalesce(sum(prior),0) AS n1,coalesce(sum(later),0) AS n2,
+            coalesce(sum(prior*affected),0) AS a1,coalesce(sum(later*affected),0) AS a2
+          FROM changes f LEFT JOIN cohort USING(id) GROUP BY f.id
+        )
+        SELECT id,json_object('label',label,'windowDays',14,'minSessions',5,
+          'before',json_object('sessions',n1,'affected',a1,'rate',CASE WHEN available THEN a1*1.0/n1 END),
+          'after',json_object('sessions',n2,'affected',a2,'rate',CASE WHEN available THEN a2*1.0/n2 END),
+          'status',CASE WHEN unknown THEN 'unknown' WHEN NOT available THEN 'unavailable'
+            WHEN min(n1,n2)<5 THEN 'insufficient_data' WHEN a2*n1<a1*n2 THEN 'lower'
+            WHEN a2*n1>a1*n2 THEN 'higher' ELSE 'unchanged' END) AS result FROM samples;
+        CREATE UNIQUE INDEX measured_id ON measured(id);
+        """)?
+}

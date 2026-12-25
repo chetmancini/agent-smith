@@ -1,0 +1,79 @@
+namespace smith
+
+test "hook accepts camel case IDs and a JSON-encoded tool response" {
+    let payload = std.json.Value.parse(r#"{"tool_name":"run_shell_command","tool_input":{"command":"bun test"},"turnId":"turn","toolUseId":"id","tool_response":"{\"exitCode\":2,\"stderr\":\"oops\"}"}"#)?
+    let tool = std.json.object()
+    assert hook_tool(mut tool, payload, "codex", "tool_failure")
+    let result = tool.finish()
+    assert live_text(result, "tool_name") == "Bash"
+    assert live_text(result, "turn_id") == "turn"
+    assert live_text(result, "tool_use_id") == "id"
+    assert live_text(result, "stderr_snippet") == "oops"
+    assert result.get("exit_code")?.as_u64() == .Some(2)
+    let command = std.json.object()
+    assert hook_tool(mut command, payload, "codex", "command_failure")
+    assert command.finish().get_view("tool_name").is_none()
+}
+
+test "hook excludes host probes, successful commands, and specific prompts" {
+    let probe = std.json.Value.parse(r#"{"tool_name":"Bash","tool_input":{"command":"command -v bun"}}"#)?
+    let meta = std.json.object()
+    assert !hook_tool(mut meta, probe, "claude", "tool_failure")
+    let ok = std.json.Value.parse(r#"{"tool_name":"Bash","tool_response":{"exit_code":0}}"#)?
+    assert !hook_tool(mut meta, ok, "gemini", "tool_failure")
+    assert !hook_vague("fix src/start.ts")
+    assert hook_vague("fix it")
+    assert !hook_filename_ok("../../escape")
+}
+
+test "test discovery returns argv and rejects sources outside the workspace" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("/work/src")?
+        std.sys.Fs.make_dir_all("/work/tests")?
+        std.sys.write_text("/work/src/item name.py", "foo")?
+        std.sys.write_text("/work/tests/test_item name.py", "bar")?
+        std.sys.write_text("/outside.py", "bar")?
+        assert hook_file("/work", "/outside.py").is_empty()
+        assert hook_file("/work", "/work/src/item name.py") == "/work/src/item name.py"
+        let args = hook_test_args("/work", "/work/src/item name.py")
+        assert args.len() == 5
+        assert args[0] == "pytest"
+        assert args[1] == "/work/tests/test_item name.py"
+        assert hook_test_args("/work", "/work/tests/test_item name.py").is_empty()
+    }
+}
+
+test "host commands handle encoded arguments and nested numeric statuses" {
+    let codex = std.json.Value.parse(r#"{"toolName":"exec_command","toolInput":"{\"command\":[\"bun\",\"test\",\"東京\"]}","toolResponse":{"metadata":{"exit_code":3},"output":"test failed"},"toolCallId":"call"}"#)?
+    let meta = std.json.object()
+    assert hook_tool(mut meta, codex, "codex", "tool_failure")
+    let data = meta.finish()
+    assert live_text(data,"tool_name") == "Bash"
+    assert live_text(data,"command") == "bun test 東京"
+    assert live_text(data,"tool_use_id") == "call"
+    assert live_text(data,"stdout_snippet") == "test failed"
+    assert data.get("exit_code")?.as_u64() == .Some(3)
+    let gemini = std.json.Value.parse(r#"{"tool_name":"run_shell_command","tool_response":{"status":127,"message":"command not found"}}"#)?
+    let detail = std.json.object()
+    assert hook_tool(mut detail, gemini, "gemini", "tool_failure")
+    assert live_text(detail.finish(), "stderr_snippet") == "command not found"
+}
+
+test "hook suppresses successful post-tool events and keeps explicit failures" {
+    let ok = std.json.Value.parse(r#"{"tool_name":"Bash","tool_response":{"status":"completed","message":"done"}}"#)?
+    let empty = std.json.object()
+    assert !hook_tool(mut empty, ok, "codex", "tool_failure")
+    let pi = std.json.Value.parse(r#"{"toolName":"edit","input":{"path":"todo.ts"},"error":{"message":"permission denied"}} "#)?
+    let detail = std.json.object()
+    assert hook_tool(mut detail, pi, "pi", "tool_failure")
+    let event = detail.finish()
+    assert live_text(event, "file_path") == "todo.ts"
+    assert live_text(event, "error") == "permission denied"
+    let real = std.json.Value.parse(r#"{"tool_name":"Bash","tool_input":{"command":"bun test -t smoke"},"error":"failed"}"#)?
+    let failed = std.json.object()
+    assert hook_tool(mut failed, real, "claude", "tool_failure")
+    let grok = std.json.Value.parse(r#"{"tool_name":"search_replace","tool_input":{"target_file":"todo.ts"}}"#)?
+    let attempt = std.json.object()
+    assert hook_tool(mut attempt, grok, "grok", "tool_attempt")
+    assert live_text(attempt.finish(), "file_path") == "todo.ts"
+}

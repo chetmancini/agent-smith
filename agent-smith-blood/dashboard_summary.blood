@@ -1,0 +1,83 @@
+namespace smith
+
+// SQL names here are selected from fixed constants by the caller.
+priv fn dashboard_groups(db: u64, key: str, order: str) -> str needs { Sql } fails { Error } {
+    dashboard_array(db, """
+        WITH groups AS (
+          SELECT $key AS name,min(seq) AS first,max(at) AS last,
+            count(DISTINCT id) AS sessions,count(DISTINCT CASE WHEN issues>0 THEN id END) AS affected,
+            sum(calls) AS calls,sum(issues) AS issues,sum(events) AS events,
+            max(calls>0 OR tool IN (SELECT tool FROM cells WHERE key='tool_attempt' AND support IN ('limited','supported'))) AS can_call
+          FROM activity GROUP BY $key
+        )
+        SELECT json_object('name',name,'sessions',sessions,'affected',affected,'calls',calls,
+          'issues',issues,'events',events,'tool',(SELECT tool FROM activity WHERE seq=g.first),
+          'callsAvailable',json(CASE WHEN can_call THEN 'true' ELSE 'false' END),'at',last,
+          'projects',(SELECT json_group_array(project) FROM
+            (SELECT project FROM activity WHERE $key IS g.name GROUP BY project ORDER BY min(seq))))
+          FROM groups g $order
+        """)?
+}
+
+priv fn dashboard_summary(db: u64) -> str needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE UNIQUE INDEX activity_seq ON activity(seq);
+        CREATE INDEX activity_session ON activity(id);
+        CREATE INDEX activity_project ON activity(project);
+        CREATE INDEX activity_tool ON activity(tool);
+        """)?
+    let counts = report_one(db, """
+        SELECT first AS 'from',last AS 'end',step,
+          (SELECT count(*) FROM fixes WHERE state='resolved') AS resolved,
+          (SELECT coalesce(sum(events),0) FROM activity) AS events,
+          (SELECT coalesce(sum(calls),0) FROM activity) AS calls,
+          (SELECT coalesce(sum(subagents),0) FROM activity) AS subagents,
+          (SELECT coalesce(sum(clarifications),0) FROM activity) AS clarifications,
+          (SELECT coalesce(sum(compressions),0) FROM activity) AS compressions,
+          (SELECT count(DISTINCT id) FROM activity WHERE issues>0) AS affected FROM period
+        """)?
+    let usage = report_one(db, """
+        SELECT count(*) AS sessions,coalesce(sum(input),0) AS input,coalesce(sum(output),0) AS output,
+          coalesce(sum(cost),0) AS cost FROM usage
+        """)?
+    let out = "${counts[1..counts.len()-1]},\"usage\":$usage"
+    let buckets = db_rows(db, """
+        WITH RECURSIVE dates(at,until) AS (
+          SELECT first,min(last,date(first,(step-1)||' days')) FROM period WHERE span>0
+          UNION ALL SELECT date(until,'+1 day'),min(last,date(until,step||' days'))
+            FROM dates,period WHERE until<last
+        )
+        SELECT d.at,d.until,count(DISTINCT a.id) AS sessions,
+          count(DISTINCT CASE WHEN a.issues>0 THEN a.id END) AS affected,
+          coalesce(sum(a.calls),0) AS calls,coalesce(sum(a.issues),0) AS issues,
+          (SELECT count(*) FROM fixes f WHERE state='resolved' AND substr(f.at,1,10) BETWEEN d.at AND d.until) AS resolved
+          FROM dates d LEFT JOIN activity a ON substr(a.at,1,10) BETWEEN d.at AND d.until GROUP BY d.at ORDER BY d.at
+        """, [])?
+    let call_hosts = dashboard_array(db, """
+        SELECT json_quote(tool) FROM cells WHERE key='tool_attempt' AND support IN ('limited','supported')
+          AND n IS NOT NULL ORDER BY tool
+        """)?
+    let available = db_rows(db,"SELECT 1 FROM cells WHERE key='tool_attempt' AND n IS NOT NULL LIMIT 1",[])? != "[]"
+    out.push(",\"buckets\":$buckets,\"callHosts\":$call_hosts,\"callsAvailable\":$available")
+    let order = "ORDER BY sessions DESC,calls DESC,first"
+    let agents = dashboard_groups(db,"tool",order)?
+    let projects = dashboard_groups(db,"project",order)?
+    let sessions = dashboard_groups(db,"id","ORDER BY last DESC,calls DESC,first")?
+    let top = dashboard_groups(db,"project","WHERE name IS NOT NULL AND affected>0 ORDER BY affected DESC,issues DESC,sessions DESC,calls DESC,first LIMIT 1")?
+    if top != "[]" { out.push(",\"mostAffected\":${top[1..top.len()-1]}") }
+    out.push(",\"agents\":$agents,\"projects\":$projects,\"sessions\":$sessions")
+    let kinds = dashboard_array(db, """
+        SELECT json_array(issue,count(*)) FROM raw WHERE issue IS NOT NULL
+          GROUP BY issue ORDER BY count(*) DESC,max(seq) DESC
+        """)?
+    let hotspots = dashboard_array(db, """
+        SELECT json_array(coalesce(operation,issue),count(*)) FROM raw WHERE issue IS NOT NULL
+          GROUP BY coalesce(operation,issue) ORDER BY count(*) DESC,max(seq) DESC
+        """)?
+    let tools = dashboard_array(db, """
+        SELECT json_array(operation,count(*)) FROM labels WHERE kind='tool_attempt'
+          GROUP BY operation ORDER BY count(*) DESC,min(seq),min(pos)
+        """)?
+    out.push(",\"kinds\":$kinds,\"hotspots\":$hotspots,\"tools\":$tools")
+    out
+}

@@ -1,0 +1,261 @@
+namespace smith
+
+pub fn schema_events_sql() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      metadata TEXT NOT NULL,
+      cwd TEXT,
+      project TEXT,
+      snippet TEXT,
+      ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_tool ON events(tool);
+    CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);
+    CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id);
+
+    CREATE TABLE IF NOT EXISTS daily_rollup (
+      date TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0,
+      session_count INTEGER NOT NULL DEFAULT 0,
+      sample_metadata TEXT,
+      PRIMARY KEY(date, tool, event_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS ingestion_state (
+      file_path TEXT PRIMARY KEY,
+      byte_offset INTEGER NOT NULL DEFAULT 0,
+      last_ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    """
+}
+
+pub fn schema_sessions_sql() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+      id INTEGER PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      started_at TEXT,
+      stopped_at TEXT,
+      ended_at TEXT,
+      duration_seconds INTEGER,
+      stop_reason TEXT,
+      event_count INTEGER NOT NULL DEFAULT 0,
+      failure_count INTEGER NOT NULL DEFAULT 0,
+      clarification_count INTEGER NOT NULL DEFAULT 0,
+      test_loop_count INTEGER NOT NULL DEFAULT 0,
+      denial_count INTEGER NOT NULL DEFAULT 0,
+      compression_count INTEGER NOT NULL DEFAULT 0,
+      cwd TEXT,
+      project TEXT,
+      end_reason TEXT,
+      auto_denial_count INTEGER DEFAULT 0,
+      input_tokens INTEGER DEFAULT 0,
+      output_tokens INTEGER DEFAULT 0,
+      cache_read_tokens INTEGER DEFAULT 0,
+      cache_create_tokens INTEGER DEFAULT 0,
+      estimated_cost_usd REAL DEFAULT 0.0,
+      model TEXT,
+      assistant_turns INTEGER DEFAULT 0
+    );
+    """
+}
+
+pub fn schema_backfill_sql() -> str {
+    """
+    UPDATE sessions SET project = (SELECT project FROM events WHERE events.tool=sessions.tool
+      AND events.session_id=sessions.session_id AND project IS NOT NULL ORDER BY id LIMIT 1),
+      ended_at=COALESCE(ended_at, stopped_at),
+      failure_count=(SELECT COUNT(*) FROM events WHERE events.tool=sessions.tool AND events.session_id=sessions.session_id
+        AND event_type IN ('command_failure','tool_failure','stop_failure','session_error')),
+      auto_denial_count=(SELECT COUNT(*) FROM events WHERE events.tool=sessions.tool AND events.session_id=sessions.session_id
+        AND event_type='permission_auto_denied');
+    """
+}
+
+pub fn schema_indexes_sql() -> str {
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_tool_id ON sessions(tool, session_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
+    CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
+    CREATE INDEX IF NOT EXISTS idx_events_project ON events(project);
+    CREATE INDEX IF NOT EXISTS idx_events_bucket ON events(substr(ts, 1, 10), tool, event_type, session_id);
+    """
+}
+
+pub fn inherit_projects_sql() -> str {
+    """
+    UPDATE events SET project = (SELECT project FROM sessions WHERE
+        sessions.tool=events.tool AND sessions.session_id=events.session_id) WHERE project IS NULL
+    """
+}
+
+pub fn save_offset_sql() -> str {
+    """
+    INSERT INTO ingestion_state (file_path, byte_offset)
+    VALUES (?, ?)
+    ON CONFLICT(file_path) DO UPDATE SET
+      byte_offset = excluded.byte_offset,
+      last_ingested_at = datetime('now')
+    """
+}
+
+pub fn refresh_daily_sql() -> str {
+    """
+    UPDATE daily_rollup
+    SET session_count = COALESCE((
+      SELECT COUNT(DISTINCT events.session_id)
+      FROM events
+      WHERE substr(events.ts, 1, 10) = daily_rollup.date
+        AND events.tool = daily_rollup.tool
+        AND events.event_type = daily_rollup.event_type
+    ), 0);
+    """
+}
+
+pub fn insert_event_sql() -> str {
+    """
+    INSERT INTO events (ts, tool, session_id, event_type, metadata, cwd, project, snippet)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """
+}
+
+pub fn insert_daily_sql() -> str {
+    """
+    INSERT INTO daily_rollup (date, tool, event_type, count, session_count, sample_metadata)
+    VALUES (?, ?, ?, 1, 1, ?)
+    ON CONFLICT(date, tool, event_type) DO UPDATE SET
+      count = daily_rollup.count + 1,
+      sample_metadata = excluded.sample_metadata
+    """
+}
+
+pub fn upsert_session_sql() -> str {
+    """
+    INSERT INTO sessions (
+      session_id,
+      tool,
+      started_at,
+      stopped_at,
+      ended_at,
+      duration_seconds,
+      stop_reason,
+      event_count,
+      failure_count,
+      clarification_count,
+      test_loop_count,
+      denial_count,
+      compression_count,
+      auto_denial_count,
+      end_reason,
+      cwd,
+      project
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(tool, session_id) DO UPDATE SET
+      end_reason = COALESCE(excluded.end_reason, sessions.end_reason),
+      auto_denial_count = COALESCE(sessions.auto_denial_count, 0) + excluded.auto_denial_count,
+      started_at = COALESCE(sessions.started_at, excluded.started_at),
+      stopped_at = COALESCE(excluded.stopped_at, sessions.stopped_at),
+      ended_at = COALESCE(excluded.ended_at, sessions.ended_at),
+      duration_seconds = COALESCE(excluded.duration_seconds, sessions.duration_seconds),
+      stop_reason = COALESCE(excluded.stop_reason, sessions.stop_reason),
+      event_count = sessions.event_count + 1,
+      failure_count = sessions.failure_count + excluded.failure_count,
+      clarification_count = sessions.clarification_count + excluded.clarification_count,
+      test_loop_count = sessions.test_loop_count + excluded.test_loop_count,
+      denial_count = sessions.denial_count + excluded.denial_count,
+      compression_count = sessions.compression_count + excluded.compression_count,
+      cwd = COALESCE(sessions.cwd, excluded.cwd),
+      project = COALESCE(sessions.project, excluded.project)
+    """
+}
+
+priv fn has_column(db: u64, table: str, column: str) -> bool needs { Sql } fails { Error } {
+    db_rows(db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?", [table.clone(), column.clone()])? != "[]"
+}
+
+pub fn nonempty(value: str) -> Option<str> {
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+priv fn migrate_events(db: u64) needs { Sql } fails { Error } {
+    let rows = db_prepare(db, "SELECT id,ts,tool,session_id,event_type,metadata FROM events")?
+    defer Sql.finish(rows)
+    let update = db_prepare(db, "UPDATE events SET cwd=?, project=?, snippet=? WHERE id=?")?
+    defer Sql.finish(update)
+    while db_next(db, rows)? {
+        let metadata = std.json.Value.parse(db_column(rows, 5)) catch { std.json.Bad { .. } => continue }
+        if !metadata.is_object() { continue }
+        let event = Event { ts: db_column(rows, 1), tool: db_column(rows, 2),
+            session_id: db_column(rows, 3), event_type: db_column(rows, 4), metadata: move metadata }
+        db_optional(db, update, 1, event_field(event, "cwd"))?
+        db_optional(db, update, 2, nonempty(event_project(event)))?
+        db_optional(db, update, 3, nonempty(event_snippet(event)))?
+        if Sql.number(update, 4, Sql.integer(rows, 0)) != 0 { fail db_error(db) }
+        db_run(db, update)?
+    }
+}
+
+priv fn repair_projects(db: u64, table: str) needs { Sql } fails { Error } {
+    let rows = db_prepare(db, "SELECT id,cwd,project FROM $table WHERE instr(project,char(92)) OR project GLOB '[A-Za-z]:' OR cwd LIKE '//%'")?
+    defer Sql.finish(rows)
+    let update = db_prepare(db, "UPDATE $table SET project=? WHERE id=?")?
+    defer Sql.finish(update)
+    while db_next(db, rows)? {
+        let cwd = db_column(rows, 1)
+        let source = if cwd.is_empty() && table == "sessions" { db_column(rows, 2) } else { cwd }
+        db_optional(db, update, 1, nonempty(project_name(source)))?
+        if Sql.number(update, 2, Sql.integer(rows, 0)) != 0 { fail db_error(db) }
+        db_run(db, update)?
+    }
+}
+
+pub fn initialize_schema(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, schema_events_sql())?
+    for key in ["cwd", "project", "snippet"] {
+        if !has_column(db, "events", key)? {
+            db_exec(db, "ALTER TABLE events ADD COLUMN $key TEXT")?
+        }
+    }
+    let migrate = has_column(db, "sessions", "session_id")? &&
+        db_rows(db, "SELECT 1 FROM sqlite_master WHERE name='idx_sessions_tool_id'", [])? == "[]"
+    if migrate { db_exec(db, "PRAGMA legacy_alter_table=ON; ALTER TABLE sessions RENAME TO legacy_sessions")? }
+    db_exec(db, schema_sessions_sql())?
+    if migrate {
+        // Only copy columns in the new schema. Keep existing views bound to sessions.
+        let cols = db_prepare(db, "SELECT group_concat(name) FROM pragma_table_info('sessions') WHERE name IN (SELECT name FROM pragma_table_info('legacy_sessions'))")?
+        defer Sql.finish(cols)
+        if !db_next(db, cols)? { fail db_error(db) }
+        let keys = db_column(cols, 0)
+        let _ = db_next(db, cols)?
+        db_exec(db, "INSERT INTO sessions ($keys) SELECT $keys FROM legacy_sessions; DROP TABLE legacy_sessions; PRAGMA legacy_alter_table=OFF")?
+        migrate_events(db)?
+        db_exec(db, schema_backfill_sql())?
+    }
+    db_exec(db, schema_indexes_sql())?
+    let old = db_rows(db, "SELECT 1 FROM pragma_user_version WHERE user_version < 1", [])? != "[]"
+    if old {
+        repair_projects(db, "sessions")?
+        repair_projects(db, "events")?
+        db_exec(db, "PRAGMA user_version=1")?
+    }
+    if old || migrate { db_exec(db, inherit_projects_sql())? }
+}
+
+test "initialize database twice" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        initialize_schema(db)?
+        initialize_schema(db)?
+    }
+}

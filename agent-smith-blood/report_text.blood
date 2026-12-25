@@ -1,0 +1,112 @@
+namespace smith
+
+priv fn report_duration(n: u64) -> str {
+    if n < 60 { return "${n}s" }
+    if n < 3600 {
+        if n % 60 == 0 { return "${n/60}m" }
+        return "${n/60}m${n%60}s"
+    }
+    if n/60 % 60 == 0 { return "${n/3600}h" }
+    "${n/3600}h${n/60%60}m"
+}
+
+priv fn report_pad(value: str, width: u64) -> str {
+    let result = ""
+    std.text.push_pad_end(mut result, value, width, std.text.Char(' '))
+    result
+}
+
+priv fn report_clip(value: str, width: u64) -> str {
+    let i: u64 = 0
+    let at: u64 = 0
+    for c in value.chars() {
+        if i >= width { return "${value[0..at]}…" }
+        i += 1
+        if i < width { at += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+    }
+    value.clone()
+}
+
+priv fn report_session_line(row: std.json.Cursor) -> str fails { std.json.Bad } {
+    let id = report_string(row,"sessionId", "")?
+    let head = id[0..id.floor_char_boundary(std.num.min(id.len(), 8))]
+    let text = "${report_pad(report_string(row,"status","")?,16)} ${report_pad(report_string(row,"tool","")?,8)} ${report_pad(report_string(row,"project","-")?,18)} $head"
+    let ended = report_string(row,"endedAt","")?
+    let stamp = if ended.is_empty() { report_string(row,"startedAt","")? } else { ended.clone() }
+    if !stamp.is_empty() {
+        let label = if ended.is_empty() { "started" } else { "ended" }
+        let compact = stamp.replace("T"," ")
+        let time = if compact.len() == 24 && compact.is_char_boundary(19) { "${compact[0..19]}Z" } else { compact.clone() }
+        text.push(" $label=$time")
+    }
+    let reason = report_string(row,"stopReason","")?
+    if !reason.is_empty() { text.push(" reason=$reason") }
+    if row.opt_u64("durationSeconds")? is .Some(n) { text.push(" duration=${report_duration(n)}") }
+    text.push(" events=${row.u64_or("eventCount",0)?}")
+    for (field, name) in [("failureCount","fail"), ("denialCount","deny"), ("clarificationCount","ask"), ("testLoopCount","loop"), ("compressionCount","compress")] {
+        let count = row.u64_or(field,0)?
+        if count != 0 { text.push(" $name=$count") }
+    }
+    let snippet = report_string(row,"lastSnippet","")?
+    if !snippet.is_empty() { text.push(" last=${report_clip(snippet,72)}") }
+    text
+}
+
+priv fn report_text(json: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(json)
+    let health = doc.field("health")?
+    let out = """
+        Agent Smith Report
+        Metrics dir: ${report_string(doc,"metricsDir","")?}
+        Events: ${doc.u64_or("totalEvents",0)?}
+        Sessions: ${doc.u64_or("totalSessions",0)?}
+        Active sessions: ${health.u64_or("activeSessions",0)?}
+        Sessions needing attention: ${health.u64_or("attentionSessions",0)?}
+
+        Health
+        """
+    for (key,title) in [("failures","failures"), ("permissionDenials","permission denials"),
+        ("clarifications","clarifying questions"), ("testFailureLoops","test failure loops"),
+        ("contextCompressions","context compressions")] {
+        let stats = health.field(key)?
+        out.push("\n  $title: ${stats.u64_or("sessions",0)?} sessions / ${stats.u64_or("events",0)?} events")
+    }
+    for (key,title) in [("activeSessions","Active sessions"), ("attentionSessions","Needs attention"),
+        ("recentSessions","Recent sessions"), ("stopReasons","Stop reasons"), ("failureHotspots","Failure hotspots"),
+        ("tools","By tool"), ("eventTypes","Top event types"), ("projects","Projects"), ("recentFailures","Recent failures")] {
+        let rows = doc.field(key)?
+        let first = true
+        while rows.next_elem()? is .Some(row) {
+            if first {
+                out.push("\n\n$title")
+                first = false
+            }
+            out.push("\n  ")
+            let n = row.u64_or("sessions",0)?
+            if key.ends_with("Sessions") {
+                out.push(report_session_line(row)?)
+            } else if key == "stopReasons" {
+                out.push("${report_string(row,"stopReason","")?}: $n sessions")
+            } else if key == "failureHotspots" {
+                out.push("${report_string(row,"snippet","")?}: ${row.u64_or("count",0)?} failures / $n sessions")
+            } else if key == "recentFailures" {
+                out.push("${report_string(row,"ts","")?} ${report_string(row,"tool","")?}")
+                if row.opt_str("project")? is .Some(p) { out.push(" ${report_clean(p)}") }
+                out.push(" ${report_string(row,"eventType","")?}")
+                if row.opt_str("snippet")? is .Some(s) { out.push(" - ${report_clean(s)}") }
+            } else {
+                let field = if key == "tools" { "tool" } else if key == "projects" { "project" } else { "eventType" }
+                let events = row.u64_or("events",row.u64_or("count",0)?)?
+                out.push("${report_string(row,field,"")?}: $events events / $n sessions")
+            }
+        }
+    }
+    out.push("\n")
+    out
+}
+
+test "report durations and clipping" {
+    assert report_duration(3672) == "1h1m"
+    assert report_clip("hi🌿",3) == "hi🌿"
+    assert report_clip("hi🌿!",3) == "hi…"
+}

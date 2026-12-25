@@ -1,6 +1,6 @@
 # Agent Smith App
 
-Standalone TypeScript CLI for Agent Smith.
+This is the standalone TypeScript CLI and reference implementation. The [Blood CLI](../agent-smith-blood/README.md) is the checkout default after building. Run `AGENT_SMITH_RUNTIME=typescript ./agent-smith report` from the repository root to select this implementation. Both versions use the same metrics directory.
 
 This package is intentionally separate from the OpenCode plugin so the core
 telemetry, rollup, report, and watch surfaces can evolve without dragging the
@@ -50,6 +50,8 @@ For package validation before publishing:
 bun run build
 bun run pack:check
 ```
+
+See the [JSONL reader benchmark](benchmarks/telemetry/README.md) for the optional Blood prototype and TypeScript comparison.
 
 ## Current Scope
 

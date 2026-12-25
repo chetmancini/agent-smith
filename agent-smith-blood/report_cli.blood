@@ -1,0 +1,73 @@
+namespace smith
+
+priv struct ReportOptions {
+    tool: str = "",
+    project: str = "",
+    format: str = "",
+    output: str = "",
+    details: bool = false,
+    days: u64 = 0,
+    limit: u64 = 5,
+    width: u64 = 88,
+}
+
+priv fn report_args(args: Vec<str>) -> ReportOptions fails { Error } {
+    let dashboard = args[0] == "dashboard"
+    let opts = ReportOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if dashboard && flag == "--include-details" {
+            opts.details = true
+            continue
+        }
+        if i == args.len() || args[i].is_empty() { fail Error { message: "Missing value for $flag" } }
+        let v = args[i]
+        i += 1
+        if flag == "--tool" { opts.tool = v.clone() }
+        else if flag == "--project" { opts.project = v.clone() }
+        else if flag == "--format" {
+            if v != "json" && v != "text" && v != "html" { fail Error { message: "Unsupported ${args[0]} format: $v" } }
+            opts.format = v.clone()
+        } else if flag == "--output" && dashboard { opts.output = v.clone() }
+        else if flag == "--days" && dashboard {
+            opts.days = std.num.parse_u64(v) ?? 0
+            if opts.days == 0 || opts.days > 36500 { fail Error { message: "--days must be between 1 and 36500" } }
+        } else if flag == "--limit" && !dashboard {
+            opts.limit = std.num.parse_u64(v) catch { _ => fail Error { message: "Invalid integer for --limit: $v" } }
+        } else { fail Error { message: "Unknown ${args[0]} argument: $flag" } }
+    }
+    if opts.format.is_empty() { opts.format = if opts.output.is_empty() { "text" } else { "html" } }
+    opts
+}
+
+pub fn reports(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty }
+    fails { std.sys.IoError, Error, std.json.Bad } {
+    let opts = report_args(args)?
+    let terminal = opts.output.is_empty() && opts.format == "text"
+    if terminal { opts.width = report_width() }
+    let _ = rollup(dir,false)?
+    let content = if args[0] == "report" && opts.format != "html" {
+        let json = report_json(dir, opts.tool, opts.project, opts.limit, 0)?
+        if opts.format == "json" { "${std.json.format_pretty(json)?}\n" } else { report_text(json)? }
+    } else {
+        dashboard_render(dir, opts)?
+    }
+    if terminal && report_colors() { std.sys.Stdio.write_out(report_style(content))? }
+    else if opts.output.is_empty() { std.sys.Stdio.write_out(content)? }
+    else {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(opts.output), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Stdio.write_out("Dashboard saved to ${report_clean(opts.output)}\n")?
+    }
+    0
+}
+
+pub fn dashboard_html(dir: str) -> str
+    needs { Sql, std.sys.Clock }
+    fails { Error, std.json.Bad } {
+    dashboard_render(dir, ReportOptions { format: "html" })?
+}

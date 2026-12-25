@@ -1,0 +1,400 @@
+namespace smith
+
+// Host hook payloads use both snake_case and camelCase field names. Normalize
+// only the values the event schema actually retains.
+priv fn hook_field(obj: std.json.Value, fields: Vec<str>, fallback: str) -> str {
+    for field in fields {
+        if obj.get_view(field) is .Some(value) {
+            if value.as_str() is .Some(s) { if !s.is_empty() { return s } }
+            if value.is_number() { return value.encode() }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn hook_name(payload: std.json.Value) -> str {
+    let detail = payload.get("details") ?? std.json.Value.Null
+    let name = hook_field(payload, ["tool_name", "toolName", "tool"], hook_field(detail, ["tool_name","toolName"],"unknown"))
+    match name {
+        "run_shell_command" | "run_terminal_cmd" | "bash" | "shell" | "shell_command" | "exec_command" | "Bash" => "Bash",
+        "write_file" | "write" => "Write",
+        "replace" | "search_replace" | "edit" => "Edit",
+        "read_file" => "Read",
+        _ => name,
+    }
+}
+
+priv fn hook_kind(input: str) -> str {
+    match input {
+        "SessionStart" => "session_start",
+        "Stop" => "session_stop",
+        "SessionEnd" => "session_end",
+        "PreToolUse" | "BeforeTool" => "tool_attempt",
+        "PostToolUseFailure" | "AfterTool" => "tool_failure",
+        "PermissionRequest" => "permission_request",
+        "PermissionDenied" => "permission_auto_denied",
+        "StopFailure" => "stop_failure",
+        "SubagentStart" => "subagent_start",
+        "SubagentStop" => "subagent_stop",
+        "PostCompact" | "PreCompact" | "compact" => "context_compression",
+        "UserPromptSubmit" | "BeforeAgent" | "vague-prompt" => "clarifying_question",
+        _ => input.replace("-", "_"),
+    }
+}
+
+priv fn hook_add(mut obj: std.json.ObjectBuilder, key: str, value: str, limit: u64) {
+    if value.is_empty() { return }
+    if value.len() <= limit { obj.push(key, .Str(value.clone())) }
+    else { obj.push(key, .Str("${value[0..value.floor_char_boundary(limit)]}...")) }
+}
+
+priv fn hook_ids(mut obj: std.json.ObjectBuilder, payload: std.json.Value) {
+    hook_add(mut obj, "turn_id", hook_field(payload, ["turn_id","turnId"],""), 512)
+    hook_add(mut obj, "tool_use_id", hook_field(payload, ["tool_use_id","toolUseId","toolCallId","callID"],""), 512)
+}
+
+priv fn hook_filename_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for c in s.chars() {
+        if c != 45 && c != 95 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hook_session(dir: str, host: str, payload: std.json.Value, start: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let state = std.path.join(dir, ".current_session_$host")
+    let hint = hook_field(payload, ["session_id", "sessionId", "sessionID"], "")
+    if hint.is_empty() { hint = std.sys.Env.var("AGENT_SMITH_SESSION_ID") ?? "" }
+    if hint.is_empty() { hint = std.sys.Env.var("${std.text.ascii_upper_str(host)}_SESSION_ID") ?? "" }
+    if hint.is_empty() && !start && std.sys.Fs.exists(state)? {
+        let saved = std.sys.Fs.read_text(state)?.trim()
+        if hook_filename_ok(saved) { return saved }
+    }
+    if !start && hint.is_empty() { return "" }
+    session_key(hint)
+}
+
+priv fn hook_elapsed(path: str, now: i64) -> std.json.Value
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let began = if std.sys.Fs.exists(path)? { std.num.parse_i64(std.sys.Fs.read_text(path)?.trim()) ?? now } else { now }
+    std.json.Value.from_i64(if began > 0 && now > began { now - began } else { 0 })
+}
+
+priv fn hook_start(dir: str, identity: CostSession, transcript: str, now: i64)
+    needs { Sql, std.sys.Fs } fails { std.sys.IoError, Error } {
+    let host = identity.host.clone()
+    let sid = identity.sid.clone()
+    let current = std.path.join(dir, ".current_session_$host")
+    let began = std.path.join(dir, ".session_start_ts_$sid")
+    std.sys.write_text(current, sid)?
+    protect(current, 384)?
+    std.sys.write_text(began, "$now")?
+    protect(began, 384)?
+    if !transcript.is_empty() {
+        let path = std.path.join(dir, ".transcript_paths")
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        protect(path, 384)?
+        std.sys.Fs.write_all(fd, "$sid\t$transcript\t$host\n")?
+    }
+}
+
+priv fn hook_vague(prompt: str) -> bool {
+    let text = std.text.ascii_lower_str(prompt.trim())
+    for token in ["/", "```", ".ts", ".py", ".go", ".rs", ".rb", ".js", r"$"] {
+        if text.contains(token) { return false }
+    }
+    let words = text.split_whitespace()
+    if words.len() == 0 || words.len() > 4 { return false }
+    let normalized = if text.ends_with(".") { text[0..text.len()-1].clone() } else { text.clone() }
+    for phrase in ["help","help me","continue","go ahead","proceed","keep going","try again","retry","redo"] {
+        if normalized == phrase { return true }
+    }
+    if words.len() < 2 { return false }
+    for verb in ["fix","update","improve","refactor","rewrite","clean","debug","check","test","review","add","remove","change","edit","run","build","deploy"] {
+        if words[0] == verb { return true }
+    }
+    for phrase in ["do it","undo it","do that","undo that","do this","undo this","delete it","delete this","delete that",
+        "cleanup it","cleanup this","cleanup up","cleanup the code","optimize it","optimize this","optimize the code","optimize this code"] {
+        if normalized == phrase { return true }
+    }
+    let parts = normalized.split_whitespace()
+    if parts.len() == 3 {
+        let results: Vec<str> = ["work","working","faster","better","right"]
+        let objects: Vec<str> = ["it","this","that"]
+        let qualities: Vec<str> = ["better","good","work","cleaner","nicer","faster"]
+        if (parts[0] == "make" || parts[0] == "get") && parts[1] == "it" &&
+            results.contains(parts[2]) { return true }
+        if parts[0] == "make" && objects.contains(parts[1]) &&
+            qualities.contains(parts[2]) { return true }
+    }
+    false
+}
+
+// Codex can serialize the entire response into a JSON string. Gemini uses
+// title-case labels, and OpenCode puts the status under output.metadata.
+priv fn hook_object(payload: std.json.Value, names: Vec<str>) -> std.json.Value {
+    for name in names {
+        if payload.get_view(name) is .Some(value) {
+            if value.is_object() { return value.to_owned() }
+            if value.as_str() is .Some(raw) {
+                let parsed = std.json.Value.parse(raw) ?? std.json.Value.Null
+                if parsed.is_object() { return parsed }
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn hook_input(payload: std.json.Value) -> std.json.Value {
+    hook_object(payload, ["tool_input", "toolInput", "args", "input"])
+}
+
+priv fn hook_command(input: std.json.Value) -> str {
+    let command = hook_field(input, ["command", "cmd"], "")
+    if !command.is_empty() { return command }
+    let .Some(argv) = input.get_view("command") else { return "" }
+    if !argv.is_array() { return "" }
+    let parts: Vec<str> = []
+    for i in 0..argv.len() {
+        let .Some(word) = (argv.at(i) ?? std.json.Value.Null).as_str() else { return "" }
+        parts.push(move word)
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn hook_error(value: std.json.Value) -> str {
+    let .Some(error) = value.get_view("error") else { return "" }
+    error.as_str() ?? live_text(error, "message")
+}
+
+priv fn hook_failure(mut meta: std.json.ObjectBuilder, payload: std.json.Value, host: str) -> bool {
+    let error = hook_error(payload)
+    if host == "codex" || host == "opencode" || host == "gemini" || host == "pi" {
+        let response = hook_object(payload, ["tool_response","toolResponse","output"])
+        let details = response.get("metadata") ?? std.json.Value.Null
+        let fields: Vec<str> = ["exit_code","exitCode","Exit Code"]
+        let status = hook_field(response, fields, hook_field(details, fields, ""))
+        if status.is_empty() { status = hook_field(payload, fields, hook_field(response, ["status"], "")) }
+        let failure = hook_error(response)
+        if failure.is_empty() { failure = hook_error(details) }
+        if failure.is_empty() { failure = error.clone() }
+        let signalled = (payload.get("isError") ?? std.json.Value.Null).as_bool() ?? false
+        let parsed: Option<i64> = try std.num.parse_i64(status)
+        if parsed is .Some(code) {
+            if code == 0 { return false }
+            meta.push("exit_code", std.json.Value.from_i64(code))
+        } else if failure.is_empty() && !signalled && status != "failed" && status != "error" { return false }
+        let stderr = hook_field(response, ["stderr","Stderr"], hook_field(details, ["stderr"], failure))
+        if stderr.is_empty() { stderr = live_text(response, "message") }
+        let stdout = hook_field(response, ["stdout","Stdout","output","Output"], hook_field(details, ["stdout"],""))
+        hook_add(mut meta, "stderr_snippet", stderr, 500)
+        hook_add(mut meta, "stdout_snippet", stdout, 500)
+        error = if !stderr.is_empty() { stderr }
+            else if status.is_empty() { "tool execution failed" }
+            else { "exit $status" }
+    }
+    if error.is_empty() { meta.push("error", .Str("")) }
+    else { hook_add(mut meta, "error", error, 500) }
+    true
+}
+
+priv fn hook_tool(mut meta: std.json.ObjectBuilder, payload: std.json.Value, host: str, kind: str) -> bool {
+    let name = hook_name(payload)
+    let attempt = kind == "tool_attempt"
+    if attempt && name != "Bash" && name != "Write" && name != "Edit" && name != "Agent" { return false }
+    let input = hook_input(payload)
+    let command = hook_command(input)
+    let file = hook_field(input, ["file_path", "filePath", "path", "target_file"], live_text(payload, "filePath"))
+    if !attempt && name == "Bash" {
+        // Match the probe executable, not an argument such as "bun test -t".
+        let trimmed = command.trim()
+        for expected in ["command -v","which ","test -","[ -","git rev-parse","hash ","type "] {
+            if trimmed.starts_with(expected) { return false }
+        }
+    }
+    if kind != "command_failure" {
+        meta.push("tool_name", .Str(name.clone()))
+        hook_add(mut meta, "file_path", file, 300)
+    }
+    hook_add(mut meta, "command", command, 300)
+    hook_ids(mut meta, payload)
+    attempt || hook_failure(mut meta, payload, host)
+}
+
+priv fn hook_line_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || !std.sys.Fs.exists(path)? { return 0 }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { return 0 }
+    let block = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while std.sys.Fs.read_some(fd, mut block)? > 0 {
+        for c in block.view_of() { if c == 10 { count += 1 } }
+        block.clear()
+    }
+    count
+}
+
+priv fn hook_dispatch(dir: str, host: str, kind: str, payload: std.json.Value, test_run: Option<HookRun>)
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let transcript = hook_field(payload, ["transcript_path","transcriptPath"], "")
+    if transcript.contains("\t") || transcript.contains("\r") || transcript.contains("\n") {
+        fail Error { message: "Invalid transcript path" }
+    }
+    let saved = hook_session(dir, host, payload, kind == "session_start")?
+    let sid = if saved.is_empty() { session_key("") } else { saved.clone() }
+    let identity = CostSession { sid: sid.clone(), host: host.clone() }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let meta = std.json.object()
+    let event_type = kind.clone()
+    match kind {
+        "session_start" => {
+            let cwd = hook_field(payload, ["cwd"], std.sys.Env.var("CLAUDE_PROJECT_DIR") ?? std.sys.Env.var("GROK_WORKSPACE_ROOT") ?? std.sys.Env.var("PWD") ?? ".")
+            meta.push("cwd", .Str(cwd))
+            meta.push("project_type", .Str(std.sys.Env.var("PROJECT_TYPE") ?? "unknown"))
+            meta.push("transcript_hash", .Str(if transcript.is_empty() { "" } else { session_key(transcript) }))
+            ensure_layout(dir)?
+            hook_start(dir, identity, transcript, now)?
+        },
+        "session_stop" | "session_end" => {
+            if kind == "session_stop" {
+                let reason = hook_field(payload, ["stop_reason", "stopReason"], std.sys.Env.var("AGENT_SMITH_DEFAULT_STOP_REASON") ?? "completed")
+                meta.push("stop_reason", .Str(reason))
+            } else { meta.push("reason", .Str(hook_field(payload, ["reason"], "unknown"))) }
+            meta.push("duration_seconds", hook_elapsed(std.path.join(dir, ".session_start_ts_$sid"), now)?)
+        },
+        "tool_attempt" | "tool_failure" | "command_failure" => {
+            if !hook_tool(mut meta, payload, host, kind) { return }
+        },
+        "permission_request" | "permission_denied" | "permission_auto_denied" => {
+            meta.push("tool_name", .Str(hook_name(payload)))
+            if kind == "permission_auto_denied" { hook_add(mut meta, "reason", live_text(payload, "reason"), 500) }
+        },
+        "subagent_start" | "subagent_stop" => {
+            let id = hook_field(payload, ["agent_id","agentId"], "unknown")
+            let key = if hook_filename_ok(id) { id.clone() } else { session_key(id) }
+            let path = std.path.join(dir, ".subagent_start_ts_$key")
+            meta.push("agent_id", .Str(id.clone()))
+            meta.push("agent_type", .Str(hook_field(payload, ["agent_type","agentType"], "unknown")))
+            hook_ids(mut meta, payload)
+            if kind == "subagent_start" {
+                ensure_layout(dir)?
+                std.sys.write_text(path, "$now")?
+                protect(path, 384)?
+            } else {
+                meta.push("duration_seconds", hook_elapsed(path, now)?)
+                if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+            }
+        },
+        "stop_failure" => {
+            let reason = hook_field(payload, ["error_type"], "unknown")
+            meta.push("error_type", .Str(reason.clone()))
+            hook_ids(mut meta, payload)
+        },
+        "context_compression" => {
+            meta.push("trigger", .Str(hook_field(payload, ["trigger"], std.sys.Env.var("COMPACT_TRIGGER") ?? "unknown")))
+            meta.push("transcript_lines", std.json.Value.from_u64(hook_line_count(transcript)?))
+            let path = std.path.join(dir, ".cost_cursor_${cost_key(sid, host)}")
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        },
+        "clarifying_question" => {
+            let prompt = live_text(payload, "prompt").trim()
+            hook_add(mut meta, "prompt_snippet", prompt, 100)
+            meta.push("is_vague", .Bool(true))
+        },
+        "test_result" => {
+            let .Some(result) = test_run else { return }
+            let name = if saved.is_empty() { ".test_fail_count" } else { ".test_fail_count_$sid" }
+            let counter = std.path.join(dir, name)
+            if result.passed {
+                if std.sys.Fs.exists(counter)? { std.sys.Fs.remove(counter)? }
+                return
+            }
+            ensure_layout(dir)?
+            let count = if std.sys.Fs.exists(counter)? { std.num.parse_u64(std.sys.Fs.read_text(counter)?.trim()) ?? 0 } else { 0 }
+            count = std.num.min(count, 4294967295) + 1
+            std.sys.write_text(counter, "$count")?
+            protect(counter, 384)?
+            if count < 3 { return }
+            event_type = "test_failure_loop"
+            meta.push("failure_count", std.json.Value.from_u64(count))
+            hook_add(mut meta, "test_command", result.command, 300)
+            hook_add(mut meta, "file_path", result.file, 300)
+        },
+        _ => fail Error { message: "Unsupported hook: $kind" },
+    }
+    let event = Event { ts: now_iso(), tool: host.clone(), session_id: sid.clone(), event_type, metadata: meta.finish() }
+    append_event(dir, event)?
+    if kind == "tool_failure" && hook_name(payload) == "Bash" && !live_text(event.metadata, "command").is_empty() {
+        let command = std.json.object()
+        if hook_tool(mut command, payload, host, "command_failure") {
+            event.metadata = command.finish()
+            event.event_type = "command_failure"
+            append_event(dir, event)?
+        }
+    }
+    if (kind == "session_stop" || kind == "session_end") && !transcript.is_empty() {
+        snapshot_cost(dir, identity, transcript)?
+    }
+}
+
+// Host-visible reminders and post-edit tests must work even when collection
+// is disabled or the metrics directory cannot be read.
+priv fn hook_advice(host: str, kind: str, payload: std.json.Value) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match kind {
+        "clarifying_question" => {
+            if !hook_vague(live_text(payload, "prompt")) { return false }
+            let note = "[System note: The request above is brief and may be ambiguous. Before making changes, ask one short clarifying question to confirm the target file, specific behavior, or desired outcome unless the prior conversation makes intent obvious.]"
+            if host == "gemini" || host == "codex" {
+                let name = if host == "codex" { "\"hookEventName\":\"UserPromptSubmit\"," } else { "" }
+                std.sys.Stdio.write_out("{\"hookSpecificOutput\":{$name\"additionalContext\":${std.json.encode(note)}}}\n")?
+            } else { std.sys.Stdio.write_out("\n$note\n")? }
+        },
+        "stop_failure" => {
+            let reason = hook_field(payload, ["error_type"], "unknown")
+            if reason == "rate_limit" {
+                std.sys.Stdio.write_out("\n[System note: Rate limited — consider switching to a smaller model or waiting before retrying.]\n")?
+            } else if reason == "max_output_tokens" {
+                std.sys.Stdio.write_out("\n[System note: Output truncated — consider breaking the task into smaller steps.]\n")?
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn run_hook(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    if args.len() != 2 && !(args.len() == 4 && args[2] == "--tool") {
+        fail Error { message: "usage: hook EVENT [--tool HOST]" }
+    }
+    let host = if args.len() == 4 { args[3].clone() } else { std.sys.Env.var("AGENT_SMITH_TOOL") ?? "claude" }
+    let kind = if args[1] == "PostToolUse" && host == "codex" { "tool_failure" } else { hook_kind(args[1]) }
+    let setting = std.sys.Env.var("AGENT_METRICS_ENABLED") ?? ""
+    let enabled = setting.is_empty() || setting == "1"
+    if !enabled && kind != "clarifying_question" && kind != "stop_failure" && kind != "test_result" { return 0 }
+    if !hook_filename_ok(host) { fail Error { message: "Invalid host name" } }
+    let payload = std.json.Value.parse_bytes(std.sys.Stdio.read_all_bytes(16777216)?)?
+    if !payload.is_object() { fail Error { message: "Expected a hook payload object" } }
+    if !hook_advice(host, kind, payload)? { return 0 }
+    let test_run: Option<HookRun> = .None
+    if kind == "test_result" {
+        if payload.get_view("passed") is .Some(value) {
+            let .Some(passed) = value.as_bool() else { return 0 }
+            test_run = .Some(HookRun { passed, file: hook_field(payload, ["file_path", "filePath"], ""),
+                command: hook_field(payload, ["test_command", "command"], "") })
+        } else {
+            test_run = hook_run_test(payload)?
+            if test_run.is_none() { return 0 }
+        }
+    }
+    if enabled { hook_dispatch(dir, host, kind, payload, test_run)? }
+    0
+}

@@ -3,6 +3,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+source "$SCRIPT_DIR/lib/runtime.sh"
+agent_smith_select_runtime "$SCRIPT_DIR/.."
+
 # shellcheck source=scripts/lib/agent-tool.sh
 source "${SCRIPT_DIR}/lib/agent-tool.sh"
 
@@ -33,6 +37,13 @@ done
 
 refresh_schema() {
 	local tool="$1"
+	if [[ -n "$SMITH_NATIVE" ]]; then
+		AGENT_SMITH_REPO_ROOT="${AGENT_SMITH_REPO_ROOT:-$SCRIPT_DIR/..}" "$SMITH_NATIVE" refresh-schemas --tool "$tool"
+		if [ "$tool" = "opencode" ]; then
+			printf 'Refreshed models.dev schema: %s\n' "$(agent_smith_models_dev_schema_cache_path)"
+		fi
+		return
+	fi
 	local schema_url schema_path metadata_path schema_dir models_dev_schema_path
 
 	schema_url="$(agent_smith_schema_url "$tool")"
