@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+source "$root/scripts/lib/runtime.sh"
+agent_smith_select_runtime "$root"
+if [[ "${1:-}" == --runtime ]]; then
+	if [[ -n "$SMITH_NATIVE" ]]; then echo blood; else echo typescript; fi
+	exit 0
+fi
+if [[ -n "$SMITH_NATIVE" ]]; then
+	exec "$SMITH_NATIVE" "$@"
+fi
+exec "${APP_BUN:-bun}" "$root/agent-smith-app/src/cli.ts" "$@"

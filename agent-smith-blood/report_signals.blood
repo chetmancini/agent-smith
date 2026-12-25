@@ -1,0 +1,31 @@
+namespace smith
+
+// Fixed SQL literals shared by reports and recommendation evidence.
+// The order is also the presentation order in the improvement prompt.
+priv fn signal_definitions() -> Vec<(str, str)> {
+    [
+        ("failures", "'command_failure','tool_failure','session_error','stop_failure'"),
+        ("clarifications", "'clarifying_question'"),
+        ("permissionDenials", "'permission_denied','permission_auto_denied'"),
+        ("contextCompression", "'context_compression'"),
+        ("testFailureLoops", "'test_failure_loop'"),
+    ]
+}
+
+priv fn signal_keys() -> Vec<str> {
+    let keys: Vec<str> = []
+    for (key, _) in signal_definitions() { keys.push(key.clone()) }
+    keys
+}
+
+priv fn signal_event_types(name: str) -> str {
+    for (key, types) in signal_definitions() {
+        if key == name { return types.clone() }
+    }
+    ""
+}
+
+// The public report JSON predates the singular recommendation signal.
+priv fn signal_health_key(name: str) -> str {
+    if name == "contextCompression" { "contextCompressions" } else { name.clone() }
+}

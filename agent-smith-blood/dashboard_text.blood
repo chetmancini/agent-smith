@@ -1,0 +1,265 @@
+namespace smith
+
+priv fn dashboard_fit(s: str, width: u64) -> str {
+    let clean = report_clean(s)
+    if std.text.str_width(clean) <= width { return clean }
+    if width == 0 { return "" }
+    "${report_prefix(clean, width-1)}…"
+}
+
+priv fn dashboard_pad(text: str, width: u64, right: bool) -> str {
+    let shown = dashboard_fit(text,width)
+    let spaces = std.text.repeat(" ",width - std.num.min(width,std.text.str_width(shown)))
+    if right { "$spaces$shown" } else { "$shown$spaces" }
+}
+
+priv fn dashboard_count(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len()-i)%3 == 0 { out.push(",") }
+        out.push(s[i..i+1])
+    }
+    out
+}
+
+priv fn dashboard_rate(n: u64, total: u64) -> str {
+    if total == 0 { return "—" }
+    let rate = ""
+    std.text.push_f64_trimmed(mut rate,n.to_f64()*100.0/total.to_f64(),1)
+    "$rate%"
+}
+
+priv fn dashboard_section(mut out: str, mut number: u64, size: u64, title: str) {
+    number += 1
+    let label = dashboard_fit(title,size-5)
+    out.push("\n0$number ▌$label ${std.text.repeat("─",size-5-std.text.str_width(label))}\n")
+}
+
+priv fn dashboard_len(doc: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let rows = doc.field(key)?
+    let n: u64 = 0
+    while rows.next_elem()?.is_some() { n += 1 }
+    n
+}
+
+priv fn dashboard_trace(doc: std.json.Cursor, key: str, label: str, size: u64) -> str fails { std.json.Bad } {
+    let rows = doc.field("buckets")?
+    let values: Vec<u64> = []
+    let max: u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        let n = row.u64_or(key,0)?
+        values.push(n)
+        max = std.num.max(max,n)
+    }
+    let peak = dashboard_count(max)
+    let width = size-std.num.min(size-1,17+peak.len())
+    let bars = [".","▁","▂","▃","▄","▅","▆","▇","█"]
+    let trace = ""
+    let start = if values.len() > width { values.len()-width } else { 0 }
+    for i in start..values.len() {
+        let level = if values[i] == 0 { 0 } else { (values[i]*8+max-1)/max }
+        trace.push(bars[level])
+    }
+    "${dashboard_pad(label,11,false)}${dashboard_pad(trace,width,false)} max  $peak\n"
+}
+
+priv fn dashboard_matrix(doc: std.json.Cursor, hosts: Vec<str>, mut out: str, size: u64) fails { std.json.Bad } {
+    out.push("0 None recorded  — Not collected\n† Limited   ? Unknown   * Extra\n")
+    let notes = ""
+    let extra = false
+    let start: u64 = 0
+    while start < hosts.len() {
+        let end = std.num.min(start+(size-20)/10,hosts.len())
+        out.push(dashboard_pad("Events",20,false))
+        for i in start..end { out.push(dashboard_pad(hosts[i],10,true)) }
+        out.push("\n")
+        let metrics = doc.field("coverage")?
+        while metrics.next_elem()? is .Some(metric) {
+            let label = metric.str_or("label","")?
+            out.push(dashboard_pad(label,20,false))
+            for i in start..end {
+                let cells = metric.field("hosts")?
+                while cells.next_elem()? is .Some(cell) {
+                    if cell.str_or("tool","")? != hosts[i] { continue }
+                    let support = cell.str_or("support","")?
+                    let value = if support == "unknown" { "?" } else { "—" }
+                    if cell.opt_u64("count")? is .Some(n) {
+                        let mark = if support == "limited" { "†" } else if support == "supported" { "" } else { "*" }
+                        if mark == "*" && n > 0 { extra = true }
+                        value = "${dashboard_count(n)}$mark"
+                    }
+                    if hosts.len() == 1 {
+                        if cell.opt_str("note")? is .Some(note) { notes.push("${dashboard_fit("† $label · $note",size)}\n") }
+                    }
+                    out.push(dashboard_pad(value,10,true))
+                    break
+                }
+            }
+            out.push("\n")
+        }
+        start = end
+    }
+    if extra { out.push("* Outside default coverage\n") }
+    out.push(notes)
+}
+
+priv fn dashboard_ranks(doc: std.json.Cursor, projects: bool, mut out: str, size: u64) fails { std.json.Bad } {
+    let rows = doc.field(if projects { "projects" } else { "kinds" })?
+    let max: u64 = 1
+    let seen: u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        let label = if projects { row.str_or("name","Unassigned")? } else { row.index(0)?.as_str()? }
+        let n = if projects { row.u64_or("sessions",0)? } else { row.index(1)?.as_u64()? }
+        max = std.num.max(max,n)
+        let bar = std.num.min(32,size-30)
+        let full = (n*bar+max-1)/max
+        out.push(dashboard_pad(dashboard_fit(label,21),22,false))
+        out.push(std.text.repeat("▰",full))
+        out.push(std.text.repeat("·",bar-full))
+        out.push("${dashboard_pad(dashboard_count(n),8,true)}\n")
+        seen += 1
+        if seen == 5 { break }
+    }
+    if seen == 0 { out.push("None recorded\n") }
+}
+
+priv fn dashboard_recent(doc: std.json.Cursor, mut out: str, size: u64) fails { std.json.Bad } {
+    let rows = doc.field("fixes")?
+    let seen: u64 = 0
+    while rows.next_elem()? is .Some(fix) {
+        let state = dashboard_pad(dashboard_fit(fix.str_or("state","")?,12),13,false)
+        let title = "${fix.str_or("project","null")?} · ${fix.str_or("title","")?}"
+        out.push("$state${dashboard_fit(title,size-13)}\n")
+        if fix.opt_field("measurement")? is .Some(m) {
+            let label = m.str_or("label","")?
+            let status = m.str_or("status","")?
+            if status == "unavailable" || status == "unknown" {
+                let reason = if status == "unknown" { "Unknown support" } else { "Not collected by default" }
+                out.push("${dashboard_fit("  $label · $reason",size)}\n")
+            } else {
+                out.push("${dashboard_fit("  $label · ${status.replace("_"," ")}",size)}\n")
+                for (side,prefix) in [("before","Before"),("after","After ")] {
+                    let sample = m.field(side)?
+                    let n = sample.u64_or("affected",0)?
+                    let total = sample.u64_or("sessions",0)?
+                    out.push("${dashboard_fit("  $prefix $n/$total (${dashboard_rate(n,total)})",size)}\n")
+                }
+            }
+        } else if fix.u64_or("files",0)? > 0 { out.push("  No tracked signal\n") }
+        if fix.opt_str("detail")? is .Some(detail) { out.push("${dashboard_fit(detail,size)}\n") }
+        seen += 1
+        if seen == 5 { break }
+    }
+    if seen == 0 { out.push("No loop attempts recorded.\n") }
+}
+
+priv fn dashboard_recorded(doc: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let rows = doc.field("coverage")?
+    while rows.next_elem()? is .Some(metric) {
+        if metric.str_or("key","")? == key {
+            if metric.opt_u64("total")? is .Some(n) { return dashboard_count(n) }
+        }
+    }
+    "—"
+}
+
+priv fn dashboard_text(source: str, size: u64) -> str fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(source)
+    let scope = doc.field("scope")?
+    let labels: Vec<str> = []
+    for key in ["tool","project"] {
+        if scope.opt_str(key)? is .Some(value) { labels.push(move value) }
+    }
+    let end = doc.str_or("end","")?
+    if !end.is_empty() { labels.push("${doc.str_or("from","")?} → $end UTC") }
+    let rule = std.text.repeat("─",size)
+    let out = "Σ  AGENT SMITH  Activity report\n${dashboard_fit(std.text.join(labels,"  ·  "),size)}\n$rule\n"
+    if end.is_empty() {
+        out.push("No activity or fixes in this scope.\nCheck filters or run agent-smith doctor.\n")
+        return out
+    }
+    let sessions = dashboard_len(doc,"sessions")?
+    let fixes = dashboard_len(doc,"fixes")?
+    let affected = doc.u64_or("affected",0)?
+    let available = doc.bool_or("callsAvailable",false)?
+    let calls = if available { dashboard_count(doc.u64_or("calls",0)?) } else { "—" }
+    let issues = "${dashboard_count(affected)} (${dashboard_rate(affected,sessions)})"
+    let resolved = if fixes == 0 { "—" } else { "${doc.u64_or("resolved",0)?} of $fixes" }
+    let stats = [("Sessions",dashboard_count(sessions)),("Tool calls",calls),("With issues",issues),("Fixes resolved",resolved)]
+    if size >= 72 {
+        let headings = ""
+        let values = ""
+        for (label,value) in stats {
+            headings.push(dashboard_pad(label,size/4,false))
+            values.push(dashboard_pad(value,size/4,false))
+        }
+        out.push("${headings.trim_end()}\n${values.trim_end()}\n")
+    } else {
+        for (label,value) in stats { out.push("${dashboard_pad(label,16,false)}$value\n") }
+    }
+    let number: u64 = 0
+    let step = doc.u64_or("step",1)?
+    let frequency = if step == 1 { "daily" } else { "$step-day periods" }
+    dashboard_section(mut out,mut number,size,"Activity  ·  $frequency")
+    out.push(dashboard_trace(doc,"sessions","Sessions",size)?)
+    if available { out.push(dashboard_trace(doc,"calls","Calls",size)?) }
+    out.push(dashboard_trace(doc,"issues","Issues",size)?)
+    dashboard_section(mut out,mut number,size,"Agents")
+    out.push(if size >= 50 { "                  Sessions     Calls    Issues\n" } else { "Sessions / Calls / Issues\n" })
+    let agents = doc.field("agents")?
+    let hosts: Vec<str> = []
+    while agents.next_elem()? is .Some(agent) {
+        let tool = agent.str_or("name","")?
+        let n = agent.u64_or("sessions",0)?
+        let count = if agent.bool_or("callsAvailable",false)? { dashboard_count(agent.u64_or("calls",0)?) } else { "—" }
+        let errors = agent.u64_or("issues",0)?
+        if size >= 50 {
+            out.push(dashboard_pad(tool,16,false))
+            out.push(dashboard_pad(dashboard_count(n),10,true))
+            out.push(dashboard_pad(count,10,true))
+            out.push(dashboard_pad(dashboard_count(errors),10,true))
+            if size >= 64 { out.push("  ${std.text.repeat("▰",((size-48)*n+sessions-1)/sessions)}") }
+            out.push("\n")
+        } else {
+            out.push("${dashboard_fit(tool,15)}  $n / $count / $errors\n")
+        }
+        hosts.push(move tool)
+    }
+    if !hosts.is_empty() {
+        dashboard_section(mut out,mut number,size,"Telemetry coverage")
+        dashboard_matrix(doc,hosts,mut out,size)?
+    }
+    dashboard_section(mut out,mut number,size,"Projects by sessions")
+    dashboard_ranks(doc,true,mut out,size)?
+    dashboard_section(mut out,mut number,size,"Issues  ·  ${dashboard_count(dashboard_len(doc,"issues")?)}")
+    dashboard_ranks(doc,false,mut out,size)?
+    if doc.opt_field("mostAffected")? is .Some(top) {
+        let n = top.u64_or("affected",0)?
+        let total = top.u64_or("sessions",0)?
+        let label = "Most affected · ${top.str_or("name","")?} · $n of $total sessions (${dashboard_rate(n,total)})"
+        out.push("${dashboard_fit(label,size)}\n")
+    }
+    let recent = doc.field("issues")?
+    if recent.next_elem()? is .Some(last) {
+        let item = "Latest · ${last.str_or("tool","")?} / ${last.str_or("project","Unassigned")?} · ${last.str_or("operation","")?}"
+        out.push("${dashboard_fit(item,size)}\n")
+        if last.opt_str("detail")? is .Some(detail) { out.push("${dashboard_fit(detail,size)}\n") }
+    }
+    dashboard_section(mut out,mut number,size,"Recent fixes")
+    dashboard_recent(doc,mut out,size)?
+    let usage = doc.field("usage")?
+    let used = usage.u64_or("sessions",0)?
+    if used > 0 {
+        dashboard_section(mut out,mut number,size,"Recorded usage · $used of $sessions sessions")
+        let cost = ""
+        std.text.push_f64(mut cost,usage.f64_or("cost",0.0)?,2)
+        let input = dashboard_count(usage.u64_or("input",0)?)
+        let output = dashboard_count(usage.u64_or("output",0)?)
+        out.push("${dashboard_fit("$input input tokens · $output output tokens · $$$cost estimated",size)}\n")
+    }
+    let summary = "${dashboard_count(doc.u64_or("events",0)?)} events · ${dashboard_recorded(doc,"subagent_start")?} subagents"
+    summary.push(" · ${dashboard_recorded(doc,"clarifying_question")?} questions · ${dashboard_recorded(doc,"context_compression")?} compactions")
+    out.push("$rule\n${dashboard_fit(summary,size)}\n")
+    out
+}

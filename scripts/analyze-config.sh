@@ -4,6 +4,15 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+source "$SCRIPT_DIR/lib/runtime.sh"
+agent_smith_select_runtime "$SCRIPT_DIR/.."
+
+if [[ -n "$SMITH_NATIVE" ]]; then
+	exec "$SMITH_NATIVE" analyze-config "$@"
+fi
+
 METRICS_DIR="${METRICS_DIR:-${HOME}/.config/agent-smith}"
 DB_FILE="${METRICS_DIR}/rollup.db"
 SESSIONS=50
@@ -14,7 +23,6 @@ PROJECT_FILTER=""
 TOOL_FILTER="${AGENT_SMITH_TOOL:-}"
 
 # Plugin root (script lives in scripts/)
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=scripts/lib/agent-tool.sh
 source "${SCRIPT_DIR}/lib/agent-tool.sh"

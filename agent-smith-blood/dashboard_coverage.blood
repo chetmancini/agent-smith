@@ -1,0 +1,54 @@
+namespace smith
+
+// The offline browser and native reports share the same build-time catalog.
+priv fn dashboard_metrics(db: u64) needs { Sql } fails { Error } {
+    db_write(db, """
+        CREATE TEMP TABLE metrics AS
+          SELECT json_extract(value,'$.key') AS key, json_extract(value,'$.label') AS label,
+            json_extract(value,'$.signal') AS signal, json_extract(value,'$.hosts') AS hosts,
+            CASE json_extract(value,'$.key')
+              WHEN 'command_failure' THEN 'Command failure' WHEN 'tool_failure' THEN 'Tool failure'
+              WHEN 'session_error' THEN 'Session error' WHEN 'stop_failure' THEN 'Stop failure'
+              WHEN 'test_failure_loop' THEN 'Test loop' WHEN 'permission_denied' THEN 'Permission denied'
+              WHEN 'permission_auto_denied' THEN 'Auto-denial' END AS issue
+          FROM json_each(?) AS entries ORDER BY entries.key
+        """, [dashboard_config()])?
+    db_exec(db, "CREATE UNIQUE INDEX metric_key ON metrics(key)")?
+}
+
+// Unsupported metrics are null unless the log contains an actual observation.
+// A host that appears only in fix history has no eligible activity.
+priv fn dashboard_coverage(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE TEMP TABLE hosts AS SELECT tool FROM activity UNION SELECT tool FROM fixes;
+        CREATE TEMP TABLE observations AS
+          SELECT tool,kind,count(*) AS n FROM raw WHERE kind!='usage' GROUP BY tool,kind
+          UNION ALL SELECT tool,'usage',count(*) FROM usage GROUP BY tool;
+        CREATE TEMP TABLE cells AS
+        WITH configured AS (
+          SELECT m.key, json_extract(value,'$.tool') AS tool, json_extract(value,'$.support') AS support,
+            json_extract(value,'$.note') AS note
+          FROM metrics m, json_each(m.hosts)
+        )
+        SELECT h.tool,m.key,m.signal,coalesce(c.support,'unknown') AS support,c.note,
+          coalesce(o.n,CASE WHEN c.support IN ('limited','supported') AND h.tool IN (SELECT tool FROM activity)
+            THEN 0 END) AS n
+        FROM hosts h CROSS JOIN metrics m
+          LEFT JOIN configured c ON c.tool=h.tool AND c.key=m.key
+          LEFT JOIN observations o ON o.tool=h.tool AND o.kind=m.key;
+        CREATE UNIQUE INDEX cell_entry ON cells(key,tool);
+        """)?
+}
+
+priv fn dashboard_capabilities(db: u64, mut out: std.json.Writer, html: bool)
+    needs { Sql } fails { Error, std.json.Bad } {
+    let count = if html { "" } else { ",'count',n" }
+    let total = if html { "" } else { ",'total',(SELECT sum(n) FROM cells WHERE key=m.key)" }
+    dashboard_array(db, mut out, if html { "capabilities" } else { "coverage" }, """
+        SELECT json_patch(json_object('key',m.key,'label',label,'hosts',
+          (SELECT json_group_array(json_patch(json_object('tool',tool,'support',support$count),json_object('note',note)))
+            FROM (SELECT * FROM cells WHERE key=m.key ORDER BY tool))$total),
+            json_object('signal',m.signal)) AS obj
+          FROM metrics m ORDER BY m.rowid
+        """)?
+}

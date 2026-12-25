@@ -1,0 +1,105 @@
+namespace smith
+
+// Keep the dashboard's public identifiers independent of database row ids.
+// Windowing happens after duplicate calls are removed and sessions numbered.
+priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
+    db_exec(db, "BEGIN; CREATE TEMP TABLE scope(tool TEXT,project TEXT,days INTEGER,details INTEGER)")?
+    let detail = if opts.details { "1" } else { "0" }
+    db_write(db, "INSERT INTO scope VALUES (?,?,?,?)", [opts.tool.clone(), opts.project.clone(), "${opts.days}", detail])?
+    dashboard_metrics(db)?
+    db_exec(db, """
+        CREATE TEMP TABLE raw AS
+          SELECT row_number() OVER(ORDER BY e.ts,e.id) AS seq, s.id AS sid, e.project, e.tool,
+            e.ts AS at, e.event_type AS kind, m.signal, m.issue,
+            CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_use_id') END AS call_id,
+            CASE WHEN json_valid(e.metadata) AND json_type(e.metadata,'$.tool_name')='text'
+              THEN nullif(substr(trim(json_extract(e.metadata,'$.tool_name')),1,80),'') END AS operation,
+            CASE WHEN c.details AND json_valid(e.metadata) THEN coalesce(json_extract(e.metadata,'$.error'),
+              json_extract(e.metadata,'$.stderr_snippet'),e.snippet) END AS detail
+          FROM events e JOIN sessions s USING(tool,session_id)
+          LEFT JOIN metrics m ON m.key=e.event_type, scope c
+          WHERE (c.tool='' OR c.tool=e.tool) AND (c.project='' OR c.project=e.project)
+            AND e.event_type NOT IN ('demo_note','analysis_run');
+        CREATE INDEX raw_session ON raw(sid, project, seq);
+        CREATE TEMP TABLE ids AS
+          SELECT sid, min(seq) AS first, row_number() OVER (ORDER BY min(seq)) AS id FROM raw GROUP BY sid;
+        CREATE UNIQUE INDEX ids_sid ON ids(sid);
+        UPDATE raw SET issue=NULL WHERE seq IN (
+          SELECT seq FROM (SELECT seq, row_number() OVER(PARTITION BY sid,project,call_id ORDER BY seq) AS occurrence
+            FROM raw WHERE kind IN ('command_failure','tool_failure') AND call_id IS NOT NULL AND call_id!='' AND call_id!=0)
+          WHERE occurrence>1);
+        CREATE TEMP TABLE fixes(id INTEGER PRIMARY KEY, tool TEXT, project TEXT, at TEXT, signal TEXT,
+          title TEXT, state TEXT, files INTEGER, detail TEXT);
+        """)?
+}
+
+priv fn dashboard_fixes(db: u64) needs { Sql } fails { Error } {
+    let table = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
+    if !db_exists(db, table, ["recommendation_attempts"])? { return }
+    let signals = db_exists(db, table, ["recommendation_signals"])?
+    let fields = if signals { "signal, coalesce(project,repo_root)" } else { "NULL AS signal, repo_root" }
+    let join = if signals { "LEFT JOIN recommendation_signals ON attempt_id=a.id" } else { "" }
+    db_exec(db, """
+        CREATE TEMP VIEW attempts AS
+          SELECT a.id,a.tool,$fields AS root,a.recorded_at AS at,a.title,a.state,
+            CASE WHEN json_valid(changed_files_json) THEN json_array_length(changed_files_json) ELSE 0 END AS files,
+            CASE WHEN (SELECT details FROM scope) THEN substr(coalesce(evaluation_summary,apply_summary),1,320) END AS detail
+          FROM recommendation_attempts a $join
+          WHERE (SELECT tool FROM scope) IN ('',a.tool);
+        CREATE TEMP TABLE roots(root TEXT PRIMARY KEY, project TEXT);
+        """)?
+    // Only distinct paths need to cross the SQL boundary. Use the same POSIX
+    // and Windows normalization as event ingestion, including for older stores.
+    let paths = db_prepare(db, "SELECT DISTINCT root FROM attempts")?
+    defer Sql.finish(paths)
+    let insert = db_prepare(db, "INSERT INTO roots VALUES (?,nullif(?,''))")?
+    defer Sql.finish(insert)
+    while db_next(db, paths)? {
+        let root = db_column(paths, 0)
+        db_bind(db, insert, 1, root)?
+        db_bind(db, insert, 2, project_name(root))?
+        db_run(db, insert)?
+    }
+    db_exec(db, """
+        INSERT INTO fixes(id,tool,project,at,signal,title,state,files,detail)
+          SELECT id,tool,project,at,signal,title,state,files,detail FROM attempts JOIN roots USING(root)
+          WHERE (SELECT project FROM scope) IN ('',project);
+        """)?
+}
+
+priv fn dashboard_activity(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE TEMP TABLE period AS
+          WITH dates(day) AS (SELECT substr(at,1,10) FROM raw UNION ALL SELECT substr(at,1,10) FROM fixes),
+          bounds AS (SELECT coalesce(max(day),'') AS last,
+            coalesce(CASE WHEN (SELECT days FROM scope)>0 THEN date(max(day), (SELECT 1-days FROM scope)||' days')
+              ELSE min(day) END,'') AS first FROM dates),
+          size AS (SELECT *,coalesce(cast(julianday(last)-julianday(first) AS INTEGER)+1,0) AS span FROM bounds)
+          SELECT *,CASE WHEN span<=62 THEN 1 WHEN span<=365 THEN 7 ELSE (span+51)/52 END AS step FROM size;
+        DELETE FROM fixes WHERE at<(SELECT first FROM period);
+        CREATE TEMP TABLE clipped AS SELECT DISTINCT sid,project FROM raw WHERE at<(SELECT first FROM period);
+        CREATE INDEX clipped_key ON clipped(sid,project);
+        DELETE FROM raw WHERE at<(SELECT first FROM period);
+        CREATE TEMP TABLE activity AS
+          SELECT min(r.seq) AS seq,r.sid,i.id,r.tool,r.project,min(r.at) AS firstAt,max(r.at) AS at,
+          count(*) AS events,sum(kind='tool_attempt') AS calls,count(issue) AS issues,
+          sum(kind='subagent_start') AS subagents,sum(kind='clarifying_question') AS clarifications,
+          sum(kind='context_compression') AS compressions, i.first=min(r.seq) AS initial,
+          EXISTS(SELECT 1 FROM clipped c WHERE c.sid=r.sid AND c.project IS r.project) AS clipped
+          FROM raw r JOIN ids i USING(sid)
+          GROUP BY r.sid,r.project,substr(r.at,1,10) ORDER BY seq;
+        CREATE UNIQUE INDEX day_key ON activity(sid, project, substr(at,1,10));
+        CREATE TEMP TABLE labels AS
+          SELECT a.seq,r.tool,r.kind,coalesce(r.operation,'Unknown tool') AS operation,r.signal,r.seq AS pos
+          FROM raw r JOIN activity a ON a.sid=r.sid AND a.project IS r.project
+            AND substr(a.at,1,10)=substr(r.at,1,10);
+        CREATE INDEX label_seq ON labels(seq,pos);
+        CREATE TEMP TABLE usage AS
+          SELECT a.seq,s.tool,coalesce(input_tokens,0) AS input,coalesce(output_tokens,0) AS output,
+            coalesce(estimated_cost_usd,0) AS cost
+          FROM sessions s JOIN activity a ON a.sid=s.id WHERE a.initial
+            AND (assistant_turns>0 OR input_tokens>0 OR output_tokens>0 OR estimated_cost_usd>0)
+            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.tool=s.tool AND e.session_id=s.session_id AND e.project IS NOT s.project);
+        CREATE UNIQUE INDEX usage_seq ON usage(seq);
+        """)?
+}

@@ -7,7 +7,7 @@ set -euo pipefail
 _script="${BASH_SOURCE[0]}"
 [ -L "$_script" ] && _script="$(readlink "$_script")"
 SCRIPT_DIR="$(cd "$(dirname "$_script")" && pwd)"
-source "${SCRIPT_DIR}/lib/metrics.sh"
+source "${SCRIPT_DIR}/lib/dispatch.sh" compact
 
 input=$(cat)
 transcript_path=$(echo "$input" | jq -r '.transcript_path // ""')

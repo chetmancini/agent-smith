@@ -4,6 +4,7 @@ import { relative, resolve } from "node:path";
 
 import { ensureMetricsLayout, hardenPrivateFile, type AgentSmithPaths } from "./paths";
 import type { ImprovementRecommendation } from "./recommendations";
+import { storageSql } from "./storage-sql";
 
 export type RecommendationHistoryState =
   | "seen"
@@ -80,80 +81,7 @@ export function openHistoryDatabase(paths: AgentSmithPaths): Database {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA busy_timeout = 5000;");
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS recommendation_history (
-      repo_root TEXT NOT NULL,
-      tool TEXT NOT NULL,
-      fingerprint TEXT NOT NULL,
-      recommendation_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      priority TEXT NOT NULL,
-      category TEXT NOT NULL,
-      target_files_json TEXT NOT NULL,
-      action_count INTEGER NOT NULL DEFAULT 0,
-      first_seen_at TEXT NOT NULL,
-      last_seen_at TEXT NOT NULL,
-      last_seen_run_id TEXT,
-      last_state TEXT NOT NULL DEFAULT 'seen',
-      last_summary TEXT,
-      total_attempts INTEGER NOT NULL DEFAULT 0,
-      resolved_count INTEGER NOT NULL DEFAULT 0,
-      blocked_count INTEGER NOT NULL DEFAULT 0,
-      stalled_count INTEGER NOT NULL DEFAULT 0,
-      regression_count INTEGER NOT NULL DEFAULT 0,
-      last_attempted_at TEXT,
-      last_resolved_at TEXT,
-      PRIMARY KEY (repo_root, tool, fingerprint)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_recommendation_history_scope
-      ON recommendation_history(repo_root, tool, last_seen_at DESC);
-
-    CREATE TABLE IF NOT EXISTS recommendation_attempts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      repo_root TEXT NOT NULL,
-      tool TEXT NOT NULL,
-      fingerprint TEXT NOT NULL,
-      run_id TEXT NOT NULL,
-      iteration_index INTEGER NOT NULL,
-      recorded_at TEXT NOT NULL,
-      state TEXT NOT NULL,
-      recommendation_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      apply_summary TEXT NOT NULL,
-      evaluation_summary TEXT,
-      changed_files_json TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_queue (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      repo_root TEXT NOT NULL,
-      tool TEXT NOT NULL,
-      project TEXT NOT NULL,
-      recommendation_id TEXT NOT NULL,
-      proposal TEXT NOT NULL,
-      targets TEXT,
-      created_at TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      superseded INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_review_scope ON review_queue(repo_root, tool, project, recommendation_id);
-
-    CREATE TABLE IF NOT EXISTS review_claims (
-      review_id INTEGER PRIMARY KEY REFERENCES review_queue(id),
-      hostname TEXT NOT NULL,
-      pid INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS recommendation_signals (
-      attempt_id INTEGER PRIMARY KEY REFERENCES recommendation_attempts(id),
-      signal TEXT NOT NULL,
-      project TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_recommendation_attempts_scope
-      ON recommendation_attempts(repo_root, tool, fingerprint, recorded_at DESC);
-  `);
+  db.exec(storageSql.schema_history);
 
   hardenPrivateFile(paths.dbFile);
   return db;
@@ -426,6 +354,25 @@ export function loadRecommendationHistory(
       if (row.last_state === "blocked" || row.last_state === "stalled") {
         blockedFingerprints.add(row.fingerprint);
       }
+    }
+
+    // Selection loads all rows after syncSeenRecommendations. Different Unicode
+    // collation in Blood and Bun can give a multi-action proposal a second key.
+    // A runtime switch must never retry blocked work on the same targets.
+    if (input.limit === null) {
+      const aliases = db
+        .query(`
+        SELECT DISTINCT h.fingerprint FROM recommendation_history h
+        JOIN recommendation_history old ON old.repo_root=h.repo_root AND old.tool=h.tool
+          AND old.category=h.category AND old.action_count=h.action_count
+          AND lower(trim(old.recommendation_id))=lower(trim(h.recommendation_id))
+          AND old.target_files_json=h.target_files_json AND old.fingerprint<>h.fingerprint
+        WHERE h.repo_root=? AND h.tool=? AND h.action_count>1
+          AND length(CAST(h.target_files_json AS blob))<>length(h.target_files_json)
+          AND old.last_state IN ('blocked','stalled')
+      `)
+        .all(input.repoRoot, input.tool) as { fingerprint: string }[];
+      for (const alias of aliases) blockedFingerprints.add(alias.fingerprint);
     }
 
     return {

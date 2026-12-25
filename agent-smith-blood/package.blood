@@ -1,0 +1,10 @@
+Package {
+    name: "smith"
+    entry: "smith.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["smith_*"]
+        common: Link { c_sources: ["sqlite.c"], libs: ["sqlite3"] }
+    }
+    deps: [Dep { name: "toml", source: .Blood }]
+}

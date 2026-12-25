@@ -1,0 +1,355 @@
+namespace smith
+
+// Keep the session limit and host boundary identical for every section, even if
+// session IDs overlap. All compatibility tables are private to this connection.
+priv fn analysis_select(db: u64, o: AnalysisOptions) needs { Sql } fails { Error } {
+    let extra = ""
+    for k in ["cwd", "end_reason", "auto_denial_count", "input_tokens", "output_tokens",
+              "cache_read_tokens", "cache_create_tokens", "estimated_cost_usd"] {
+        if !has_column(db, "sessions", k)? {
+            let fallback = if k == "cwd" || k == "end_reason" { "NULL" } else { "0" }
+            extra.push(", $fallback AS $k")
+        }
+    }
+    db_write(db, """
+        CREATE TEMP TABLE analysis_sessions AS
+        SELECT *, CASE WHEN cwd IS NULL OR RTRIM(cwd, '/') = '' THEN NULL
+            ELSE REPLACE(RTRIM(cwd, '/'), RTRIM(RTRIM(cwd, '/'), REPLACE(RTRIM(cwd, '/'), '/', '')), '')
+            END AS analysis_project
+        FROM (SELECT *$extra FROM sessions)
+        WHERE started_at IS NOT NULL AND (?1='' OR tool=?1)
+          AND (?2='' OR analysis_project=?2)
+        ORDER BY started_at DESC LIMIT ?3
+        """, [o.tool.clone(), o.project.clone(), "${o.sessions}"])?
+    db_exec(db, """
+        CREATE UNIQUE INDEX analysis_keys ON analysis_sessions(tool,session_id);
+        CREATE TEMP VIEW analysis_events AS
+        SELECT ts, tool, session_id, event_type, metadata,
+            json_extract(metadata, '$.tool_name') AS tool_name,
+            json_extract(metadata, '$.error') AS error,
+            json_extract(metadata, '$.command') AS command,
+            json_extract(metadata, '$.exit_code') AS exit_code,
+            json_extract(metadata, '$.stdout_snippet') AS stdout_snippet,
+            json_extract(metadata, '$.file_path') AS file_path,
+            json_extract(metadata, '$.failure_count') AS failure_count,
+            json_extract(metadata, '$.test_command') AS test_command,
+            json_extract(metadata, '$.trigger') AS trigger,
+            json_extract(metadata, '$.transcript_lines') AS transcript_lines,
+            json_extract(metadata, '$.error_type') AS error_type,
+            json_extract(metadata, '$.agent_type') AS agent_type,
+            json_extract(metadata, '$.duration_seconds') AS duration_seconds,
+            COALESCE(json_extract(metadata, '$.stderr_snippet'), json_extract(metadata, '$.error'), '') AS stderr_or_error
+        FROM events WHERE json_valid(metadata) AND (tool, session_id) IN (SELECT tool, session_id FROM analysis_sessions);
+        """)?
+}
+
+priv fn analysis_table(db: u64, sql: str) -> str needs { Sql } fails { Error } {
+    let stmt = db_prepare(db, sql)?
+    defer Sql.finish(stmt)
+    let columns = Sql.columns(stmt).to_u64()
+    let widths: Vec<u64> = []
+    let cells: Vec<str> = []
+    for i in 0..columns {
+        let k = db_column_name(stmt, i.to_i32())
+        widths.push(k.len())
+        cells.push(move k)
+    }
+    while db_next(db, stmt)? {
+        for i in 0..columns {
+            let value = db_column(stmt, i.to_i32())
+            // Bound padding, not the contents of long command or stderr fields.
+            widths[i] = std.num.max(widths[i], std.num.min(64, std.text.str_width(value)))
+            cells.push(move value)
+        }
+    }
+    if cells.len() == columns { return "(no data)" }
+    let text = ""
+    for i in 0..cells.len() {
+        let col = i % columns
+        if i == columns {
+            let rule: Vec<str> = []
+            for width in widths { rule.push(std.text.repeat("-", width)) }
+            text.push("\n${std.text.join(rule, "  ")}")
+        }
+        if i != 0 { text.push(if col == 0 { "\n" } else { "  " }) }
+        if col + 1 == columns { text.push(cells[i]) }
+        else { text.push(report_pad(cells[i], widths[col])) }
+    }
+    text
+}
+
+priv fn analysis_notes(tool: str) -> str {
+    match tool {
+        "claude" => "Claude currently emits all report sections below.",
+        "codex" => "API Errors and Tool Success Rates are not collected for Codex. Session and subagent lifecycle, compaction, vague prompts and Bash failures are available.",
+        "opencode" => "API Errors, Tool Success Rates and Subagent sections are not collected for OpenCode. OpenCode-specific session errors, permission grants and file edits are summarized when present.",
+        "pi" => "Pi records session lifecycle, vague prompts, context compression and Bash/Edit/Write telemetry. Permission prompts, session errors and subagent signals are unavailable.",
+        "grok" => "Grok records native hook events, including subagent activity and compaction.",
+        "gemini" => "Gemini CLI reports hook events including subagent activity.",
+        _ => "This report may mix agents with different telemetry surfaces. Compare sections with that capability drift in mind."
+    }
+}
+
+priv fn analysis_section(title: str, body: str) -> str {
+    "$title\n$body"
+}
+
+priv fn analysis_metrics(db: u64, o: AnalysisOptions) -> str needs { Sql } fails { Error } {
+    analysis_select(db, o)?
+    let prefix = if o.llm { "###" } else { "##" }
+    let out: Vec<str> = []
+    out.push(analysis_section("$prefix Overview by Tool", analysis_table(db, """
+        SELECT
+            tool,
+            COUNT(DISTINCT session_id) as sessions,
+            SUM(event_count) as total_events,
+            SUM(failure_count) as failures,
+            SUM(test_loop_count) as test_loops,
+            SUM(clarification_count) as clarifications,
+            SUM(denial_count) as denials,
+            SUM(auto_denial_count) as auto_denials
+        FROM analysis_sessions
+        GROUP BY tool
+        ORDER BY sessions DESC;
+        """)?))
+    out.push(analysis_section("$prefix Capability Notes", analysis_notes(o.tool)))
+    out.push(analysis_section("$prefix Breakdown by Project", analysis_table(db, """
+        SELECT
+            analysis_project AS project,
+            COUNT(DISTINCT session_id) as sessions,
+            SUM(event_count) as total_events,
+            SUM(failure_count) as failures,
+            SUM(test_loop_count) as test_loops,
+            SUM(clarification_count) as clarifications,
+            SUM(denial_count) as denials,
+            ROUND(AVG(duration_seconds), 0) as avg_duration_s
+        FROM analysis_sessions
+        WHERE analysis_project IS NOT NULL
+        GROUP BY analysis_project
+        ORDER BY sessions DESC
+        LIMIT 20;
+        """)?))
+    out.push(analysis_section("$prefix Tool Failure Rates", analysis_table(db, """
+        SELECT
+            tool_name,
+            COUNT(*) as total_failures,
+            COUNT(DISTINCT session_id) as sessions_affected
+        FROM analysis_events
+        WHERE event_type = 'tool_failure'
+        GROUP BY tool_name
+        ORDER BY total_failures DESC
+        LIMIT 15;
+        """)?))
+    out.push(analysis_section("$prefix Recent Failure Examples", analysis_table(db, """
+        SELECT
+            ts,
+            session_id,
+            tool_name,
+            COALESCE(command, '') as command,
+            COALESCE(exit_code, '') as exit_code,
+            COALESCE(file_path, '') as file_path,
+            stderr_or_error,
+            COALESCE(stdout_snippet, '') as stdout_snippet
+        FROM analysis_events
+        WHERE event_type = 'tool_failure'
+        ORDER BY ts DESC
+        LIMIT 12;
+        """)?))
+    out.push(analysis_section("$prefix Permission Denials", analysis_table(db, """
+        SELECT
+            tool_name,
+            COUNT(*) as denial_count,
+            COUNT(DISTINCT session_id) as sessions_affected
+        FROM analysis_events
+        WHERE event_type = 'permission_denied'
+        GROUP BY tool_name
+        ORDER BY denial_count DESC;
+        """)?))
+    out.push(analysis_section("$prefix Auto-Mode Permission Denials", analysis_table(db, """
+        SELECT
+            json_extract(metadata, '$.tool_name') as tool_name,
+            json_extract(metadata, '$.reason') as reason,
+            COUNT(*) as denial_count,
+            COUNT(DISTINCT session_id) as sessions_affected
+        FROM analysis_events
+        WHERE event_type = 'permission_auto_denied'
+        GROUP BY tool_name, reason
+        ORDER BY denial_count DESC;
+        """)?))
+    out.push(analysis_section("$prefix Permission Grants", analysis_table(db, """
+        SELECT
+            tool_name,
+            COUNT(*) as grant_count,
+            COUNT(DISTINCT session_id) as sessions_affected
+        FROM analysis_events
+        WHERE event_type = 'permission_granted'
+        GROUP BY tool_name
+        ORDER BY grant_count DESC;
+        """)?))
+    out.push(analysis_section("$prefix Test Failure Loops", analysis_table(db, """
+        SELECT
+            session_id,
+            COUNT(*) as loop_events,
+            MAX(failure_count) as max_failures,
+            test_command
+        FROM analysis_events
+        WHERE event_type = 'test_failure_loop'
+        GROUP BY session_id
+        ORDER BY max_failures DESC
+        LIMIT 10;
+        """)?))
+    out.push(analysis_section("$prefix Clarifying Questions", analysis_table(db, """
+        SELECT
+            COUNT(*) as total_clarifications,
+            COUNT(DISTINCT session_id) as sessions_with_clarification,
+            (SELECT COUNT(*) FROM analysis_sessions) as total_sessions
+        FROM analysis_events
+        WHERE event_type = 'clarifying_question';
+        """)?))
+    out.push(analysis_section("$prefix Session Outcomes", analysis_table(db, """
+        SELECT
+            COALESCE(end_reason, stop_reason) as reason,
+            COUNT(*) as count,
+            ROUND(AVG(duration_seconds), 0) as avg_duration_s,
+            ROUND(MAX(duration_seconds), 0) as max_duration_s
+        FROM analysis_sessions
+        WHERE reason IS NOT NULL
+        GROUP BY reason
+        ORDER BY count DESC;
+        """)?))
+    out.push(analysis_section("$prefix Session Errors", analysis_table(db, """
+        SELECT
+            error,
+            COUNT(*) as total_errors,
+            COUNT(DISTINCT session_id) as sessions_affected
+        FROM analysis_events
+        WHERE event_type = 'session_error'
+        GROUP BY error
+        ORDER BY total_errors DESC;
+        """)?))
+    out.push(analysis_section("$prefix Session Costs", analysis_table(db, """
+        SELECT
+            COUNT(*) as total_sessions,
+            ROUND(SUM(estimated_cost_usd), 4) as total_cost_usd,
+            ROUND(AVG(estimated_cost_usd), 4) as avg_cost_usd,
+            ROUND(MAX(estimated_cost_usd), 4) as max_cost_usd,
+            ROUND(SUM(input_tokens + output_tokens + cache_read_tokens + cache_create_tokens), 0) as total_tokens
+        FROM analysis_sessions
+        WHERE estimated_cost_usd > 0;
+        """)?))
+    out.push(analysis_section("$prefix Context Compressions", analysis_table(db, """
+        SELECT
+            COUNT(*) as total_compressions,
+            COUNT(DISTINCT session_id) as sessions_with_compression,
+            SUM(CASE WHEN trigger = 'auto' THEN 1 ELSE 0 END) as auto_count,
+            SUM(CASE WHEN trigger = 'manual' THEN 1 ELSE 0 END) as manual_count,
+            ROUND(AVG(transcript_lines), 0) as avg_transcript_lines
+        FROM analysis_events
+        WHERE event_type = 'context_compression';
+        """)?))
+    out.push(analysis_section("$prefix File Edit Activity", analysis_table(db, """
+        SELECT
+            file_path,
+            COUNT(*) as edit_events,
+            COUNT(DISTINCT session_id) as sessions_affected,
+            SUM(COALESCE(CAST(json_extract(metadata, '$.lines_changed') AS INTEGER), 0)) as total_lines_changed
+        FROM analysis_events
+        WHERE event_type = 'file_edited'
+        GROUP BY file_path
+        ORDER BY edit_events DESC, total_lines_changed DESC
+        LIMIT 15;
+        """)?))
+    out.push(analysis_section("$prefix API Errors", if !o.tool.is_empty() && o.tool != "claude" {
+        "Not collected for ${host_label(o.tool)} with the current Agent Smith integration."
+    } else {
+        analysis_table(db, """
+            SELECT
+                error_type,
+                COUNT(*) as total,
+                COUNT(DISTINCT session_id) as sessions_affected
+            FROM analysis_events
+            WHERE event_type = 'stop_failure'
+            GROUP BY error_type
+            ORDER BY total DESC;
+            """)?
+    }))
+    out.push(analysis_section("$prefix Tool Success Rates", if !o.tool.is_empty() && o.tool != "claude" {
+        "Not collected for ${host_label(o.tool)} with the current Agent Smith integration."
+    } else {
+        analysis_table(db, """
+            SELECT
+                a.tool_name,
+                a.attempts,
+                COALESCE(f.failures, 0) as failures,
+                ROUND(100.0 * COALESCE(f.failures, 0) / a.attempts, 1) as failure_rate_pct
+            FROM (
+                SELECT
+                    tool_name,
+                    COUNT(*) as attempts
+                FROM analysis_events
+                WHERE event_type = 'tool_attempt'
+                GROUP BY tool_name
+            ) a
+            LEFT JOIN (
+                SELECT
+                    tool_name,
+                    COUNT(*) as failures
+                FROM analysis_events
+                WHERE event_type = 'tool_failure'
+                GROUP BY tool_name
+            ) f ON a.tool_name = f.tool_name
+            ORDER BY a.attempts DESC;
+            """)?
+    }))
+    out.push(analysis_section("$prefix Subagent Usage", if o.tool == "opencode" || o.tool == "pi" {
+        "Not collected for ${host_label(o.tool)} with the current Agent Smith integration."
+    } else {
+        analysis_table(db, """
+            SELECT
+                agent_type,
+                COUNT(*) as spawns,
+                COUNT(DISTINCT session_id) as sessions
+            FROM analysis_events
+            WHERE event_type = 'subagent_start'
+            GROUP BY agent_type
+            ORDER BY spawns DESC;
+            """)?
+    }))
+    out.push(analysis_section("$prefix Subagent Durations", if o.tool == "opencode" || o.tool == "pi" {
+        "Not collected for ${host_label(o.tool)} with the current Agent Smith integration."
+    } else {
+        analysis_table(db, """
+            SELECT
+                agent_type,
+                COUNT(*) as completed,
+                ROUND(AVG(duration_seconds), 1) as avg_duration_s,
+                ROUND(MAX(duration_seconds), 0) as max_duration_s
+            FROM analysis_events
+            WHERE event_type = 'subagent_stop'
+            GROUP BY agent_type
+            ORDER BY completed DESC;
+            """)?
+    }))
+    std.text.join(out, "\n\n")
+}
+
+test "analysis scopes duplicate session IDs by host and binds project names" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        initialize_schema(db)?
+        db_exec(db, """
+            INSERT INTO sessions(tool,session_id,started_at,cwd) VALUES
+              ('codex','same','2026-03-01','/tmp/app''s/'),
+              ('claude','same','2026-03-02','/tmp/app''s'),
+              ('codex','other','2026-03-03','/tmp/different');
+            INSERT INTO events(ts,tool,session_id,event_type,metadata) VALUES
+              ('2026-03-01','codex','same','tool_failure',json_object('command','selected')),
+              ('2026-03-02','claude','same','tool_failure',json_object('command','excluded host')),
+              ('2026-03-03','codex','other','tool_failure',json_object('command','excluded project'));
+            """)?
+        let report = analysis_metrics(db, AnalysisOptions { tool: "codex", project: "app's", sessions: 1 })?
+        assert report.contains("selected")
+        assert !report.contains("excluded")
+    }
+}

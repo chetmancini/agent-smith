@@ -4,6 +4,11 @@ setup() {
 	load '../setup_suite'
 	export TEST_TMPDIR
 	TEST_TMPDIR="$(mktemp -d)"
+	# Only tests with an explicit schema fixture should attempt a download.
+	mkdir -p "$TEST_TMPDIR/offline"
+	printf '#!/bin/bash\necho "unexpected schema download" >&2\nexit 1\n' >"$TEST_TMPDIR/offline/curl"
+	chmod 700 "$TEST_TMPDIR/offline/curl"
+	export PATH="$TEST_TMPDIR/offline:$PATH"
 }
 
 teardown() {
@@ -19,7 +24,7 @@ create_fake_curl() {
 #!/bin/bash
 set -euo pipefail
 url=""
-output=""
+output=/dev/stdout
 while [ \$# -gt 0 ]; do
   case "\$1" in
     -o)
@@ -51,7 +56,7 @@ EOF
 #!/bin/bash
 set -euo pipefail
 url=""
-output=""
+output=/dev/stdout
 while [ $# -gt 0 ]; do
   case "$1" in
     -o)
@@ -196,7 +201,7 @@ EOF
 #!/bin/bash
 set -euo pipefail
 url=""
-output=""
+output=/dev/stdout
 while [ $# -gt 0 ]; do
   case "$1" in
     -o)
@@ -378,7 +383,7 @@ EOF
 #!/bin/bash
 set -euo pipefail
 url=""
-output=""
+output=/dev/stdout
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-o)
@@ -486,7 +491,7 @@ EOF
 }
 EOF
 
-	run env HOME="$home_dir" PATH="$PATH" bash -lc "cd '$project_dir' && bash '$PROJECT_ROOT/scripts/validate-agent-config.sh'"
+	run env HOME="$home_dir" PATH="$PATH" bash -c "cd '$project_dir' && bash '$PROJECT_ROOT/scripts/validate-agent-config.sh'"
 
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"Tool: Claude Code"* ]]
@@ -515,7 +520,7 @@ EOF
 }
 EOF
 
-	run env HOME="$home_dir" PATH="$PATH" bash -lc "cd '$project_dir' && bash '$PROJECT_ROOT/scripts/validate-agent-config.sh' --tool gemini"
+	run env HOME="$home_dir" PATH="$PATH" bash -c "cd '$project_dir' && bash '$PROJECT_ROOT/scripts/validate-agent-config.sh' --tool gemini"
 
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"Tool: Gemini CLI"* ]]
@@ -550,7 +555,7 @@ exit 0
 EOF
 	chmod 700 "$fakebin/ajv"
 
-	run env HOME="$home_dir" PATH="$fakebin:$PATH" TMPDIR="$TEST_TMPDIR" bash -lc "cd '$project_dir' && bash '$PROJECT_ROOT/scripts/validate-agent-config.sh' --tool gemini"
+	run env HOME="$home_dir" PATH="$fakebin:$PATH" TMPDIR="$TEST_TMPDIR" bash -c "cd '$project_dir' && bash '$PROJECT_ROOT/scripts/validate-agent-config.sh' --tool gemini"
 
 	[ "$status" -eq 0 ]
 	grep -F -- "--spec=draft2020" "$TEST_TMPDIR/agent-smith-ajv-args.txt"

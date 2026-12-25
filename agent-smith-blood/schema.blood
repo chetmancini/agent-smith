@@ -1,0 +1,285 @@
+namespace smith
+
+@derive(std.Json)
+priv struct HostValidation {
+    configPath: str,
+    parseMode: str,
+    parseStatus: str = "valid",
+    parseError: Option<str> = .None,
+    schemaCheckStatus: str = "skipped",
+    schemaCheckMode: str = "fallback",
+    schemaCheckDetails: Vec<str> = [],
+    unknownTopLevelKeys: Vec<str> = [],
+    deprecatedTopLevelKeys: Vec<str> = [],
+    availableTopLevelKeys: Vec<str> = [],
+    currentTopLevelKeys: Vec<str> = [],
+}
+
+test "validation status" {
+    let val = HostValidation { configPath: "path", parseMode: "toml" }
+    assert std.json.encode(val).contains("parseError")
+}
+
+priv fn schema_path(host: HostDefinition) -> str needs { std.sys.Env } fails { Error } {
+    "${host_home()?}/.config/agent-smith/schemas/${host.schema}.schema.json"
+}
+
+pub fn host_schema_path(tool: str) -> str needs { std.sys.Env } fails { Error } {
+    schema_path(host_definition(tool)?)?
+}
+
+priv fn schema_download(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--max-time", "30", "--max-filesize", "16777216", url.clone()]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail Error { message: "failed to fetch $url: ${result.stderr.trim()}" } }
+    let _ = host_parse(result.stdout, false)?
+    result.stdout
+}
+
+@derive(std.Json)
+priv struct HostCache {
+    tool: str,
+    toolLabel: str,
+    schemaPath: str,
+    metadataPath: str,
+    metadata: std.json.Value,
+}
+
+priv fn schema_cache(tool: str, refresh: bool, full_refresh: bool, configs: Vec<str>) -> HostCache
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let host = host_definition(tool)?
+    let file = "${host.schema}.schema.json"
+    let url = if host.remote.is_empty() { "bundled://schemas/$file" } else { host.remote.clone() }
+    let path = schema_path(host)?
+    let dir = std.path.parent(path) ?? "."
+    let meta = "$dir/${host.schema}.schema.metadata.json"
+    let reference = "$dir/models-dev-model.schema.json"
+    // Only full refreshes and AJV validation need OpenCode's external reference.
+    let models_needed = tool == "opencode" && (full_refresh || (!configs.is_empty() && std.sys.which("ajv", .BinaryOnly).is_some()))
+    if refresh || !host_exists(path) || (models_needed && !host_exists(reference)) {
+        let body = if host.remote.is_empty() {
+            let raw = std.sys.Fs.read_text("${host_repo()?}/schemas/$file")?
+            std.json.encode_pretty(host_parse(raw, false)?)
+        } else { schema_download(url)? }
+        std.sys.Fs.make_dir_all(dir)?
+        if models_needed {
+            let models = schema_download("https://models.dev/model-schema.json")?
+            std.sys.write_text(reference, models)?
+        }
+        let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
+        let metadata = std.json.object()
+        metadata.push("tool", .Str(tool.clone()))
+        metadata.push("schema_url", .Str(url.clone()))
+        metadata.push("schema_path", .Str(path.clone()))
+        metadata.push("fetched_at", .Str("${stamp[0..23]}Z"))
+        std.sys.write_text(path, body)?
+        std.sys.write_text(meta, "${std.json.encode_pretty(metadata.finish())}\n")?
+    }
+    let info = host_read(meta)
+    let valid = host_str(info, "tool") == tool && host_str(info, "schema_path") == path &&
+        host_str(info, "schema_url") == url && (try std.time.parse_rfc3339(host_str(info, "fetched_at"))).is_ok()
+    // Cache files may have other local fields. Never forward them as agent evidence.
+    let metadata = std.json.object()
+    let keys: Vec<str> = ["tool", "schema_url", "schema_path", "fetched_at"]
+    for k in keys { metadata.push(k, host_get(info, k)) }
+    HostCache { tool: tool.clone(), toolLabel: host.label, schemaPath: path, metadataPath: meta,
+        metadata: if valid { metadata.finish() } else { .Null } }
+}
+
+priv fn schema_ajv(cache: HostCache, value: std.json.Value, mut cfg: HostValidation)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(ajv) = std.sys.which("ajv", .BinaryOnly) else {
+        cfg.schemaCheckDetails = ["Schema check: skipped (ajv not installed); using schema diff fallback"]
+        return
+    }
+    let dir = std.r#test.TempDir.with_prefix("agent-smith-ajv-")?
+    defer dir.close_quiet()
+    let data = "${dir.path()}/config.json"
+    std.sys.write_text(data, std.json.encode(value))?
+    let spec = if cache.tool == "gemini" || cache.tool == "codex" { "draft2020" } else { "draft7" }
+    let cmd = std.sys.command(ajv)
+    cmd.args = ["validate", "-s", cache.schemaPath.clone(), "-d", data, "--spec=$spec"]
+    if cache.tool == "opencode" {
+        cmd.args.push("-r")
+        cmd.args.push("${std.path.parent(cache.schemaPath) ?? "."}/models-dev-model.schema.json")
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    cfg.schemaCheckMode = "ajv"
+    if out.status == .Code(0) {
+        cfg.schemaCheckStatus = "valid"
+        cfg.schemaCheckDetails = ["Schema check: valid (ajv)"]
+    } else {
+        cfg.schemaCheckStatus = "invalid"
+        cfg.schemaCheckDetails = ["Schema check: invalid (ajv)"]
+        for line in "${out.stderr}${out.stdout}".lines() {
+            if !line.trim().is_empty() { cfg.schemaCheckDetails.push(line.clone()) }
+        }
+    }
+}
+
+priv fn schema_config(cache: HostCache, props: std.json.Value, path: str) -> (HostValidation, std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let is_toml = path.ends_with(".toml")
+    let cfg = HostValidation { configPath: path.clone(), parseMode: if is_toml { "toml" } else { "json" } }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } | std.sys.IoError { .. } => {
+            cfg.parseStatus = "invalid"
+            cfg.parseError = .Some("Cannot read UTF-8 configuration at $path")
+            cfg.schemaCheckDetails = ["Schema check: skipped (config parse failed)"]
+            return (move cfg, .Null)
+        }
+    }
+    let value = host_parse(raw, is_toml) catch {
+        Error { message } => {
+            cfg.parseStatus = "invalid"
+            cfg.parseError = .Some(message)
+            cfg.schemaCheckDetails = ["Schema check: skipped (config parse failed)"]
+            return (move cfg, .Null)
+        }
+    }
+    cfg.currentTopLevelKeys = host_keys(value)
+    let keys = host_keys(props)
+    for k in cfg.currentTopLevelKeys {
+        if !keys.is_empty() && !keys.contains(k) { cfg.unknownTopLevelKeys.push(k.clone()) }
+        if host_get(host_get(props, k), "deprecated").as_bool() ?? false {
+            cfg.deprecatedTopLevelKeys.push(k.clone())
+        }
+    }
+    for k in keys {
+        if !cfg.currentTopLevelKeys.contains(k) { cfg.availableTopLevelKeys.push(k.clone()) }
+    }
+    schema_ajv(cache, value, mut cfg)?
+    (move cfg, move value)
+}
+
+@derive(std.Json)
+priv struct HostReport {
+    tool: str,
+    toolLabel: str,
+    schemaPath: str,
+    metadata: std.json.Value,
+    status: str = "no-configs",
+    configs: Vec<HostValidation> = [],
+}
+
+priv fn schema_document(cache: HostCache) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let schema = host_read(cache.schemaPath)
+    if schema.is_null() { fail Error { message: "schema cache missing or invalid at ${cache.schemaPath}" } }
+    schema
+}
+
+priv fn schema_validate(cache: HostCache, configs: Vec<str>) -> (HostReport, std.json.Value)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let schema = schema_document(cache)?
+    let props = host_get(schema, "properties")
+    let report = HostReport { tool: cache.tool.clone(), toolLabel: cache.toolLabel.clone(),
+        schemaPath: cache.schemaPath.clone(), metadata: cache.metadata.clone() }
+    for path in configs {
+        let (cfg, _) = schema_config(cache, props, path)?
+        if report.status == "no-configs" { report.status = "valid" }
+        if cfg.parseStatus == "invalid" || cfg.schemaCheckStatus == "invalid" { report.status = "invalid" }
+        report.configs.push(move cfg)
+    }
+    (move report, move schema)
+}
+
+priv fn schema_list(keys: Vec<str>) -> str {
+    if keys.is_empty() { return "none" }
+    if keys.len() > 10 { return "${std.text.join(keys.slice(0, 10), ", ")} ..." }
+    std.text.join(keys, ", ")
+}
+
+priv fn schema_header(title: str, report: HostReport) -> str {
+    let out = "$title\nTool: ${report.toolLabel}\nSchema: ${report.schemaPath}\n"
+    let stamp = host_str(report.metadata, "fetched_at")
+    if !stamp.is_empty() { out.push("Fetched: $stamp\n") }
+    out
+}
+
+priv fn schema_validation_text(report: HostReport, shell: bool, permissive: bool) -> str {
+    let out = if shell {
+        "Schema Validation Summary\nTool: ${report.toolLabel}\nSchema: ${report.schemaPath}\n"
+    } else { schema_header("Schema Validation Summary", report) }
+    if report.status == "no-configs" { out.push("Status: no installed ${report.toolLabel} config files found\n") }
+    for cfg in report.configs {
+        out.push("\nConfig: ${cfg.configPath}\n")
+        if shell && cfg.parseStatus == "invalid" {
+            out.push("Result: invalid ${std.text.ascii_upper_str(cfg.parseMode)}\n")
+            continue
+        }
+        out.push("Parse: ${cfg.parseStatus} ${cfg.parseMode}\n")
+        if cfg.parseError is .Some(err) {
+            out.push("  $err\n")
+            continue
+        }
+        for detail in cfg.schemaCheckDetails {
+            if !detail.starts_with("Schema check:") { out.push("  ") }
+            out.push("$detail\n")
+        }
+        if shell && permissive {
+            out.push("Schema diff: unavailable (permissive schema stub)\n")
+            continue
+        }
+        out.push("Unknown top-level keys: ${schema_list(cfg.unknownTopLevelKeys)}\n")
+        out.push("Deprecated top-level keys in use: ${schema_list(cfg.deprecatedTopLevelKeys)}\n")
+        out.push("Available top-level schema keys not set: ${schema_list(cfg.availableTopLevelKeys)}\n")
+    }
+    out
+}
+
+pub fn schema_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let upgrade = args[0] == "upgrade-settings" || args[0] == "update-settings"
+    let fetch = args[0] == "refresh-schemas"
+    let refresh = fetch || upgrade
+    let json = false
+    let shell = false
+    let explicit = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        match flag {
+            "--tool" | "--format" => {
+                if i >= args.len() || args[i].is_empty() { fail Error { message: "Missing value for $flag" } }
+                if flag == "--tool" { explicit = args[i].clone() }
+                else if upgrade && (args[i] == "json" || args[i] == "text") { json = args[i] == "json" }
+                else { fail Error { message: "Unsupported format: ${args[i]}" } }
+                i += 1
+            },
+            "--json" if !upgrade => json = true,
+            "--shell" if !upgrade && !fetch => shell = true,
+            "--refresh" if !fetch => refresh = true,
+            "--no-refresh" if upgrade => refresh = false,
+            _ => fail Error { message: "Unknown ${args[0]} argument: $flag" },
+        }
+    }
+    let root = host_cwd()?
+    if shell {
+        // Match the wrapper's logical pwd (for example /var on macOS) without
+        // trusting a stale PWD from a caller that changed directories.
+        let logical = host_env("PWD", root)
+        if logical.starts_with("/") && (std.sys.Fs.resolve(logical) ?? "") == root { root = move logical }
+    }
+    let tool = detect_tool(explicit, root)?
+    let configs = if fetch { [] } else { host_configs(tool, root)? }
+    let cache = schema_cache(tool, refresh, fetch, configs)?
+    if fetch {
+        let out = if json { std.json.encode_pretty(cache) } else { "Refreshed ${cache.toolLabel} schema: ${cache.schemaPath}" }
+        std.sys.Stdio.write_out("$out\n")?
+        return 0
+    }
+    let (report, schema) = schema_validate(cache, configs)?
+    let props = host_get(schema, "properties")
+    if upgrade {
+        let plan = schema_plan(move report, props)
+        std.sys.Stdio.write_out(if json { "${std.json.encode_pretty(plan)}\n" } else { schema_plan_text(plan) })?
+        return 0
+    }
+    let permissive = host_keys(props).is_empty() && (host_get(schema, "additionalProperties").as_bool() ?? false)
+    std.sys.Stdio.write_out(if json { "${std.json.encode_pretty(report)}\n" } else { schema_validation_text(report, shell, permissive) })?
+    if report.status == "invalid" { 1 } else { 0 }
+}

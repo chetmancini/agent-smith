@@ -4,8 +4,6 @@
 # Never blocks the agent — all operations wrapped in || true
 #
 # Kill switch: set AGENT_METRICS_ENABLED=0 to disable all metrics collection.
-# To fully remove metrics: delete `source metrics.sh` and the single
-# metrics_on_* call from each hook script.
 
 AGENT_METRICS_ENABLED="${AGENT_METRICS_ENABLED:-1}"
 METRICS_DIR="${METRICS_DIR:-${HOME}/.config/agent-smith}"

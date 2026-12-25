@@ -1,0 +1,395 @@
+namespace smith
+
+priv fn install_original(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    if std.sys.Fs.stat(path)?.kind == .Symlink {
+        fail Error { message: "Refusing to replace linked settings: $path" }
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn install_save(path: str, original: str, next: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if original == next { return false }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, next)?
+    true
+}
+
+priv fn install_require(path: str, label: str) needs { std.sys.Fs } fails { Error } {
+    if !host_exists(path) { fail Error { message: "missing $label: $path" } }
+}
+
+priv fn install_field(obj: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    out.push(name, value)
+    out.finish()
+}
+
+pub fn host_pi_source(path: str) -> str {
+    let source = path.replace("\\", "/")
+    if source.is_empty() { return "." }
+    if source.starts_with(".") || source.starts_with("/") ||
+        (source.len() >= 3 && source.byte(1) == 58 && source.byte(2) == 47) { return source }
+    "./$source"
+}
+
+pub fn host_pi_repo(path: str) -> bool needs { std.sys.Fs } {
+    host_exists("$path/.pi/extensions/agent-smith/index.ts") && host_exists("$path/agent-smith-app/package.json")
+}
+
+@derive(std.Json)
+priv struct PiPaths {
+    repoRoot: str,
+    repoExtensionPath: str,
+    repoCommandsPath: str,
+    repoSkillsPath: str,
+    repoSchemaPath: str,
+    piSettingsPath: str,
+}
+
+@derive(std.Json, Copy)
+priv struct PiChange { settings: bool }
+
+@derive(std.Json)
+priv struct PiResult {
+    paths: PiPaths,
+    changed: PiChange,
+    installedSource: str,
+    replacedSources: Vec<str>,
+    manualSteps: Vec<str>,
+}
+
+priv fn pi_paths(home: str, root: str) -> PiPaths {
+    PiPaths { repoRoot: root.clone(), repoExtensionPath: "$root/.pi/extensions/agent-smith/index.ts",
+        repoCommandsPath: "$root/commands", repoSkillsPath: "$root/skills", repoSchemaPath: "$root/schemas/pi-settings.schema.json",
+        piSettingsPath: "$home/.pi/agent/settings.json" }
+}
+
+priv fn install_pi(home: str, root: str, json: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    let paths = pi_paths(home, root)
+    let path = paths.piSettingsPath.clone()
+    let base = std.path.parent(path) ?? "."
+    install_require(paths.repoExtensionPath, "Pi extension entrypoint")?
+    install_require(paths.repoSchemaPath, "bundled Pi schema")?
+    install_require(paths.repoCommandsPath, "Agent Smith commands")?
+    install_require(paths.repoSkillsPath, "Agent Smith skills")?
+    let raw = install_original(path)?
+    let config = host_parse(if raw.is_empty() { "{}" } else { raw.clone() }, false)?
+    let packages = config.get("packages") ?? std.json.Value.parse("[]")?
+    if !packages.is_array() { fail Error { message: "Pi settings packages must be an array: $path" } }
+    let source = host_pi_source(std.path.relative(base, root))
+    let next: Vec<std.json.Value> = []
+    let removed: Vec<str> = []
+    let inserted = false
+    for i in 0..packages.len() {
+        let item = packages.at(i) ?? .Null
+        if item.as_str() is .Some(candidate) {
+            let resolved = host_resolve(base, candidate)
+            if resolved == root {
+                if !inserted { next.push(.Str(source.clone())) }
+                inserted = true
+                continue
+            }
+            if host_pi_repo(resolved) {
+                removed.push(move candidate)
+                continue
+            }
+        }
+        next.push(move item)
+    }
+    if !inserted { next.push(.Str(source.clone())) }
+    let updated = install_field(config, "packages", std.json.Value.parse(std.json.encode(next))?)
+    let changed = install_save(path, raw, "${std.json.encode_pretty(updated)}\n")?
+    let result = PiResult { paths: move paths, changed: PiChange { settings: changed },
+        installedSource: source.clone(), replacedSources: move removed, manualSteps: [
+            "Start a new Pi session so it reloads the updated package list.",
+            "Run `agent-smith doctor` to verify the Pi checks.",
+        ] }
+    if json { std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")? }
+    else {
+        let state = install_state(changed)
+        std.sys.Stdio.write_out("Pi install scaffold is ready.\nRepo root: $root\nUpdated settings: $path\nInstalled source: $source\n\nChanges\n- pi settings: $state\n")?
+        if !result.replacedSources.is_empty() {
+            std.sys.Stdio.write_out("- replaced old Agent Smith sources: ${std.text.join(result.replacedSources, ", ")}\n")?
+        }
+        std.sys.Stdio.write_out("\nNext\n- ${std.text.join(result.manualSteps, "\n- ")}\n")?
+    }
+}
+
+priv fn install_marketplace(original: str, manifest: std.json.Value) -> str fails { Error, std.json.Bad } {
+    let current = host_parse(if original.is_empty() { "{\"plugins\":[]}" } else { original.clone() }, false)?
+    let plugins = host_get(current, "plugins")
+    if !plugins.is_array() { fail Error { message: "personal marketplace is missing a plugins array" } }
+    let next: Vec<std.json.Value> = []
+    for i in 0..plugins.len() {
+        let item = plugins.at(i) ?? .Null
+        if host_str(item, "name") != "agent-smith" { next.push(move item) }
+    }
+    let entry = std.json.object()
+    entry.push("name", .Str("agent-smith"))
+    entry.push("source", std.json.Value.parse(r#"{"source":"local","path":"./.codex/plugins/agent-smith"}"#)?)
+    entry.push("policy", std.json.Value.parse(r#"{"installation":"AVAILABLE","authentication":"ON_INSTALL"}"#)?)
+    entry.push("category", .Str("Coding"))
+    let fields: Vec<str> = ["description", "version", "author", "homepage", "repository", "license", "keywords"]
+    for key in fields {
+        let val = host_get(manifest, key)
+        if key == "keywords" && val.is_array() {
+            let words: Vec<str> = []
+            for i in 0..val.len() {
+                if (val.at(i) ?? std.json.Value.Null).as_str() is .Some(word) { words.push(move word) }
+            }
+            entry.push(key, std.json.Value.parse(std.json.encode(words))?)
+        } else if (key == "author" && val.is_object()) || (key != "author" && key != "keywords" && val.is_str()) {
+            entry.push(key, val)
+        }
+    }
+    next.push(entry.finish())
+    let marketplace = current.clone()
+    if host_str(current, "name").trim().is_empty() {
+        marketplace = install_field(current, "name", .Str("local-personal-plugins"))
+    }
+    let ui = host_get(current, "interface")
+    if host_str(ui, "displayName").trim().is_empty() {
+        marketplace = install_field(marketplace, "interface", install_field(ui, "displayName", .Str("Local Personal Plugins")))
+    }
+    let output = install_field(marketplace, "plugins", std.json.Value.parse(std.json.encode(next))?)
+    "${std.json.encode_pretty(output)}\n"
+}
+
+priv fn install_toml(original: str, root: str) -> str fails { Error } {
+    let text = toml.set_value(original, "features.hooks", "true") catch {
+        _ => fail Error { message: "Cannot safely update Codex [features].hooks" }
+    }
+    let key = "projects.${toml.format_toml_string(root)}.trust_level"
+    toml.set_value(text, key, "\"trusted\"") catch {
+        _ => fail Error { message: "Cannot safely update Codex project trust" }
+    }
+}
+
+// Publish a complete file in one rename. For an existing file, the exchange
+// retains its original inode next to the destination until the whole install
+// succeeds. Rollback never needs to allocate another copy on a full disk.
+priv struct InstallEdit {
+    path: str,
+    changed: bool,
+    backup: str = "",
+}
+
+priv fn install_publish(path: str, original: str, next: str) -> InstallEdit
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let edit = InstallEdit { path: path.clone(), changed: original != next }
+    if !edit.changed { return edit }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let stage = "$path.install-$pid-$nonce"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 384)?
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, next)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.exchange(stage, path)?
+        edit.backup = move stage
+    } else { std.sys.Fs.rename(stage, path)? }
+    edit
+}
+
+priv fn install_revert(edit: InstallEdit) needs { std.sys.Fs, std.sys.Stdio } {
+    if !edit.changed { return }
+    if edit.backup.is_empty() {
+        if (try std.sys.Fs.remove(edit.path)).is_err() {
+            std.sys.Stdio.eprintln("Could not remove new file ${edit.path} during rollback")
+        }
+    } else if (try std.sys.Fs.rename(edit.backup, edit.path)).is_err() {
+        std.sys.Stdio.eprintln("Could not restore ${edit.path}. Original retained at ${edit.backup}")
+    }
+}
+
+priv fn install_link(path: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.symlink(root, path)?
+        return true
+    }
+    if std.sys.Fs.stat(path)?.kind == .Symlink && host_resolve(dir, std.sys.Fs.read_link(path)?) == root { return false }
+    let backup = "$path.backup-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.symlink(root, backup)?
+    errdefer { let _ = try std.sys.Fs.remove(backup) }
+    std.sys.Fs.exchange(backup, path)?
+    true
+}
+
+@derive(std.Json)
+priv struct CodexPaths {
+    repoRoot: str,
+    repoManifestPath: str,
+    repoHooksPath: str,
+    repoMarketplacePath: str,
+    codexConfigPath: str,
+    personalPluginPath: str,
+    personalMarketplacePath: str,
+}
+
+@derive(std.Json, Copy)
+priv struct CodexChange { pluginLink: bool, marketplace: bool, config: bool }
+
+@derive(std.Json)
+priv struct CodexResult { paths: CodexPaths, changed: CodexChange, manualSteps: Vec<str> }
+
+priv fn install_state(changed: bool) -> str {
+    if changed { "updated" } else { "already current" }
+}
+
+priv fn codex_paths(home: str, root: str) -> CodexPaths {
+    CodexPaths { repoRoot: root.clone(), repoManifestPath: "$root/.codex-plugin/plugin.json",
+        repoHooksPath: "$root/.codex/hooks.json", repoMarketplacePath: "$root/.agents/plugins/marketplace.json",
+        codexConfigPath: "$home/.codex/config.toml", personalPluginPath: "$home/.codex/plugins/agent-smith",
+        personalMarketplacePath: "$home/.agents/plugins/marketplace.json" }
+}
+
+// Validate both settings documents before writing either. Publish the link
+// last so a failed setup cannot point Codex at a half-installed checkout.
+priv fn install_codex_files(paths: CodexPaths, manifest: std.json.Value) -> CodexChange
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    let original = install_original(paths.codexConfigPath)?
+    let config = install_toml(original, paths.repoRoot)?
+    let raw = install_original(paths.personalMarketplacePath)?
+    let market = install_marketplace(raw, manifest)?
+    let marketplace = install_publish(paths.personalMarketplacePath, raw, market)?
+    errdefer install_revert(marketplace)
+    let settings = install_publish(paths.codexConfigPath, original, config)?
+    errdefer install_revert(settings)
+    let plugin = install_link(paths.personalPluginPath, paths.repoRoot)?
+    for backup in [marketplace.backup.clone(), settings.backup.clone()] {
+        if !backup.is_empty() && (try std.sys.Fs.remove(backup)).is_err() {
+            std.sys.Stdio.eprintln("Install completed. Could not remove old settings at $backup")
+        }
+    }
+    CodexChange { pluginLink: plugin, marketplace: marketplace.changed, config: settings.changed }
+}
+
+priv fn install_codex(home: str, root: str, json: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    let paths = codex_paths(home, root)
+    install_require(paths.repoManifestPath, "Codex plugin manifest")?
+    install_require(paths.repoHooksPath, "Codex hooks file")?
+    let manifest = host_parse(std.sys.Fs.read_text(paths.repoManifestPath)?, false)?
+    if host_str(manifest, "name") != "agent-smith" { fail Error { message: "Expected Agent Smith plugin manifest" } }
+    std.sys.Fs.make_dir_all("$home/.codex")?
+    let changed = std.sys.Fs.with_lock("$home/.codex/.agent-smith-install.lock", .Exclusive) {
+        install_codex_files(paths, manifest)?
+    }?
+    let result = CodexResult { paths: move paths, changed, manualSteps: [
+        "Restart Codex so the updated marketplace and config are reloaded.",
+        "Review the Agent Smith plugin hooks in /hooks before using them.",
+        "Run `agent-smith doctor` to verify the Codex checks.",
+    ] }
+    if json { std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")? }
+    else {
+        std.sys.Stdio.write_out("Codex install scaffold is ready.\nRepo root: $root\nLinked plugin source: ${result.paths.personalPluginPath}\nUpdated marketplace: ${result.paths.personalMarketplacePath}\nUpdated config: ${result.paths.codexConfigPath}\n")?
+        std.sys.Stdio.write_out("\nChanges\n- plugin link: ${install_state(changed.pluginLink)}\n- personal marketplace: ${install_state(changed.marketplace)}\n- codex config: ${install_state(changed.config)}\n")?
+        std.sys.Stdio.write_out("\nNext\n- ${std.text.join(result.manualSteps, "\n- ")}\n")?
+    }
+}
+
+@derive(std.Json)
+priv struct GrokPaths { repoRoot: str, grokPluginPath: str, grokBinaryPath: Option<str> }
+
+@derive(std.Json, Copy)
+priv struct GrokChange { pluginInstalled: bool }
+
+@derive(std.Json)
+priv struct GrokResult {
+    paths: GrokPaths,
+    changed: GrokChange,
+    installed: bool,
+    output: str,
+    manualSteps: Vec<str>,
+}
+
+priv fn install_grok(root: str, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let path = "$root/grok-plugin"
+    let binary = std.sys.which("grok", .BinaryOnly)
+    let steps: Vec<str> = []
+    let installed = false
+    let output = ""
+    if !host_exists(path) { steps.push("grok-plugin directory missing at $path") }
+    else if !host_exists("$path/plugin.json") { steps.push("grok-plugin manifest missing at $path/plugin.json") }
+    else if binary is .Some(bin) {
+        let cmd = std.sys.command(bin)
+        cmd.cwd = root.clone()
+        cmd.args = ["plugin", "install", path.clone(), "--trust"]
+        let result = std.sys.Process.run_status(cmd)?
+        output = "${result.stdout}${result.stderr}".trim()
+        installed = result.status == .Code(0)
+    } else {
+        output = "grok binary not found in PATH; run the install command manually."
+        steps.push("grok plugin install $path --trust")
+        steps.push("Install the grok CLI if not already present (see https://x.ai/cli).")
+    }
+    steps.push("Start (or restart) a Grok session.")
+    steps.push("If this is the first time hooks are seen for the project, trust it via the prompts, `/hooks-trust`, or the hooks modal (Ctrl+L).")
+    steps.push("Run `make app-doctor` (or `agent-smith doctor`) to verify integration.")
+    steps.push("Use `/plugins list` or `/skills` inside Grok to confirm Agent Smith components are loaded.")
+    let changed = installed && !std.text.ascii_lower_str(output).contains("already")
+    let result = GrokResult { paths: GrokPaths { repoRoot: root.clone(), grokPluginPath: path.clone(),
+        grokBinaryPath: binary.clone() }, changed: GrokChange { pluginInstalled: changed },
+        installed, output: output.clone(), manualSteps: move steps }
+    if json { std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")? }
+    else {
+        std.sys.Stdio.write_out("Grok plugin install invoked.\nRepo root: $root\nGrok plugin path: $path\n")?
+        if binary is .Some(bin) { std.sys.Stdio.write_out("grok binary: $bin\n")? }
+        if !output.is_empty() { std.sys.Stdio.write_out("\nCommand output:\n$output\n")? }
+        let state = if changed { "installed/updated" } else { "no change or manual step needed" }
+        std.sys.Stdio.write_out("\nChanges\n- plugin registration: $state\n\nNext\n- ${std.text.join(result.manualSteps, "\n- ")}\n")?
+    }
+    if installed || binary.is_none() { 0 } else { 1 }
+}
+
+pub fn install_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    let root = host_repo()?
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--json" { json = true }
+        else if args[i] == "--repo-root" && i + 1 < args.len() && !args[i+1].is_empty() {
+            i += 1
+            root = host_resolve(host_cwd()?, args[i])
+        } else { fail Error { message: "Unknown ${args[0]} argument: ${args[i]}" } }
+        i += 1
+    }
+    match args[0] {
+        "install-grok" => return install_grok(root, json)?,
+        "install-codex" => install_codex(host_home()?, root, json)?,
+        "install-pi" => install_pi(host_home()?, root, json)?,
+        _ => fail Error { message: "Unknown install command: ${args[0]}" },
+    }
+    0
+}
+
+test "Pi sources stay relative or absolute across separators" {
+    assert host_pi_source("repo/path") == "./repo/path"
+    assert host_pi_source("C:\\repo\\agent-smith") == "C:/repo/agent-smith"
+    assert host_pi_source("\\\\server\\share") == "//server/share"
+}
+
+test "Codex edits preserve comments and unrelated tables" {
+    let raw = "[features]\nhooks = false # note\n[other]\nx = true\n"
+    let text = install_toml(raw, "/tmp/root")?
+    assert text.contains("hooks = true # note")
+    assert text.contains("[other]\nx = true")
+    assert text.contains("[projects.\"/tmp/root\"]")
+    assert text == install_toml(text, "/tmp/root")?
+}

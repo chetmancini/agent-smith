@@ -1,0 +1,104 @@
+namespace smith
+
+priv fn host_redacted(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if v.is_object() {
+        let secrets: Vec<str> = ["apikey", "accesskey", "token", "secret", "password", "passwd",
+            "passphrase", "auth", "cookie", "credential", "privatekey", "bearer", "headers"]
+        for k in host_keys(v) {
+            let lower = ""
+            for i in 0..k.len() {
+                if std.text.is_ascii_alpha(k.byte(i)) {
+                    lower.push(k[i..i+1])
+                }
+            }
+            lower = std.text.ascii_lower_str(lower)
+            let secret = lower == "key" || lower == "env" || lower == "environment"
+            for word in secrets { if lower.contains(word) { secret = true } }
+            let child = if secret { "\"[REDACTED]\"" } else { host_redacted(host_get(v, k)) }
+            out.push("${std.json.encode(k)}:$child")
+        }
+        return "{${std.text.join(out, ",")}}"
+    }
+    if v.is_array() {
+        for i in 0..v.len() { out.push(host_redacted(v.at(i) ?? .Null)) }
+        return "[${std.text.join(out, ",")}]"
+    }
+    std.json.encode(v)
+}
+
+@derive(Copy)
+pub struct HostOptions { refresh: bool, settings: bool }
+
+pub fn host_evidence(tool: str, root: str, options: HostOptions) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let configs = host_configs(tool, root)?
+    let cache = schema_cache(tool, options.refresh, false, configs)?
+    let props = host_get(schema_document(cache)?, "properties")
+    let descriptions = std.json.object()
+    let keys = host_keys(props)
+    for k in keys {
+        if host_get(host_get(props, k), "description").as_str() is .Some(text) {
+            descriptions.push(k, .Str(text[0..text.floor_char_boundary(std.num.min(300, text.len()))].clone()))
+        }
+    }
+    let schema = std.json.object()
+    schema.push("schemaPath", .Str(cache.schemaPath.clone()))
+    schema.push("metadata", cache.metadata)
+    schema.push("topLevelKeys", std.json.Value.parse(std.json.encode(keys))?)
+    schema.push("schemaDescriptionByKey", descriptions.finish())
+    let files: Vec<std.json.Value> = []
+    // Parser and AJV diagnostics can echo private settings. Only include named fields,
+    // and redact the same snapshot we validated instead of opening the file again.
+    let allowed: Vec<str> = ["configPath", "parseMode", "parseStatus", "schemaCheckStatus", "schemaCheckMode",
+        "unknownTopLevelKeys", "deprecatedTopLevelKeys", "availableTopLevelKeys", "currentTopLevelKeys"]
+    for path in configs {
+        let (cfg, value) = schema_config(cache, props, path)?
+        let item = std.json.object()
+        let obj = std.json.Value.parse(std.json.encode(cfg))?
+        for k in allowed { item.push(k, host_get(obj, k)) }
+        let safe = if options.settings && cfg.parseStatus == "valid" {
+            std.json.Value.parse(host_redacted(value))?
+        } else { std.json.Value.Null }
+        item.push("redactedConfig", safe)
+        files.push(item.finish())
+    }
+    "{\"schema\":${std.json.encode(schema.finish())},\"config\":{\"files\":${std.json.encode(files)}}}"
+}
+
+test "agent evidence redacts sensitive keys nested inside arrays" {
+    let val = host_parse(r#"{"profiles":[{"api_key":"hidden","x":true,"private:key":"abc"}]}"#, false)?
+    assert host_redacted(val) == r#"{"profiles":[{"api_key":"[REDACTED]","private:key":"[REDACTED]","x":true}]}"#
+}
+
+test "all six hosts keep settings opt-in and exclude diagnostic text and private values" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.Fs.make_dir_all("/home/.config/agent-smith/schemas")?
+        std.sys.write_text("/home/.config/agent-smith/schemas/models-dev-model.schema.json", "{}")?
+        let configs: Vec<str> = [".claude/settings.json", ".gemini/settings.json", ".codex/config.toml",
+            ".config/opencode/opencode.json", ".pi/agent/settings.json", ".grok/config.toml"]
+        let tools = host_tools()
+        for i in 0..tools.len() {
+            let tool = tools[i]
+            let path = "/home/${configs[i]}"
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+            let raw = if path.ends_with(".toml") {
+                "model = 'private-model'\n[env]\nMY_VAR = 'private-value'\n[profiles]\nAPI_KEY = 'private-key'\n"
+            } else { r#"{"model":"private-model","env":{"MY_VAR":"private-value"},"profiles":[{"API_KEY":"private-key"}]}"# }
+            std.sys.write_text(path, raw)?
+            std.sys.write_text(host_schema_path(tool)?, "{}")?
+            let hidden = host_evidence(tool, "/project", HostOptions { refresh: false, settings: false })?
+            assert !hidden.contains("private-")
+            assert !hidden.contains("schemaCheckDetails") && !hidden.contains("parseError")
+            let allowed = host_evidence(tool, "/project", HostOptions { refresh: false, settings: true })?
+            assert allowed.contains("private-model")
+            assert allowed.contains("[REDACTED]") && !allowed.contains("private-value") && !allowed.contains("private-key")
+            std.sys.write_text(path, "invalid{private-key")?
+            let invalid = host_evidence(tool, "/project", HostOptions { refresh: false, settings: true })?
+            assert invalid.contains("invalid") && !invalid.contains("private-key") && !invalid.contains("parseError")
+        }
+    }
+}

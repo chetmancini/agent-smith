@@ -1,0 +1,170 @@
+namespace smith
+
+pub fn host_home() -> str needs { std.sys.Env } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail Error { message: "HOME must be an absolute path" } }
+    home
+}
+
+pub fn host_env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(key) ?? ""
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+pub fn host_resolve(base: str, path: str) -> str {
+    if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(base, path)) }
+}
+
+pub fn host_cwd() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(".")?
+}
+
+pub fn host_repo() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cwd = host_cwd()?
+    let explicit = host_env("AGENT_SMITH_REPO_ROOT", "")
+    if !explicit.is_empty() { return host_resolve(cwd, explicit) }
+    let binary = std.sys.Process.self_path()?
+    let starts: Vec<str> = [std.path.parent(binary) ?? cwd.clone(), cwd.clone()]
+    for start in starts {
+        let path = start.clone()
+        loop {
+            if host_exists("$path/agent-smith-app/package.json") { return path }
+            let parent = std.path.parent(path) ?? ""
+            if parent == path || parent.is_empty() { break }
+            path = move parent
+        }
+    }
+    cwd
+}
+
+pub fn host_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// Keep ordered host discovery, display names and schema identifiers together.
+priv struct HostDefinition {
+    tool: str,
+    label: str,
+    schema: str,
+    remote: str = "",
+}
+
+priv fn host_definitions() -> Vec<HostDefinition> {
+    [
+        HostDefinition { tool: "claude", label: "Claude Code", schema: "claude-code-settings",
+            remote: "https://json.schemastore.org/claude-code-settings.json" },
+        HostDefinition { tool: "gemini", label: "Gemini CLI", schema: "gemini-cli-settings",
+            remote: "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json" },
+        HostDefinition { tool: "codex", label: "Codex", schema: "codex-config",
+            remote: "https://developers.openai.com/codex/config-schema.json" },
+        HostDefinition { tool: "opencode", label: "OpenCode", schema: "opencode-config",
+            remote: "https://opencode.ai/config.json" },
+        HostDefinition { tool: "pi", label: "Pi", schema: "pi-settings" },
+        HostDefinition { tool: "grok", label: "Grok", schema: "grok-config" },
+    ]
+}
+
+priv fn host_definition(tool: str) -> HostDefinition fails { Error } {
+    for host in host_definitions() {
+        if host.tool == tool { return host.clone() }
+    }
+    fail Error { message: "unsupported tool '$tool'" }
+}
+
+pub fn host_tools() -> Vec<str> {
+    let names: Vec<str> = []
+    for host in host_definitions() { names.push(host.tool.clone()) }
+    names
+}
+
+pub fn host_label(tool: str) -> str {
+    let host = host_definition(tool) catch { Error { .. } => return tool.clone() }
+    host.label
+}
+
+pub fn host_configs(tool: str, root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let home = host_home()?
+    let gemini = host_env("GEMINI_CLI_HOME", "$home/.gemini")
+    let codex = host_env("CODEX_HOME", "$home/.codex")
+    let paths: Vec<str> = match tool {
+        "claude" => ["$home/.claude/settings.json", "$home/.claude/settings.local.json", "$root/.claude/settings.json", "$root/.claude/settings.local.json"],
+        "gemini" => ["$gemini/settings.json", "$root/.gemini/settings.json"],
+        "codex" => ["$codex/config.toml", "$root/.codex/config.toml"],
+        "opencode" => ["$home/.config/opencode/opencode.json", "$root/opencode.json"],
+        "pi" => ["$home/.pi/agent/settings.json", "$root/.pi/settings.json"],
+        "grok" => ["$home/.grok/config.toml", "$root/.grok/config.toml"],
+        _ => fail Error { message: "unsupported tool '$tool'" },
+    }
+    let found: Vec<str> = []
+    for path in paths {
+        if host_exists(path) { found.push(path.clone()) }
+    }
+    found
+}
+
+pub fn detect_tool(explicit: str, root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let selected = if explicit.is_empty() { host_env("AGENT_SMITH_TOOL", "") } else { explicit.clone() }
+    let tools = host_tools()
+    if !selected.is_empty() {
+        if tools.contains(selected) { return selected }
+        fail Error { message: "unsupported tool '$selected'" }
+    }
+    let configured: Vec<str> = []
+    let installed: Vec<str> = []
+    for tool in tools {
+        if !host_configs(tool, root)?.is_empty() { configured.push(tool.clone()) }
+        if std.sys.which(tool, .BinaryOnly).is_some() { installed.push(tool.clone()) }
+    }
+    if configured.len() == 1 { return configured[0].clone() }
+    if installed.len() == 1 { return installed[0].clone() }
+    fail Error { message: "unable to infer which agent to inspect. Set AGENT_SMITH_TOOL or --tool." }
+}
+
+pub fn host_parse(text: str, is_toml: bool) -> std.json.Value fails { Error } {
+    let raw = if is_toml {
+        let val = toml.parse(text) catch { toml.Error { line, col, .. } => fail Error { message: "invalid TOML at $line:$col" } }
+        toml.encode_json(val, false)
+    } else { text.clone() }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail Error { message: "invalid JSON" } }
+    if !v.is_object() { fail Error { message: "config root must be an object" } }
+    v
+}
+
+pub fn host_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+pub fn host_str(v: std.json.Value, key: str) -> str {
+    host_get(v, key).as_str() ?? ""
+}
+
+pub fn host_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn host_read(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { std.Malformed { .. } | std.sys.IoError { .. } => return .Null }
+    host_parse(raw, path.ends_with(".toml")) ?? .Null
+}
+
+test "TOML settings map to JSON" {
+    let cfg = host_parse("title = 'one'\n[features]\nhooks = true", true)?
+    assert host_str(cfg, "title") == "one"
+    assert host_keys(cfg)[0] == "features"
+}
+
+pub fn hosts(args: Vec<str>, _dir: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    match args[0] {
+        "doctor" => doctor_cli(args)?,
+        "install-codex" | "install-pi" | "install-grok" => install_cli(args)?,
+        "validate-agent-config" | "validate-schemas" | "refresh-schemas" | "update-settings" | "upgrade-settings" => schema_cli(args)?,
+        _ => fail Error { message: "Unknown command: ${args[0]}" },
+    }
+}

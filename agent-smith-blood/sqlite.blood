@@ -1,0 +1,203 @@
+namespace smith
+
+pub struct Error {
+    pub message: str,
+}
+
+pub extern service Sql {
+    fn private_umask() = "smith_private_umask"
+    fn protect(path: std.ffi.CStr, mode: u32) -> i32 = "smith_protect"
+    fn open(path: std.ffi.CStr) -> u64 = "smith_open"
+    fn close(db: u64) = "smith_close"
+    fn exec(db: u64, sql: std.ffi.CStr) -> i32 = "smith_exec"
+    fn prepare(db: u64, sql: std.ffi.CStr) -> u64 = "smith_prepare"
+    fn finish(stmt: u64) = "smith_finalize"
+    fn step(stmt: u64) -> i32 = "smith_step"
+    fn reset(stmt: u64) -> i32 = "smith_reset"
+    fn params(stmt: u64) -> i32 = "smith_params"
+    fn bind(stmt: u64, index: i32, text: [u8]) -> i32 = "smith_bind"
+    fn null_value(stmt: u64, index: i32) -> i32 = "smith_null"
+    fn number(stmt: u64, index: i32, value: i64) -> i32 = "smith_number"
+    fn kind(stmt: u64, index: i32) -> i32 = "smith_type"
+    fn columns(stmt: u64) -> i32 = "smith_columns"
+    fn integer(stmt: u64, index: i32) -> i64 = "smith_integer"
+    fn copy_text(handle: u64, index: i32, kind: i32, mut dest: [u8]) -> u64 = "smith_copy"
+}
+
+priv fn db_string(handle: u64, index: i32, kind: i32) -> str needs { Sql } {
+    let empty: Vec<u8> = []
+    let size = Sql.copy_text(handle, index, kind, mut empty)
+    let buf = Vec.filled<u8>(size, 0)
+    let _ = Sql.copy_text(handle, index, kind, mut buf)
+    std.text.from_utf8_lossy(buf)
+}
+
+pub fn db_error(db: u64) -> Error needs { Sql } {
+    Error { message: "SQLite: ${db_string(db, 0, 2)}" }
+}
+
+pub fn protect(path: str, mode: u32) needs { Sql } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail Error { message: "invalid path" }
+        }
+        if Sql.protect(name, mode) != 0 { fail Error { message: "cannot set permissions on $path" } }
+    }
+}
+
+pub fn db_open(path: str) -> u64 needs { Sql } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail Error { message: "invalid database path" }
+        }
+        let db = Sql.open(name)
+        if db == 0 { fail Error { message: "cannot open $path" } }
+        db
+    }
+}
+
+pub fn db_close(db: u64) needs { Sql } {
+    Sql.close(db)
+}
+
+pub fn db_exec(db: u64, sql: str) needs { Sql } fails { Error } {
+    provide { std.mem.Arena } {
+        let q = std.ffi.CStr.from_str(sql) catch {
+            std.Malformed { .. } => fail Error { message: "NUL in SQL" }
+        }
+        if Sql.exec(db, q) != 0 { fail db_error(db) }
+    }
+}
+
+pub fn db_prepare(db: u64, sql: str) -> u64 needs { Sql } fails { Error } {
+    provide { std.mem.Arena } {
+        let q = std.ffi.CStr.from_str(sql) catch {
+            std.Malformed { .. } => fail Error { message: "NUL in SQL" }
+        }
+        let stmt = Sql.prepare(db, q)
+        if stmt == 0 { fail db_error(db) }
+        stmt
+    }
+}
+
+pub fn db_next(db: u64, stmt: u64) -> bool needs { Sql } fails { Error } {
+    match Sql.step(stmt) {
+        100 => true,
+        101 => false,
+        _ => fail db_error(db)
+    }
+}
+
+priv fn db_bound(db: u64, sql: str, params: Vec<str>) -> u64 needs { Sql } fails { Error } {
+    let stmt = db_prepare(db, sql)?
+    errdefer Sql.finish(stmt)
+    if params.len() != Sql.params(stmt).to_u64() { fail Error { message: "incorrect SQL parameter count" } }
+    for i in 0..params.len() {
+        db_bind(db, stmt, (i + 1).to_i32(), params[i])?
+    }
+    stmt
+}
+
+pub fn db_write(db: u64, sql: str, params: Vec<str>) needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    if Sql.columns(stmt) != 0 { fail Error { message: "unexpected result columns for SQL write" } }
+    db_run(db, stmt)?
+}
+
+pub fn db_exists(db: u64, sql: str, params: Vec<str>) -> bool needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    db_next(db, stmt)?
+}
+
+// A missing row is distinct from zero. Finish RETURNING statements before reporting success.
+pub fn db_scalar_i64(db: u64, sql: str, params: Vec<str>) -> Option<i64> needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    if !db_next(db, stmt)? { return .None }
+    if Sql.columns(stmt) != 1 || Sql.kind(stmt, 0) != 1 { fail Error { message: "expected an integer column" } }
+    let value = Sql.integer(stmt, 0)
+    if db_next(db, stmt)? { fail Error { message: "expected a single row" } }
+    .Some(value)
+}
+
+pub fn db_rows(db: u64, sql: str, params: Vec<str>) -> str needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    let names: Vec<str> = []
+    for i in 0..Sql.columns(stmt).to_u64() {
+        names.push(std.json.encode(db_column_name(stmt, i.to_i32())))
+    }
+    let rows = "["
+    while db_next(db, stmt)? {
+        if rows.len() > 1 { rows.push(",") }
+        rows.push("{")
+        for i in 0..names.len() {
+            if i > 0 { rows.push(",") }
+            rows.push(names[i])
+            rows.push(":")
+            let col = i.to_i32()
+            let kind = Sql.kind(stmt, col)
+            if kind == 5 { rows.push("null") }
+            else if kind == 1 || kind == 2 { rows.push(db_column(stmt, col)) }
+            else { rows.push(std.json.encode(db_column(stmt, col))) }
+        }
+        rows.push("}")
+    }
+    rows.push("]")
+    rows
+}
+
+test "SQL values are bound and typed" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        let rows = db_rows(db, "SELECT ? AS text, 3 AS n, NULL AS empty", ["a'b"])?
+        assert rows == "[{\"text\":\"a'b\",\"n\":3,\"empty\":null}]"
+    }
+}
+
+pub fn db_column_name(stmt: u64, index: i32) -> str needs { Sql } {
+    db_string(stmt, index, 1)
+}
+
+pub fn db_column(stmt: u64, index: i32) -> str needs { Sql } {
+    db_string(stmt, index, 0)
+}
+
+pub fn db_bind(db: u64, stmt: u64, index: i32, value: str) needs { Sql } fails { Error } {
+    if Sql.bind(stmt, index, value) != 0 { fail db_error(db) }
+}
+
+pub fn db_number(db: u64, stmt: u64, index: i32, value: i64) needs { Sql } fails { Error } {
+    if Sql.number(stmt, index, value) != 0 { fail db_error(db) }
+}
+
+pub fn db_optional(db: u64, stmt: u64, index: i32, value: Option<str>) needs { Sql } fails { Error } {
+    if value is .Some(text) { db_bind(db, stmt, index, text)? }
+    else if Sql.null_value(stmt, index) != 0 { fail db_error(db) }
+}
+
+pub fn db_run(db: u64, stmt: u64) needs { Sql } fails { Error } {
+    if Sql.step(stmt) != 101 || Sql.reset(stmt) != 0 { fail db_error(db) }
+}
+
+test "single value queries distinguish missing, zero and malformed results" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        db_exec(db, "CREATE TABLE sample (key TEXT UNIQUE, n INTEGER DEFAULT 0)")?
+        assert !db_exists(db, "SELECT 1 FROM sample", [])?
+        db_write(db, "INSERT INTO sample(key) VALUES (?)", ["a"])?
+        assert db_exists(db, "SELECT 1 FROM sample WHERE key=?", ["a"])?
+        assert db_scalar_i64(db, "SELECT n FROM sample", [])? == .Some(0)
+        assert db_scalar_i64(db, "UPDATE sample SET n=1 WHERE key=? RETURNING n", ["b"])? == .None
+        assert db_scalar_i64(db, "UPDATE sample SET n=1 WHERE key=? RETURNING n", ["a"])? == .Some(1)
+        assert (try db_scalar_i64(db, "SELECT ?", [])) is .Err(_)
+        assert (try db_scalar_i64(db, "SELECT NULL", [])) is .Err(_)
+        assert (try db_scalar_i64(db, "SELECT 1 UNION ALL SELECT 2", [])) is .Err(_)
+        assert (try db_write(db, "INSERT INTO sample(key) VALUES (?)", ["a"])) is .Err(_)
+        db_write(db, "DELETE FROM sample WHERE key=?", ["a"])?
+    }
+}

@@ -1,0 +1,82 @@
+namespace smith
+
+priv fn has_column(db: u64, table: str, column: str) -> bool needs { Sql } fails { Error } {
+    db_exists(db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?", [table.clone(), column.clone()])?
+}
+
+pub fn nonempty(value: str) -> Option<str> {
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+priv fn migrate_events(db: u64) needs { Sql } fails { Error } {
+    let rows = db_prepare(db, "SELECT id,ts,tool,session_id,event_type,metadata FROM events")?
+    defer Sql.finish(rows)
+    let update = db_prepare(db, "UPDATE events SET cwd=?, project=?, snippet=? WHERE id=?")?
+    defer Sql.finish(update)
+    while db_next(db, rows)? {
+        let metadata = std.json.Value.parse(db_column(rows, 5)) catch { std.json.Bad { .. } => continue }
+        if !metadata.is_object() { continue }
+        let event = Event { ts: db_column(rows, 1), tool: db_column(rows, 2),
+            session_id: db_column(rows, 3), event_type: db_column(rows, 4), metadata: move metadata }
+        db_optional(db, update, 1, event_field(event, "cwd"))?
+        db_optional(db, update, 2, nonempty(event_project(event)))?
+        db_optional(db, update, 3, nonempty(event_snippet(event)))?
+        db_number(db, update, 4, Sql.integer(rows, 0))?
+        db_run(db, update)?
+    }
+}
+
+priv fn repair_projects(db: u64, table: str) needs { Sql } fails { Error } {
+    let rows = db_prepare(db, "SELECT id,cwd,project FROM $table WHERE instr(project,char(92)) OR project GLOB '[A-Za-z]:' OR cwd LIKE '//%'")?
+    defer Sql.finish(rows)
+    let update = db_prepare(db, "UPDATE $table SET project=? WHERE id=?")?
+    defer Sql.finish(update)
+    while db_next(db, rows)? {
+        let cwd = db_column(rows, 1)
+        let source = if cwd.is_empty() && table == "sessions" { db_column(rows, 2) } else { cwd }
+        db_optional(db, update, 1, nonempty(project_name(source)))?
+        db_number(db, update, 2, Sql.integer(rows, 0))?
+        db_run(db, update)?
+    }
+}
+
+pub fn initialize_schema(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, schema_events_sql())?
+    for key in ["cwd", "project", "snippet"] {
+        if !has_column(db, "events", key)? {
+            db_exec(db, "ALTER TABLE events ADD COLUMN $key TEXT")?
+        }
+    }
+    let migrate = has_column(db, "sessions", "session_id")? &&
+        !db_exists(db, "SELECT 1 FROM sqlite_master WHERE name='idx_sessions_tool_id'", [])?
+    if migrate { db_exec(db, "PRAGMA legacy_alter_table=ON; ALTER TABLE sessions RENAME TO legacy_sessions")? }
+    db_exec(db, schema_sessions_sql())?
+    if migrate {
+        // Only copy columns in the new schema. Keep existing views bound to sessions.
+        let cols = db_prepare(db, "SELECT group_concat(name) FROM pragma_table_info('sessions') WHERE name IN (SELECT name FROM pragma_table_info('legacy_sessions'))")?
+        defer Sql.finish(cols)
+        if !db_next(db, cols)? { fail db_error(db) }
+        let keys = db_column(cols, 0)
+        let _ = db_next(db, cols)?
+        db_exec(db, "INSERT INTO sessions ($keys) SELECT $keys FROM legacy_sessions; DROP TABLE legacy_sessions; PRAGMA legacy_alter_table=OFF")?
+        migrate_events(db)?
+        db_exec(db, schema_backfill_sql())?
+    }
+    db_exec(db, schema_indexes_sql())?
+    let old = db_exists(db, "SELECT 1 FROM pragma_user_version WHERE user_version < 1", [])?
+    if old {
+        repair_projects(db, "sessions")?
+        repair_projects(db, "events")?
+        db_exec(db, "PRAGMA user_version=1")?
+    }
+    if old || migrate { db_exec(db, inherit_projects_sql())? }
+}
+
+test "initialize database twice" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        initialize_schema(db)?
+        initialize_schema(db)?
+    }
+}

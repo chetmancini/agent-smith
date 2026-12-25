@@ -13,13 +13,21 @@ TOOL ?=
 HELP_ASCII ?= 1
 HELP_HEADER ?= assets/agent-smith-ascii-cp-437.txt
 APP_BUN ?= bun
+BLOOD ?= blood
+APP_CLI = ./agent-smith
+export APP_BUN
+NATIVE_CLI := agent-smith-blood/agent-smith
+DASHBOARD := agent-smith-app/src/lib/dashboard
+NATIVE_SOURCES := $(wildcard agent-smith-blood/*.blood agent-smith-blood/*.c) agent-smith-blood/package.lock
+EMBEDDED_SOURCES := agent-smith-blood/build-assets.ts agent-smith-app/src/lib/storage-sql.ts scripts/lib/reporting-views.sql \
+	agent-smith-app/src/lib/agent-hosts.ts $(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) VERSION
 NPM_CONFIG_CACHE ?= /tmp/agent-smith-npm-cache
 APP_CMD ?=
 APP_ARGS ?=
 TOOL_ARG := $(if $(TOOL),--tool $(TOOL),)
 VERSION ?=
 
-.PHONY: help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
+.PHONY: blood-build blood-package blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
 
 help:
 	@$(MAKE) --no-print-directory _help HELP_MODE=full
@@ -68,8 +76,9 @@ _help:
 		print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
 		print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
 		print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
+		print_row "make build" "Build Blood and the host adapters"; \
 		print_row "make deps" "Install Bun dependencies for the local packages"; \
-		print_row "make app-doctor [APP_ARGS=--json]" "Run the standalone TS CLI doctor from the repo root"; \
+		print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
 		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop demo"; \
 		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok"; \
 		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
@@ -89,9 +98,10 @@ _help:
 		print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
 		print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
 		print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
+		print_row "make build" "Build Blood and the host adapters"; \
 		print_row "make deps" "Install Bun dependencies for the local packages"; \
 		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop sandbox demo"; \
-		print_row "make app-doctor [APP_ARGS=--json]" "Run the standalone TS CLI doctor from the repo root"; \
+		print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
 		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok"; \
 		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
 		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
@@ -103,7 +113,11 @@ _help:
 		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
 		print_section "Validation"; \
 		print_row "make shell-test" "Run the Bats suites for hooks, scripts, and metrics"; \
-		print_row "make test" "Run all tests (Bats + TypeScript packages)"; \
+		print_row "make test" "Run the native, reference and integration tests"; \
+		print_row "make blood-build" "Build the native Blood CLI"; \
+		print_row "make blood-package" "Package the native CLI and write its checksum"; \
+		print_row "make blood-test" "Compare Blood with TypeScript in isolated directories"; \
+		print_row "make blood-bench" "Benchmark both SQLite rollup implementations"; \
 		print_row "make app-test" "Run the standalone Agent Smith app test suite"; \
 		print_row "make opencode-test" "Run the OpenCode plugin test suite"; \
 		print_row "make lint" "Run the local lint suite used in CI"; \
@@ -116,8 +130,7 @@ _help:
 		print_row "make opencode-typecheck" "Run TypeScript checks for the OpenCode plugin"; \
 		print_row "make pre-push" "Run the full local validation gate before pushing"; \
 		print_section "Build And Package"; \
-		print_row "make app-cli APP_CMD=doctor [APP_ARGS=--json]" "Run the standalone TS CLI from the repo root"; \
-		print_row "make build" "Build the standalone app and the OpenCode plugin"; \
+		print_row "make app-cli APP_CMD=doctor [APP_ARGS=--json]" "Run the Agent Smith CLI from the repo root"; \
 		print_row "make app-build" "Build the standalone Agent Smith Bun CLI bundle"; \
 		print_row "make opencode-build" "Build the OpenCode plugin bundle"; \
 		print_row "make app-compile" "Build a standalone executable for the current host"; \
@@ -152,14 +165,51 @@ opencode-install:
 shell-test:
 	$(BATS) --print-output-on-failure tests/lib/metrics.bats tests/hooks/security.bats tests/hooks/integration.bats tests/scripts/schema_tools.bats tests/scripts/run_agent_skill.bats tests/scripts/release.bats tests/scripts/codex_hook_layout.bats tests/scripts/gemini_hook_layout.bats tests/scripts/readme_compatibility.bats
 
-test:
-	@$(MAKE) shell-test
-	@$(MAKE) app-test
-	@$(MAKE) opencode-test
+test: blood-test
+	@$(MAKE) shell-test AGENT_SMITH_RUNTIME=typescript
+	@$(MAKE) app-test AGENT_SMITH_RUNTIME=typescript
+	@$(MAKE) opencode-test AGENT_SMITH_RUNTIME=typescript
 
 release-test:
 	@$(MAKE) deps
 	@$(MAKE) test
+
+blood-build: $(NATIVE_CLI)
+
+$(NATIVE_CLI): $(NATIVE_SOURCES) $(EMBEDDED_SOURCES) agent-smith-blood/assets.blood
+	cd agent-smith-blood && $(BLOOD) pkg fetch && $(BLOOD) build -o agent-smith
+
+agent-smith-blood/assets.blood: $(EMBEDDED_SOURCES)
+	cd agent-smith-blood && $(APP_BUN) build-assets.ts
+
+# Build before checkout commands where the compiler is installed. Hooks never compile.
+ifneq ($(AGENT_SMITH_RUNTIME),typescript)
+ifeq ($(AGENT_SMITH_BLOOD_BIN),)
+ifneq ($(shell command -v "$(BLOOD)" 2>/dev/null),)
+app-cli app-doctor demo codex-install pi-install grok-install dashboard review improve loop refresh-schemas validate-agent-config: blood-build
+endif
+endif
+endif
+
+blood-package: blood-build
+	@set -e; \
+	name="agent-smith-$$(cat VERSION)-$$(uname -s)-$$(uname -m).tar.gz"; \
+	mkdir -p agent-smith-blood/dist; \
+	COPYFILE_DISABLE=1 tar -czf "agent-smith-blood/dist/$$name" LICENSE -C agent-smith-blood agent-smith; \
+	cd agent-smith-blood/dist && shasum -a 256 "$$name" > "$$name.sha256"; \
+	echo "Created agent-smith-blood/dist/$$name"
+
+blood-test: blood-build
+	cd agent-smith-blood && $(BLOOD) test && $(BLOOD) check && $(BLOOD) lint
+	cd agent-smith-blood && $(APP_BUN) compare.ts && $(APP_BUN) dashboard-compare.ts
+	cd agent-smith-blood && $(APP_BUN) hosts-parity.ts && $(APP_BUN) automation-parity.ts
+	cd agent-smith-blood && $(APP_BUN) live-parity.ts
+	AGENT_SMITH_RUNTIME=blood AGENT_SMITH_BLOOD_BIN="$(CURDIR)/$(NATIVE_CLI)" $(BATS) --print-output-on-failure tests/hooks tests/scripts/schema_tools.bats tests/scripts/codex_hook_layout.bats
+	AGENT_SMITH_RUNTIME=auto AGENT_SMITH_BLOOD_BIN= $(BATS) --print-output-on-failure tests/scripts/runtime.bats
+	cd opencode-plugin && AGENT_SMITH_RUNTIME=blood AGENT_SMITH_BLOOD_BIN="$(CURDIR)/$(NATIVE_CLI)" $(APP_BUN) test
+
+blood-bench: blood-build
+	cd agent-smith-blood && $(APP_BUN) compare.ts --bench
 
 app-test:
 	cd agent-smith-app && $(APP_BUN) test
@@ -169,9 +219,11 @@ opencode-test:
 
 app-format:
 	cd agent-smith-app && $(APP_BUN) run format
+	cd agent-smith-app && node_modules/.bin/biome format --config-path=biome.json ../agent-smith-blood/*.ts
 
 app-lint:
 	cd agent-smith-app && $(APP_BUN) run lint
+	cd agent-smith-app && node_modules/.bin/biome lint --config-path=biome.json --error-on-warnings ../agent-smith-blood/*.ts
 
 app-build:
 	cd agent-smith-app && $(APP_BUN) run build
@@ -179,15 +231,15 @@ app-build:
 opencode-build:
 	cd opencode-plugin && $(APP_BUN) run build
 
-build:
+build: blood-build
 	@$(MAKE) app-build
 	@$(MAKE) opencode-build
 
-app-compile:
-	cd agent-smith-app && $(APP_BUN) run build:compile
+app-compile: blood-build
+	@echo "Native CLI built at $(NATIVE_CLI)"
 
 demo:
-	cd agent-smith-app && $(APP_BUN) run src/cli.ts demo $(APP_ARGS)
+	$(APP_CLI) demo $(APP_ARGS)
 
 app-pack-check:
 	cd agent-smith-app && NPM_CONFIG_CACHE="$(NPM_CONFIG_CACHE)" $(APP_BUN) run pack:check
@@ -210,9 +262,9 @@ lint:
 			exit 1; \
 		}; \
 	done
-	$(SHELLCHECK) -x -P SCRIPTDIR hooks/*.sh hooks/lib/*.sh scripts/*.sh scripts/lib/*.sh tests/setup_suite.bash
-	$(SHFMT) -d hooks/*.sh hooks/lib/*.sh scripts/*.sh scripts/lib/*.sh tests/setup_suite.bash
-	$(MARKDOWNLINT) README.md commands/**/*.md skills/**/*.md
+	$(SHELLCHECK) -x -P SCRIPTDIR agent-smith hooks/*.sh hooks/lib/*.sh scripts/*.sh scripts/lib/*.sh tests/setup_suite.bash
+	$(SHFMT) -d agent-smith hooks/*.sh hooks/lib/*.sh scripts/*.sh scripts/lib/*.sh tests/setup_suite.bash
+	$(MARKDOWNLINT) README.md agent-smith-blood/README.md commands/**/*.md skills/**/*.md
 	@$(MAKE) actionlint
 
 actionlint:
@@ -224,6 +276,7 @@ typecheck:
 
 app-typecheck:
 	cd agent-smith-app && $(APP_BUN) run typecheck
+	cd agent-smith-app && node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --strict --skipLibCheck --types bun,node --resolveJsonModule ../agent-smith-blood/*.ts src/lib/dashboard/assets.d.ts
 
 opencode-typecheck:
 	cd opencode-plugin && $(APP_BUN) run typecheck
@@ -268,23 +321,23 @@ validate-agent-config:
 	"$(SHELL)" scripts/validate-agent-config.sh $(TOOL_ARG) --refresh
 
 codex-install:
-	$(APP_BUN) run ./agent-smith-app/src/cli.ts install-codex
+	$(APP_CLI) install-codex
 
 pi-install:
-	$(APP_BUN) run ./agent-smith-app/src/cli.ts install-pi
+	$(APP_CLI) install-pi
 
 grok-install:
-	$(APP_BUN) run ./agent-smith-app/src/cli.ts install-grok
+	$(APP_CLI) install-grok
 
 app-cli:
 	@if [ -z "$(strip $(APP_CMD))" ]; then \
 		echo "Usage: make app-cli APP_CMD=doctor [APP_ARGS=--json]" >&2; \
 		exit 1; \
 	fi
-	$(APP_BUN) run ./agent-smith-app/src/cli.ts $(APP_CMD) $(APP_ARGS)
+	$(APP_CLI) $(APP_CMD) $(APP_ARGS)
 
 app-doctor:
-	$(APP_BUN) run ./agent-smith-app/src/cli.ts doctor $(APP_ARGS)
+	$(APP_CLI) doctor $(APP_ARGS)
 
 agent-analyze:
 	AGENT_CLI="$(AGENT_CLI)" AGENT_SMITH_TOOL="$(TOOL)" SESSIONS="$(SESSIONS)" "$(SHELL)" scripts/run-agent-skill.sh analyze-config $(TOOL_ARG)
@@ -296,12 +349,12 @@ agent-upgrade-settings:
 	AGENT_CLI="$(AGENT_CLI)" AGENT_SMITH_TOOL="$(TOOL)" "$(SHELL)" scripts/run-agent-skill.sh upgrade-settings $(TOOL_ARG)
 
 dashboard:
-	@$(APP_BUN) run ./agent-smith-app/src/cli.ts dashboard $(TOOL_ARG) $(APP_ARGS)
+	@$(APP_CLI) dashboard $(TOOL_ARG) $(APP_ARGS)
 
 review:
-	@AGENT_CLI="$(AGENT_CLI)" $(APP_BUN) run ./agent-smith-app/src/cli.ts review $(TOOL_ARG) $(APP_ARGS)
+	@AGENT_CLI="$(AGENT_CLI)" $(APP_CLI) review $(TOOL_ARG) $(APP_ARGS)
 
 improve loop:
-	@AGENT_CLI="$(AGENT_CLI)" $(APP_BUN) run ./agent-smith-app/src/cli.ts $@ $(TOOL_ARG) --sessions "$(SESSIONS)" $(APP_ARGS)
+	@AGENT_CLI="$(AGENT_CLI)" $(APP_CLI) $@ $(TOOL_ARG) --sessions "$(SESSIONS)" $(APP_ARGS)
 
 agent-loop: improve

@@ -1,0 +1,105 @@
+namespace telemetry
+
+@derive(std.Json)
+priv struct Event {
+    ts: str,
+    tool: str,
+    session_id: str,
+    event_type: str,
+    metadata: std.json.Value,
+}
+
+@derive(Copy)
+priv struct Scan {
+    count: u64 = 0,
+    skipped: u64 = 0,
+    offset: u64 = 0,
+}
+
+priv fn parse_event(line: [u8]) -> Option<Event> {
+    let event: Event = std.json.decode_bytes<Event>(line) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !event.metadata.is_object() { return .None }
+    let time = std.time.parse_rfc3339(event.ts) catch {
+        std.Malformed { .. } => return .None
+    }
+    // Match Date.toISOString's UTC millisecond precision.
+    let utc = std.time.format_civil(std.time.utc(time), "%FT%T.%N")
+    event.ts = "${utc[0..23]}Z"
+    .Some(move event)
+}
+
+priv fn consume(line: [u8], mut scan: Scan, emit: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let trimmed = std.bytes.trim_ascii(line)
+    if trimmed.len == 0 { return }
+    if parse_event(trimmed) is .Some(event) {
+        scan.count += 1
+        if emit { std.sys.Stdio.write_out("${std.json.encode(event)}\n")? }
+    } else {
+        scan.skipped += 1
+    }
+}
+
+priv fn read_events(path: str, offset: u64, emit: bool) -> Scan
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Scan {},
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let position = if offset > size { 0 } else { offset }
+    let scan = Scan { offset: position }
+    let block = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    while position < size {
+        block.clear()
+        let n = std.sys.Fs.read_at(fd, position, std.num.min(size - position, 65536), mut block)?
+        if n == 0 { break }
+        let bytes = block.view_of()
+        let start: u64 = 0
+        while start < n {
+            let end = std.bytes.find_byte(bytes, start, n, 10)
+            if end == n {
+                pending.push_bytes(bytes[start..n])
+                break
+            }
+            if pending.is_empty() {
+                consume(bytes[start..end], mut scan, emit)?
+            } else {
+                pending.push_bytes(bytes[start..end])
+                consume(pending.view_of(), mut scan, emit)?
+                pending.clear()
+            }
+            start = end + 1
+            // Commit only through LF. Re-read any unfinished bytes on the next poll.
+            scan.offset = position + start
+        }
+        position += n
+    }
+    scan
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 3 || (args.len() == 3 && args[2] != "--events") {
+        std.sys.Stdio.eprintln("usage: telemetry FILE BYTE_OFFSET [--events]")
+        return 2
+    }
+    let scan = read_events(args[0], std.num.parse_u64(args[1])?, args.len() == 3)?
+    std.sys.Stdio.write_out("{\"count\":${scan.count},\"nextOffset\":${scan.offset},\"skippedLines\":${scan.skipped}}\n")?
+    0
+}
+
+test "only complete nonblank lines advance the event or skipped count" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("events", "bad\n \r\npartial")?
+        let scan = read_events("events", 0, false)?
+        assert scan.offset == 7
+        assert scan.count == 0
+        assert scan.skipped == 1
+    }
+}

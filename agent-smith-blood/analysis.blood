@@ -1,0 +1,117 @@
+namespace smith
+
+priv struct AnalysisOptions {
+    tool: str = "",
+    project: str = "",
+    sessions: u64 = 50,
+    llm: bool = false,
+    settings: bool = false,
+    automatic: bool = false,
+}
+
+priv fn write_analysis(dir: str, o: AnalysisOptions)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let date = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%F")
+    let label = if o.tool.is_empty() { "" } else { "-${o.tool}" }
+    let base = std.path.join(dir, "reports/$date$label-analysis")
+    let db_path = std.path.join(dir, "rollup.db")
+    if !host_exists(db_path) { fail Error { message: "Metrics database not found at $db_path. Run rollup first." } }
+    ensure_layout(dir)?
+    let summary = {
+        let db = db_open(db_path)?
+        defer db_close(db)
+        db_exec(db, "BEGIN")?
+        analysis_metrics(db, o)?
+    }
+    let filters: Vec<str> = []
+    if !o.project.is_empty() { filters.push("project: ${o.project}") }
+    if !o.tool.is_empty() { filters.push("tool: ${o.tool}") }
+    let scope = std.text.join(filters, ", ")
+    let text = if o.llm {
+        analysis_llm(o, scope, summary, date)?
+    } else {
+        let title = if scope.is_empty() { "" } else { " ($scope)" }
+        let host = if o.tool.is_empty() { "" } else { " for ${o.tool}" }
+        "# Config Metrics Report (raw) — $date$title\nLast ${o.sessions} sessions analyzed$host.\n\n$summary\n"
+    }
+    let i: u64 = 1
+    loop {
+        let path = if i == 1 { "$base.md" } else { "$base-$i.md" }
+        let fd = std.sys.Fs.open(path, .CreateNew) catch {
+            std.sys.IoError { kind: .Exists, .. } => { i += 1; continue },
+            _ => ?
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        let kind = if o.llm { "Report" } else { "Raw report" }
+        std.sys.Stdio.write_out("$kind saved: $path\n")?
+        break
+    }
+}
+
+pub fn analyze_config(args: Vec<str>, dir: str)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let o = AnalysisOptions { tool: host_env("AGENT_SMITH_TOOL", "") }
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--llm" { o.llm = true; continue }
+        if flag == "--include-settings" { o.settings = true; continue }
+        if flag == "--auto" { o.automatic = true; continue }
+        if flag == "--help" || flag == "-h" {
+            std.sys.Stdio.write_out("Usage: analyze-config [--sessions N] [--project NAME] [--tool HOST] [--llm] [--include-settings] [--auto]\n")?
+            return
+        }
+        if i == args.len() { fail Error { message: "Missing value for $flag" } }
+        match flag {
+            "--tool" => o.tool = args[i].clone(),
+            "--sessions" => o.sessions = std.num.parse_u64(args[i]) ?? 0,
+            "--project" => o.project = args[i].clone(),
+            _ => fail Error { message: "Unknown analysis flag $flag" }
+        }
+        i += 1
+    }
+    if o.sessions == 0 || (!o.tool.is_empty() && !host_tools().contains(o.tool)) {
+        fail Error { message: "Expected a supported host and positive session count" }
+    }
+    if o.llm { o.tool = detect_tool(o.tool, host_cwd()?)? }
+    write_analysis(dir, o)?
+}
+
+pub fn analyze_trigger(dir: str)
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    if host_env("AUTO_ANALYZE_ENABLED", "0") != "1" || host_env("AGENT_METRICS_ENABLED","1") != "1" { return }
+    let host = host_env("AGENT_SMITH_TOOL", "claude")
+    let threshold = std.num.parse_u64(host_env("ANALYZE_THRESHOLD", "50")) ?? 0
+    if !host_tools().contains(host) || threshold == 0 { fail Error { message: "Invalid auto-analysis options" } }
+    ensure_layout(dir)?
+    let pending: Option<AnalysisOptions> = .None
+    std.sys.Fs.with_lock(std.path.join(dir,".analysis.lock"), .Exclusive) {
+        let _ = rollup(dir, true)?
+        rollup_costs(dir)?
+        let db = db_open(std.path.join(dir, "rollup.db"))?
+        defer db_close(db)
+        let count = db_scalar_i64(db, """
+            SELECT count(DISTINCT session_id) AS n FROM events
+            WHERE tool=?1 AND event_type='session_start' AND ts > coalesce(
+                (SELECT max(ts) FROM events WHERE tool=?1 AND event_type='analysis_run'), '1970-01-01')
+            """, [host.clone()])?
+        let n = (count ?? 0).to_u64()
+        if n >= threshold {
+            let mode = host_env("AUTO_ANALYZE_MODE", "raw")
+            pending = .Some(AnalysisOptions { tool: host.clone(), sessions: n, llm: mode == "llm", automatic: true,
+                settings: host_env("AUTO_ANALYZE_INCLUDE_SETTINGS", "0") == "1" })
+            let meta = std.json.object()
+            meta.push("mode", .Str(mode.clone()))
+            meta.push("sessions", std.json.Value.from_u64(n))
+            meta.push("trigger", .Str("auto"))
+            append_event(dir, Event { ts: now_iso(), tool: host.clone(), session_id: session_key(""),
+                event_type: "analysis_run", metadata: meta.finish() })?
+        }
+    }?
+    if pending is .Some(o) { analysis_dispatch(o)? }
+}

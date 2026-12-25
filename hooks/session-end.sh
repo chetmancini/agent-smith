@@ -8,7 +8,7 @@ set -euo pipefail
 _script="${BASH_SOURCE[0]}"
 [ -L "$_script" ] && _script="$(readlink "$_script")"
 SCRIPT_DIR="$(cd "$(dirname "$_script")" && pwd)"
-source "${SCRIPT_DIR}/lib/metrics.sh"
+source "${SCRIPT_DIR}/lib/dispatch.sh" session-end
 
 input=$(cat)
 reason=$(echo "$input" | jq -r '.reason // "unknown"')

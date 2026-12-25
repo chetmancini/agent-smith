@@ -18,6 +18,19 @@ Agent Smith:
 - Generates agent-backed analysis reports by agent or project
 - Helps apply safe config improvements and surfaces larger changes for review
 
+## Run from a checkout
+
+[Blood](agent-smith-blood/README.md) is the default CLI after building. Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, SQLite development headers and Bun. From the repository root run
+
+```sh
+make deps
+make build
+./agent-smith --runtime
+./agent-smith report
+```
+
+The launcher, checkout hooks and local OpenCode plugin prefer the built executable. On a machine without a build they keep using the existing TypeScript and shell implementations. To switch back for a session, set `AGENT_SMITH_RUNTIME=typescript`. Both runtimes resume the same log and SQLite history in `~/.config/agent-smith` or `METRICS_DIR`. Use [isolated replay](agent-smith-blood/README.md#compare-a-local-log) for side-by-side tests.
+
 ## Activity dashboard
 
 With the [CLI](agent-smith-app/README.md#distribution) on your PATH, run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity.
@@ -33,10 +46,10 @@ The [CLI dashboard](agent-smith-app/README.md#activity-dashboard) shows session 
 
 ## Improvement loop
 
-From this checkout, run `make deps` once. Start with a local report or a review before requesting edits.
+After building, start with a local report or a review before requesting edits.
 
 ```bash
-bun run ./agent-smith-app/src/cli.ts report
+./agent-smith report
 make improve TOOL=all
 make loop TOOL=codex SESSIONS=25 APP_ARGS='--repo-root /path/to/site --project site --iterations 2'
 ```
@@ -75,7 +88,7 @@ claude plugins install agent-smith@agent-smith
 Install from a local clone:
 
 ```bash
-bun run ./agent-smith-app/src/cli.ts install-codex
+./agent-smith install-codex
 ```
 
 Or:
@@ -128,7 +141,7 @@ For a local checkout instead of the published package:
 Install from a local clone:
 
 ```bash
-bun run ./agent-smith-app/src/cli.ts install-pi
+./agent-smith install-pi
 ```
 
 Or:
@@ -155,7 +168,7 @@ Grok uses a plugin + project `.grok/` files for hooks (telemetry) and skills (an
 Install from a local clone:
 
 ```bash
-bun run ./agent-smith-app/src/cli.ts install-grok
+./agent-smith install-grok
 ```
 
 Or:
@@ -236,14 +249,14 @@ make agent-upgrade-settings TOOL=codex
 make app-doctor
 ```
 
-The standalone TypeScript CLI also runs directly from a checkout.
+Use the checkout launcher for the CLI. Run `./agent-smith --runtime` to check which implementation it selected.
 
 ```bash
-bun run ./agent-smith-app/src/cli.ts doctor
-bun run ./agent-smith-app/src/cli.ts report
-bun run ./agent-smith-app/src/cli.ts improve --tool codex
-bun run ./agent-smith-app/src/cli.ts loop --tool codex
-bun run ./agent-smith-app/src/cli.ts install-grok
+./agent-smith doctor
+./agent-smith report
+./agent-smith improve --tool codex
+./agent-smith loop --tool codex
+./agent-smith install-grok
 ```
 
 ## How It Works
@@ -319,7 +332,7 @@ When the host provides structured shell-failure payloads, Agent Smith records co
 
 ### Session Cost
 
-Token usage and estimated USD cost are calculated during rollup, not during the hook itself. Session start stores the transcript path, and rollup re-reads transcripts so repeated runs can capture partial progress from an in-flight session.
+Session start stores the transcript path. Stop hooks snapshot token usage and estimated USD cost as a session progresses. The draining rollup persists usage in SQLite and retries when the matching host session has yet to arrive.
 
 ## Data Location
 
@@ -340,7 +353,8 @@ Token usage and estimated USD cost are calculated during rollup, not during the 
 
 | Path | Purpose |
 | --- | --- |
-| `agent-smith-app/` | Standalone TypeScript CLI and shared runtime |
+| `agent-smith-blood/` | Native CLI, SQLite rollup and cross-runtime tests |
+| `agent-smith-app/` | TypeScript fallback, npm CLI and shared offline dashboard assets |
 | `.claude-plugin/` | Claude Code manifest |
 | `.codex-plugin/` | Codex manifest |
 | `gemini-extension/` | Gemini CLI extension |
@@ -356,6 +370,7 @@ Token usage and estimated USD cost are calculated during rollup, not during the 
 
 ### Maintainer Dependencies
 
+- Blood 0.0.22, Clang 16+ and SQLite with development headers for the native CLI
 - `bun` for the standalone app, the OpenCode plugin, and TypeScript checks
 - `bats` for the shell test suites
 - `jq` for JSON validation and release helpers
@@ -382,6 +397,8 @@ Targeted local checks:
 
 ```bash
 make test
+make blood-test
+make blood-bench
 make lint
 make format-check
 make typecheck
@@ -389,7 +406,7 @@ make typecheck
 
 ### Releases
 
-Agent Smith now uses [`VERSION`](VERSION) as the single release source of truth.
+Agent Smith uses [`VERSION`](VERSION) for the native executable and package manifests. `make blood-package` writes a host-specific archive and checksum in `agent-smith-blood/dist/`. Packaging is local and separate from publishing.
 
 ```bash
 # one-command release: run tests, bump, commit, tag, push, and publish notes

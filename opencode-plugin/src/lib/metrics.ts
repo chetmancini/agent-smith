@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, appendFileSync, writeFileSync, readFileSync, chm
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { dispatchMetric } from "./native"
 
 // Configuration - use getters for testability (env vars can be set per-test)
 function isMetricsEnabled(): boolean {
@@ -17,7 +18,7 @@ function isMetricsEnabled(): boolean {
 }
 
 function getMetricsDir(): string {
-  return process.env.METRICS_DIR ?? join(homedir(), ".config", "agent-smith")
+  return process.env.METRICS_DIR || join(process.env.HOME || homedir(), ".config", "agent-smith")
 }
 
 function getMetricsFile(): string {
@@ -155,18 +156,16 @@ export function emitMetric(eventType: string, metadata: Record<string, unknown>,
   try {
     ensureMetricsDir()
 
-    const resolvedSessionId = resolveDerivedSessionId(sessionId) ?? deriveSessionId("")
-    const ts = new Date().toISOString()
-
-    const line = JSON.stringify({
-      ts,
+    const event = {
+      ts: new Date().toISOString(),
       tool: TOOL_NAME,
-      session_id: resolvedSessionId,
+      session_id: resolveDerivedSessionId(sessionId) ?? deriveSessionId(""),
       event_type: eventType,
       metadata: sanitizeMetricValue(metadata),
-    })
-
-    appendFileSync(getMetricsFile(), line + "\n", { mode: 0o600 })
+    }
+    if (dispatchMetric(event, getMetricsDir()) === "fallback") {
+      appendFileSync(getMetricsFile(), JSON.stringify(event) + "\n", { mode: 0o600 })
+    }
   } catch {
     // Silently ignore — never block the agent
   }
