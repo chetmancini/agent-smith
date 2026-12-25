@@ -40,6 +40,19 @@ priv fn report_clean(value: str) -> str {
     out
 }
 
+// Fit complete graphemes into terminal columns after control removal.
+priv fn report_prefix(clean: str, width: u64) -> str {
+    let at: u64 = 0
+    let cells: u64 = 0
+    while at < clean.len() {
+        let next = std.text.next_grapheme(clean,at)
+        cells += std.text.grapheme_width(clean[at..next])
+        if cells > width { break }
+        at = next
+    }
+    clean[0..at].clone()
+}
+
 priv fn report_string(row: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
     report_clean(row.str_or(key,fallback)?)
 }

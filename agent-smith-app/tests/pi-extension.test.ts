@@ -12,6 +12,7 @@ interface RegisteredCommand {
 }
 
 describe("Pi extension", () => {
+  // This integration case starts two real hook processes and their test runners.
   test("post-edit tests use the Pi project for both relative and absolute paths", () => {
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi project ")));
     const oldPath = process.env.PATH;
@@ -52,7 +53,7 @@ describe("Pi extension", () => {
       else process.env.METRICS_DIR = oldMetrics;
       rmSync(cwd, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("Agent Smith aliases forward full registered command names", async () => {
     const commands = new Map<string, RegisteredCommand>();

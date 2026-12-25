@@ -103,7 +103,7 @@ priv fn demo_apply(d: Demo) -> (str, str)
     needs { Sql, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError, std.Malformed } {
     let db = db_open(std.path.join(d.metrics, "rollup.db"))?
     defer db_close(db)
-    auto_init(db)?
+    db_exec(db, schema_history_sql())?
     let ids: Vec<str> = ["tighten-request-contract", "document-full-loop-demo"]
     let titles = ["Tighten the opening operator contract", "Document the full-loop demo workflow"]
     let files = ["AGENTS.md", "README.md"]
@@ -119,7 +119,7 @@ priv fn demo_apply(d: Demo) -> (str, str)
         std.sys.write_text(path, after)?
         if std.sys.Fs.read_text(path)? != after { fail Error { message: "Demo validation failed for $path" } }
         let changed = std.json.encode<Vec<str>>([files[i].clone()])
-        let _ = db_rows(db, """
+        db_write(db, """
             INSERT INTO recommendation_attempts
               (repo_root,tool,fingerprint,run_id,iteration_index,recorded_at,state,recommendation_id,
                title,apply_summary,evaluation_summary,changed_files_json)

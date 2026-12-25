@@ -1,20 +1,27 @@
 namespace smith
 
-// Read SQLite-generated JSON directly rather than escaping it as a second JSON string.
-priv fn dashboard_array(db: u64, sql: str) -> str needs { Sql } fails { Error } {
+// Each result row is one SQLite JSON value. Validate and append it directly to
+// the final document to avoid holding a second copy of the activity log.
+priv fn dashboard_array(db: u64, mut out: std.json.Writer, key: str, sql: str)
+    needs { Sql } fails { Error, std.json.Bad } {
     let stmt = db_prepare(db, sql)?
     defer Sql.finish(stmt)
-    let result = "["
-    while db_next(db, stmt)? {
-        if result.len() > 1 { result.push(",") }
-        result.push(db_column(stmt,0))
-    }
-    result.push("]")
-    result
+    out.key(key)
+    out.begin_array()
+    while db_next(db, stmt)? { out.raw(db_column(stmt, 0))? }
+    out.end_array()
 }
 
-priv fn dashboard_snapshot(db: u64, html: bool) -> str needs { Sql } fails { Error } {
-    let activity = dashboard_array(db, """
+priv fn dashboard_snapshot(db: u64, html: bool, generated: str) -> str
+    needs { Sql } fails { Error, std.json.Bad } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("generatedAt", generated)
+    report_fields(db, mut out, """
+        SELECT json_patch('{}',json_object('tool',nullif(tool,''),'project',nullif(project,''),'days',nullif(days,0))) AS scope
+        FROM scope
+        """)?
+    dashboard_array(db, mut out, "activity", """
         SELECT json_patch(json_object('id',a.id,'tool',a.tool,'project',a.project,'at',at,'firstAt',firstAt,
           'events',events,'calls',calls,'issues',issues,'subagents',subagents,'clarifications',clarifications,
           'compressions',compressions,'signals',(SELECT json_group_array(signal) FROM (
@@ -29,18 +36,16 @@ priv fn dashboard_snapshot(db: u64, html: bool) -> str needs { Sql } fails { Err
             'usage',json(CASE WHEN u.seq IS NOT NULL THEN json_object('input',input,'output',output,'cost',cost) END)))
           FROM activity a LEFT JOIN usage u USING(seq) ORDER BY a.seq
         """)?
-    let issues = dashboard_array(db, """
+    dashboard_array(db, mut out, "issues", """
         SELECT json_patch(json_object('tool',r.tool,'project',r.project,'id',i.id,'at',at,'kind',issue,
           'operation',coalesce(operation,issue)),json_object('detail',CASE WHEN typeof(detail)='text' THEN substr(detail,1,320) END))
           FROM raw r JOIN ids i USING(sid) WHERE issue IS NOT NULL ORDER BY r.seq DESC
         """)?
-    let fixes = dashboard_fix_rows(db, html)?
-    let capability_key = if html { "capabilities" } else { "coverage" }
-    let coverage = dashboard_capabilities(db,html)?
-    let scope = dashboard_array(db, """
-        SELECT json_patch('{}',json_object('tool',nullif(tool,''),'project',nullif(project,''),'days',nullif(days,0))) FROM scope
-        """)?
-    "\"scope\":${scope[1..scope.len()-1]},\"activity\":$activity,\"issues\":$issues,\"fixes\":$fixes,\"$capability_key\":$coverage"
+    dashboard_fix_rows(db, mut out, html)?
+    dashboard_capabilities(db, mut out, html)?
+    if !html { dashboard_summary(db, mut out)? }
+    out.end_object()
+    out.finish()
 }
 
 priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
@@ -53,12 +58,10 @@ priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
     dashboard_activity(db)?
     dashboard_coverage(db)?
     let html = opts.format == "html"
-    let source = "{\"generatedAt\":\"${now_iso()}\",${dashboard_snapshot(db,html)?}"
+    let source = dashboard_snapshot(db, html, now_iso())?
     if html {
-        source.push("}")
         return dashboard_template().replace("__SMITH_SNAPSHOT__",source.replace("<","\\u003c"))
     }
-    source.push(",${dashboard_summary(db)?}}")
     if opts.format == "json" { return "${std.json.format_pretty(source)?}\n" }
     dashboard_text(source, opts.width)?
 }

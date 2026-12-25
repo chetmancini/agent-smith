@@ -20,29 +20,12 @@ test "validation status" {
     assert std.json.encode(val).contains("parseError")
 }
 
-priv fn schema_name(tool: str) -> str {
-    match tool {
-        "claude" => "claude-code-settings",
-        "gemini" => "gemini-cli-settings",
-        "codex" => "codex-config",
-        "opencode" => "opencode-config",
-        "pi" => "pi-settings",
-        _ => "grok-config",
-    }
+priv fn schema_path(host: HostDefinition) -> str needs { std.sys.Env } fails { Error } {
+    "${host_home()?}/.config/agent-smith/schemas/${host.schema}.schema.json"
 }
 
 pub fn host_schema_path(tool: str) -> str needs { std.sys.Env } fails { Error } {
-    "${host_home()?}/.config/agent-smith/schemas/${schema_name(tool)}.schema.json"
-}
-
-priv fn schema_url(tool: str) -> str {
-    match tool {
-        "claude" => "https://json.schemastore.org/claude-code-settings.json",
-        "gemini" => "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json",
-        "codex" => "https://developers.openai.com/codex/config-schema.json",
-        "opencode" => "https://opencode.ai/config.json",
-        _ => "bundled://schemas/${schema_name(tool)}.schema.json",
-    }
+    schema_path(host_definition(tool)?)?
 }
 
 priv fn schema_download(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
@@ -63,23 +46,21 @@ priv struct HostCache {
     metadata: std.json.Value,
 }
 
-// A schema diff only needs the host schema. Fetch the OpenCode reference
-// for a full refresh or when an installed configuration will be checked by AJV.
-priv fn schema_needs_models(tool: str, root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    tool == "opencode" && std.sys.which("ajv", .BinaryOnly).is_some() && !host_configs(tool, root)?.is_empty()
-}
-
-priv fn schema_cache(tool: str, refresh: bool, models_needed: bool) -> HostCache
+priv fn schema_cache(tool: str, refresh: bool, full_refresh: bool, configs: Vec<str>) -> HostCache
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
     fails { Error, std.sys.IoError, std.Malformed } {
-    let path = host_schema_path(tool)?
+    let host = host_definition(tool)?
+    let file = "${host.schema}.schema.json"
+    let url = if host.remote.is_empty() { "bundled://schemas/$file" } else { host.remote.clone() }
+    let path = schema_path(host)?
     let dir = std.path.parent(path) ?? "."
-    let meta = "$dir/${schema_name(tool)}.schema.metadata.json"
+    let meta = "$dir/${host.schema}.schema.metadata.json"
     let reference = "$dir/models-dev-model.schema.json"
+    // Only full refreshes and AJV validation need OpenCode's external reference.
+    let models_needed = tool == "opencode" && (full_refresh || (!configs.is_empty() && std.sys.which("ajv", .BinaryOnly).is_some()))
     if refresh || !host_exists(path) || (models_needed && !host_exists(reference)) {
-        let url = schema_url(tool)
-        let body = if url.starts_with("bundled:") {
-            let raw = std.sys.Fs.read_text("${host_repo()?}/schemas/${schema_name(tool)}.schema.json")?
+        let body = if host.remote.is_empty() {
+            let raw = std.sys.Fs.read_text("${host_repo()?}/schemas/$file")?
             std.json.encode_pretty(host_parse(raw, false)?)
         } else { schema_download(url)? }
         std.sys.Fs.make_dir_all(dir)?
@@ -90,7 +71,7 @@ priv fn schema_cache(tool: str, refresh: bool, models_needed: bool) -> HostCache
         let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
         let metadata = std.json.object()
         metadata.push("tool", .Str(tool.clone()))
-        metadata.push("schema_url", .Str(url))
+        metadata.push("schema_url", .Str(url.clone()))
         metadata.push("schema_path", .Str(path.clone()))
         metadata.push("fetched_at", .Str("${stamp[0..23]}Z"))
         std.sys.write_text(path, body)?
@@ -98,12 +79,12 @@ priv fn schema_cache(tool: str, refresh: bool, models_needed: bool) -> HostCache
     }
     let info = host_read(meta)
     let valid = host_str(info, "tool") == tool && host_str(info, "schema_path") == path &&
-        host_str(info, "schema_url") == schema_url(tool) && (try std.time.parse_rfc3339(host_str(info, "fetched_at"))).is_ok()
+        host_str(info, "schema_url") == url && (try std.time.parse_rfc3339(host_str(info, "fetched_at"))).is_ok()
     // Cache files may have other local fields. Never forward them as agent evidence.
     let metadata = std.json.object()
     let keys: Vec<str> = ["tool", "schema_url", "schema_path", "fetched_at"]
     for k in keys { metadata.push(k, host_get(info, k)) }
-    HostCache { tool: tool.clone(), toolLabel: host_label(tool), schemaPath: path, metadataPath: meta,
+    HostCache { tool: tool.clone(), toolLabel: host.label, schemaPath: path, metadataPath: meta,
         metadata: if valid { metadata.finish() } else { .Null } }
 }
 
@@ -122,7 +103,7 @@ priv fn schema_ajv(cache: HostCache, value: std.json.Value, mut cfg: HostValidat
     cmd.args = ["validate", "-s", cache.schemaPath.clone(), "-d", data, "--spec=$spec"]
     if cache.tool == "opencode" {
         cmd.args.push("-r")
-        cmd.args.push(cache.schemaPath.replace("opencode-config.schema.json", "models-dev-model.schema.json"))
+        cmd.args.push("${std.path.parent(cache.schemaPath) ?? "."}/models-dev-model.schema.json")
     }
     let out = std.sys.Process.run_status(cmd)?
     cfg.schemaCheckMode = "ajv"
@@ -189,190 +170,19 @@ priv fn schema_document(cache: HostCache) -> std.json.Value needs { std.sys.Fs }
     schema
 }
 
-priv fn schema_validate(cache: HostCache, root: str) -> (HostReport, std.json.Value)
+priv fn schema_validate(cache: HostCache, configs: Vec<str>) -> (HostReport, std.json.Value)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let schema = schema_document(cache)?
     let props = host_get(schema, "properties")
     let report = HostReport { tool: cache.tool.clone(), toolLabel: cache.toolLabel.clone(),
         schemaPath: cache.schemaPath.clone(), metadata: cache.metadata.clone() }
-    for path in host_configs(cache.tool, root)? {
+    for path in configs {
         let (cfg, _) = schema_config(cache, props, path)?
         if report.status == "no-configs" { report.status = "valid" }
         if cfg.parseStatus == "invalid" || cfg.schemaCheckStatus == "invalid" { report.status = "invalid" }
         report.configs.push(move cfg)
     }
     (move report, move schema)
-}
-
-priv fn host_redacted(v: std.json.Value) -> str {
-    let out: Vec<str> = []
-    if v.is_object() {
-        let secrets: Vec<str> = ["apikey", "accesskey", "token", "secret", "password", "passwd",
-            "passphrase", "auth", "cookie", "credential", "privatekey", "bearer", "headers"]
-        for k in host_keys(v) {
-            let lower = ""
-            for i in 0..k.len() {
-                if std.text.is_ascii_alpha(k.byte(i)) {
-                    lower.push(k[i..i+1])
-                }
-            }
-            lower = std.text.ascii_lower_str(lower)
-            let secret = lower == "key" || lower == "env" || lower == "environment"
-            for word in secrets { if lower.contains(word) { secret = true } }
-            let child = if secret { "\"[REDACTED]\"" } else { host_redacted(host_get(v, k)) }
-            out.push("${std.json.encode(k)}:$child")
-        }
-        return "{${std.text.join(out, ",")}}"
-    }
-    if v.is_array() {
-        for i in 0..v.len() { out.push(host_redacted(v.at(i) ?? .Null)) }
-        return "[${std.text.join(out, ",")}]"
-    }
-    std.json.encode(v)
-}
-
-@derive(Copy)
-pub struct HostOptions { refresh: bool, settings: bool }
-
-pub fn host_evidence(tool: str, root: str, options: HostOptions) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
-    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let cache = schema_cache(tool, options.refresh, schema_needs_models(tool, root)?)?
-    let props = host_get(schema_document(cache)?, "properties")
-    let descriptions = std.json.object()
-    let keys = host_keys(props)
-    for k in keys {
-        if host_get(host_get(props, k), "description").as_str() is .Some(text) {
-            descriptions.push(k, .Str(text[0..text.floor_char_boundary(std.num.min(300, text.len()))].clone()))
-        }
-    }
-    let schema = std.json.object()
-    schema.push("schemaPath", .Str(cache.schemaPath.clone()))
-    schema.push("metadata", cache.metadata)
-    schema.push("topLevelKeys", std.json.Value.parse(std.json.encode(keys))?)
-    schema.push("schemaDescriptionByKey", descriptions.finish())
-    let files: Vec<std.json.Value> = []
-    // Parser and AJV diagnostics can echo private settings. Only include named fields,
-    // and redact the same snapshot we validated instead of opening the file again.
-    let allowed: Vec<str> = ["configPath", "parseMode", "parseStatus", "schemaCheckStatus", "schemaCheckMode",
-        "unknownTopLevelKeys", "deprecatedTopLevelKeys", "availableTopLevelKeys", "currentTopLevelKeys"]
-    for path in host_configs(tool, root)? {
-        let (cfg, value) = schema_config(cache, props, path)?
-        let item = std.json.object()
-        let obj = std.json.Value.parse(std.json.encode(cfg))?
-        for k in allowed { item.push(k, host_get(obj, k)) }
-        let safe = if options.settings && cfg.parseStatus == "valid" {
-            std.json.Value.parse(host_redacted(value))?
-        } else { std.json.Value.Null }
-        item.push("redactedConfig", safe)
-        files.push(item.finish())
-    }
-    "{\"schema\":${std.json.encode(schema.finish())},\"config\":{\"files\":${std.json.encode(files)}}}"
-}
-
-test "agent evidence redacts sensitive keys nested inside arrays" {
-    let val = host_parse(r#"{"profiles":[{"api_key":"hidden","x":true,"private:key":"abc"}]}"#, false)?
-    assert host_redacted(val) == r#"{"profiles":[{"api_key":"[REDACTED]","private:key":"[REDACTED]","x":true}]}"#
-}
-
-@derive(std.Json)
-priv struct HostIssue {
-    key: str,
-    kind: str,
-    configPaths: Vec<str>,
-    description: Option<str>,
-}
-
-@derive(std.Json)
-priv struct HostFeature {
-    key: str,
-    configPaths: Vec<str>,
-    description: Option<str>,
-    defaultValue: std.json.Value,
-}
-
-@derive(std.Json)
-priv struct HostPlan {
-    tool: str,
-    toolLabel: str,
-    schemaPath: str,
-    metadata: std.json.Value,
-    validation: HostReport,
-    newFeatures: Vec<HostFeature> = [],
-    investigateLater: Vec<HostFeature> = [],
-    issues: Vec<HostIssue> = [],
-    implementationPlan: Vec<str> = [],
-    summary: str = "",
-}
-
-priv fn schema_plural(n: u64, term: str) -> str {
-    if n == 1 { "1 $term" } else { "$n ${term}s" }
-}
-
-priv fn schema_plan(move report: HostReport, props: std.json.Value) -> HostPlan {
-    let plan = HostPlan { tool: report.tool.clone(), toolLabel: report.toolLabel.clone(),
-        schemaPath: report.schemaPath.clone(), metadata: report.metadata.clone(), validation: move report }
-    let issue_paths: Vec<str> = []
-    let feature_paths: Vec<str> = []
-    let kinds: Vec<str> = ["deprecated", "unknown", "available"]
-    for kind in kinds {
-        let keys: Vec<str> = []
-        for cfg in plan.validation.configs {
-            let items = match kind {
-                "deprecated" => cfg.deprecatedTopLevelKeys.clone(),
-                "unknown" => cfg.unknownTopLevelKeys.clone(),
-                _ => cfg.availableTopLevelKeys.clone(),
-            }
-            for key in items { if !keys.contains(key) { keys.push(key.clone()) } }
-        }
-        // Upgrade proposals sort display names case-insensitively, like the CLI.
-        keys.sort_by { a, b => std.text.cmp(std.text.lower(a), std.text.lower(b)) }
-        for key in keys {
-            let paths: Vec<str> = []
-            for cfg in plan.validation.configs {
-                let matches = match kind {
-                    "deprecated" => cfg.deprecatedTopLevelKeys.contains(key),
-                    "unknown" => cfg.unknownTopLevelKeys.contains(key),
-                    _ => cfg.availableTopLevelKeys.contains(key),
-                }
-                if !matches || paths.contains(cfg.configPath) { continue }
-                paths.push(cfg.configPath.clone())
-                if kind == "available" {
-                    if !feature_paths.contains(cfg.configPath) { feature_paths.push(cfg.configPath.clone()) }
-                } else if !issue_paths.contains(cfg.configPath) { issue_paths.push(cfg.configPath.clone()) }
-            }
-            paths.sort()
-            let prop = host_get(props, key)
-            let desc = host_str(prop, "description").trim()
-            let description: Option<str> = if desc.is_empty() { .None } else { .Some(move desc) }
-            if kind == "available" {
-                plan.investigateLater.push(HostFeature { key: key.clone(), configPaths: move paths,
-                    description: move description, defaultValue: host_get(prop, "default") })
-            } else {
-                plan.issues.push(HostIssue { key: key.clone(), kind: kind.clone(),
-                    configPaths: move paths, description: move description })
-            }
-        }
-    }
-    issue_paths.sort()
-    feature_paths.sort()
-    plan.implementationPlan.push("Rerun agent-smith validate-agent-config --tool ${plan.tool} --refresh after each config change to keep the cached schema current.")
-    if plan.validation.status == "invalid" {
-        plan.implementationPlan.push("Fix parse or schema validation failures before changing settings coverage.")
-    }
-    let issues = plan.issues.len()
-    if issues > 0 { plan.implementationPlan.push("Remove or migrate deprecated/unknown keys in ${std.text.join(issue_paths, ", ")}.") }
-    let features = plan.investigateLater.len()
-    if features > 0 {
-        plan.implementationPlan.push("Review unset schema keys in ${std.text.join(feature_paths, ", ")} and explicitly adopt only the ones that match your current workflow.")
-    }
-    if plan.implementationPlan.len() == 1 {
-        plan.implementationPlan.push("No schema drift detected; keep the current config and refresh the schema periodically.")
-    }
-    let drift = if issues == 0 { "no deprecated or unknown keys" } else { "${schema_plural(issues, "drift item")} found" }
-    let unset = if features == 0 { "no unset top-level schema keys" } else { "${schema_plural(features, "unset schema key")} to review" }
-    plan.summary = "${schema_plural(plan.validation.configs.len(), "config file")} checked; $drift; $unset"
-    plan
 }
 
 priv fn schema_list(keys: Vec<str>) -> str {
@@ -419,29 +229,6 @@ priv fn schema_validation_text(report: HostReport, shell: bool, permissive: bool
     out
 }
 
-priv fn schema_plan_text(plan: HostPlan) -> str {
-    let out = schema_header("Settings Upgrade Plan", plan.validation)
-    out.push("\nSummary\n  ${plan.summary}\n\nNew Features Worth Adopting\n  None identified automatically\n")
-    out.push("\nDeprecations and Removals\n")
-    if plan.issues.is_empty() { out.push("  None\n") }
-    for item in plan.issues {
-        out.push("- ${item.key} (${item.kind})\n  Config: ${std.text.join(item.configPaths, ", ")}\n")
-        if item.description is .Some(text) { out.push("  Description: $text\n") }
-    }
-    out.push("\nInvestigate Later\n")
-    if plan.investigateLater.is_empty() { out.push("  None\n") }
-    for feature in plan.investigateLater {
-        out.push("- ${feature.key}\n  Config: ${std.text.join(feature.configPaths, ", ")}\n")
-        if feature.description is .Some(text) { out.push("  Description: $text\n") }
-        if !feature.defaultValue.is_null() { out.push("  Default: ${std.json.encode(feature.defaultValue)}\n") }
-    }
-    out.push("\nImplementation Plan\n")
-    for i in 0..plan.implementationPlan.len() {
-        out.push("${i+1}. ${plan.implementationPlan[i]}\n")
-    }
-    out
-}
-
 pub fn schema_cli(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
     fails { Error, std.sys.IoError, std.Malformed } {
@@ -478,14 +265,14 @@ pub fn schema_cli(args: Vec<str>) -> u8
         if logical.starts_with("/") && (std.sys.Fs.resolve(logical) ?? "") == root { root = move logical }
     }
     let tool = detect_tool(explicit, root)?
-    let models_needed = (fetch && tool == "opencode") || schema_needs_models(tool, root)?
-    let cache = schema_cache(tool, refresh, models_needed)?
+    let configs = if fetch { [] } else { host_configs(tool, root)? }
+    let cache = schema_cache(tool, refresh, fetch, configs)?
     if fetch {
         let out = if json { std.json.encode_pretty(cache) } else { "Refreshed ${cache.toolLabel} schema: ${cache.schemaPath}" }
         std.sys.Stdio.write_out("$out\n")?
         return 0
     }
-    let (report, schema) = schema_validate(cache, root)?
+    let (report, schema) = schema_validate(cache, configs)?
     let props = host_get(schema, "properties")
     if upgrade {
         let plan = schema_plan(move report, props)
@@ -495,35 +282,4 @@ pub fn schema_cli(args: Vec<str>) -> u8
     let permissive = host_keys(props).is_empty() && (host_get(schema, "additionalProperties").as_bool() ?? false)
     std.sys.Stdio.write_out(if json { "${std.json.encode_pretty(report)}\n" } else { schema_validation_text(report, shell, permissive) })?
     if report.status == "invalid" { 1 } else { 0 }
-}
-
-test "all six hosts keep settings opt-in and exclude diagnostic text and private values" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
-        std.sys.Env.Test.set("HOME", "/home")
-        std.sys.Env.Test.set("PATH", "/bin")
-        std.sys.Fs.make_dir_all("/home/.config/agent-smith/schemas")?
-        std.sys.write_text("/home/.config/agent-smith/schemas/models-dev-model.schema.json", "{}")?
-        let configs: Vec<str> = [".claude/settings.json", ".gemini/settings.json", ".codex/config.toml",
-            ".config/opencode/opencode.json", ".pi/agent/settings.json", ".grok/config.toml"]
-        let tools = host_tools()
-        for i in 0..tools.len() {
-            let tool = tools[i]
-            let path = "/home/${configs[i]}"
-            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-            let raw = if path.ends_with(".toml") {
-                "model = 'private-model'\n[env]\nMY_VAR = 'private-value'\n[profiles]\nAPI_KEY = 'private-key'\n"
-            } else { r#"{"model":"private-model","env":{"MY_VAR":"private-value"},"profiles":[{"API_KEY":"private-key"}]}"# }
-            std.sys.write_text(path, raw)?
-            std.sys.write_text(host_schema_path(tool)?, "{}")?
-            let hidden = host_evidence(tool, "/project", HostOptions { refresh: false, settings: false })?
-            assert !hidden.contains("private-")
-            assert !hidden.contains("schemaCheckDetails") && !hidden.contains("parseError")
-            let allowed = host_evidence(tool, "/project", HostOptions { refresh: false, settings: true })?
-            assert allowed.contains("private-model")
-            assert allowed.contains("[REDACTED]") && !allowed.contains("private-value") && !allowed.contains("private-key")
-            std.sys.write_text(path, "invalid{private-key")?
-            let invalid = host_evidence(tool, "/project", HostOptions { refresh: false, settings: true })?
-            assert invalid.contains("invalid") && !invalid.contains("private-key") && !invalid.contains("parseError")
-        }
-    }
 }

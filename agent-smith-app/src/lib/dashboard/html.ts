@@ -12,8 +12,12 @@ function face(name: string, weight: number, bytes: Uint8Array, license: string) 
 }
 
 export function renderHtml(source: Snapshot): string {
+  return dashboardDocument(JSON.stringify(source));
+}
+
+export function dashboardDocument(serializedSnapshot: string): string {
   // Keep telemetry out of executable source and prevent a literal HTML end tag inside JSON.
-  const payload = JSON.stringify(source).replaceAll("<", "\\u003c");
+  const payload = serializedSnapshot.replaceAll("<", "\\u003c");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

@@ -7,25 +7,10 @@
  */
 
 import { existsSync, mkdirSync, appendFileSync, writeFileSync, readFileSync, chmodSync, unlinkSync } from "node:fs"
-import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
-import { basename, dirname, isAbsolute, join } from "node:path"
-import { fileURLToPath } from "node:url"
-
-// Source lives in src/lib and the published entry point is dist/index.js.
-// Never search the OpenCode project, PATH, or neighboring npm packages.
-const pluginDir = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../../" : "../", import.meta.url))
-const checkoutBinary = basename(pluginDir) === "opencode-plugin" && basename(dirname(pluginDir)) !== "node_modules"
-  ? join(pluginDir, "..", "agent-smith-blood", "agent-smith")
-  : undefined
-
-function getBloodBinary(): string | undefined {
-  if (process.env.AGENT_SMITH_RUNTIME === "typescript") return undefined
-  const override = process.env.AGENT_SMITH_BLOOD_BIN
-  const path = override && isAbsolute(override) ? override : checkoutBinary
-  return path && existsSync(path) ? path : undefined
-}
+import { join } from "node:path"
+import { dispatchMetric } from "./native"
 
 // Configuration - use getters for testability (env vars can be set per-test)
 function isMetricsEnabled(): boolean {
@@ -171,33 +156,16 @@ export function emitMetric(eventType: string, metadata: Record<string, unknown>,
   try {
     ensureMetricsDir()
 
-    const resolvedSessionId = resolveDerivedSessionId(sessionId) ?? deriveSessionId("")
-    const ts = new Date().toISOString()
-
-    const blood = getBloodBinary()
-    if (blood) {
-      // Keep potentially sensitive payloads off the process command line.
-      const result = spawnSync(blood, ["emit", eventType, "--tool", TOOL_NAME, "--session-id", resolvedSessionId, "--ts", ts, "--metadata-stdin"], {
-        env: { ...process.env, METRICS_DIR: getMetricsDir() },
-        input: JSON.stringify(sanitizeMetricValue(metadata)),
-        stdio: ["pipe", "ignore", "ignore"],
-        timeout: 3000,
-      })
-      // Only retry locally when the child could not start. A timeout or
-      // nonzero exit could follow a successful append and duplicate the event.
-      const code = (result.error as NodeJS.ErrnoException | undefined)?.code
-      if (code !== "ENOENT" && code !== "EACCES" && code !== "ENOEXEC") return
-    }
-
-    const line = JSON.stringify({
-      ts,
+    const event = {
+      ts: new Date().toISOString(),
       tool: TOOL_NAME,
-      session_id: resolvedSessionId,
+      session_id: resolveDerivedSessionId(sessionId) ?? deriveSessionId(""),
       event_type: eventType,
       metadata: sanitizeMetricValue(metadata),
-    })
-
-    appendFileSync(getMetricsFile(), line + "\n", { mode: 0o600 })
+    }
+    if (dispatchMetric(event, getMetricsDir()) === "fallback") {
+      appendFileSync(getMetricsFile(), JSON.stringify(event) + "\n", { mode: 0o600 })
+    }
   } catch {
     // Silently ignore — never block the agent
   }

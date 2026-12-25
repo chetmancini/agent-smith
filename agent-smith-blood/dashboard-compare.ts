@@ -143,6 +143,27 @@ try {
       }
     }
   }
+  // Upgraded databases may have attempts without the newer signal mapping.
+  // Windows and POSIX paths that normalize to one project must retain every fix.
+  const legacyProject = "O'Reilly";
+  for (const program of ["reference", "blood"] as const) {
+    const db = new Database(join(dir(program), "rollup.db"));
+    try {
+      db.exec("DROP TABLE recommendation_signals");
+      db.query("UPDATE recommendation_attempts SET repo_root=?, title=? WHERE id IN (1,3)").run(
+        `C:\\private\\${legacyProject}`,
+        'Fix "quoted" </script> text',
+      );
+      db.query("UPDATE recommendation_attempts SET repo_root=? WHERE id=2").run(`/private/${legacyProject}`);
+    } finally {
+      db.close();
+    }
+  }
+  const legacy = ["dashboard", "--format", "json", "--project", legacyProject, "--include-details"];
+  const legacySnapshot = snapshot(run("blood", legacy), false);
+  assert.deepEqual(legacySnapshot, snapshot(run("reference", legacy), false));
+  assert.equal(legacySnapshot.fixes.length, 3);
+
   const output = join(root, "output.html");
   const save = ["dashboard", "--output", output];
   run("blood", save);
@@ -166,7 +187,7 @@ try {
     assert(plain.includes("danger line"));
     assert(!plain.includes("\x1b"));
   }
-  console.log("✓ matched 12 report and dashboard cases, including HTML snapshots, filters, fixes, usage and controls");
+  console.log("✓ matched 13 report and dashboard cases, including HTML snapshots, filters, fixes, usage and controls");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

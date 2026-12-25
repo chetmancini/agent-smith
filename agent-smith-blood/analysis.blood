@@ -83,7 +83,7 @@ pub fn analyze_config(args: Vec<str>, dir: str)
 
 pub fn analyze_trigger(dir: str)
     needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
-    fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
+    fails { Error, std.sys.IoError, std.Malformed } {
     if host_env("AUTO_ANALYZE_ENABLED", "0") != "1" || host_env("AGENT_METRICS_ENABLED","1") != "1" { return }
     let host = host_env("AGENT_SMITH_TOOL", "claude")
     let threshold = std.num.parse_u64(host_env("ANALYZE_THRESHOLD", "50")) ?? 0
@@ -95,12 +95,12 @@ pub fn analyze_trigger(dir: str)
         rollup_costs(dir)?
         let db = db_open(std.path.join(dir, "rollup.db"))?
         defer db_close(db)
-        let stats = db_rows(db, """
+        let count = db_scalar_i64(db, """
             SELECT count(DISTINCT session_id) AS n FROM events
             WHERE tool=?1 AND event_type='session_start' AND ts > coalesce(
                 (SELECT max(ts) FROM events WHERE tool=?1 AND event_type='analysis_run'), '1970-01-01')
             """, [host.clone()])?
-        let n = std.json.Cursor.new(stats).index(0)?.field("n")?.as_u64()?
+        let n = (count ?? 0).to_u64()
         if n >= threshold {
             let mode = host_env("AUTO_ANALYZE_MODE", "raw")
             pending = .Some(AnalysisOptions { tool: host.clone(), sessions: n, llm: mode == "llm", automatic: true,

@@ -260,7 +260,19 @@ esac
     run(["loop", ...scope], false);
     assert.equal(run(["loop", ...scope], true, other).stopReason, "no_auto_applicable_recommendations");
     assert.equal(readFileSync(join(base, "phases"), "utf8").match(/^blocked$/gm)?.length, 2);
-    return { empty, analysis, loop, list, approved, history, signals };
+    // A recommendation without actions can be reviewed and reopened, never approved.
+    respond({ ...recommendation, id: "manual", actions: [] });
+    const [manual] = run(["loop", ...scope]).review;
+    assert.deepEqual(manual.actions, []);
+    assert.equal(manual.reviewIds.length, 1);
+    const manualId = String(manual.reviewIds[0]);
+    assert.equal(run(["review", "dismiss", manualId, ...scope], true, other).status, "dismissed");
+    assert.deepEqual(run(["loop", ...scope]).review, []);
+    const reopened = run(["review", "reopen", manualId, ...scope], true, other);
+    assert.equal(reopened.status, "pending");
+    assert.match(reopened.reason, /manual review/);
+    run(["review", "approve", manualId, ...scope], false);
+    return { empty, analysis, loop, list, approved, history, signals, manual };
   } finally {
     db.close();
   }

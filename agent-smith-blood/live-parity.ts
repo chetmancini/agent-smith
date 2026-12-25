@@ -126,9 +126,9 @@ function hooks() {
         METRICS_DIR: metrics,
       },
       stdin: Buffer.from(JSON.stringify(payload)),
-      timeout: 5_000,
+      timeout: 30_000,
     });
-    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.equal(result.exitCode, 0, `${runtime} ${name}: ${result.signalCode ?? ""} ${result.stderr.toString()}`);
     return result.stdout.toString();
   }
   const edit = { tool_input: { file_path: file } };

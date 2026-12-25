@@ -22,8 +22,14 @@ test "project reports use only matching events and host session pairs" {
         let db = report_test_db()?
         defer db_close(db)
         report_scope(db,"","second",0)?
-        let summary = report_signal(db,"failureCount")?
-        assert summary == "{\"sessions\":1,\"events\":2}"
+        let summary = std.json.Writer.new()
+        summary.begin_object()
+        report_summary(db, mut summary)?
+        summary.end_object()
+        let totals = std.json.Cursor.new(summary.finish())
+        let failures = totals.field("health")?.field("failures")?
+        assert failures.u64_or("sessions",0)? == 1
+        assert failures.u64_or("events",0)? == 2
         let attention = report_sessions(db, "WHERE alerts>0", 1)?
         let row = std.json.Cursor.new(attention).index(0)?
         assert row.str_or("status","")? == "active-attention"
@@ -41,7 +47,7 @@ test "dashboard hides ids and details, marks clipped sessions and separates miss
         dashboard_fixes(db)?
         dashboard_activity(db)?
         dashboard_coverage(db)?
-        let raw = "{${dashboard_snapshot(db,false)?},${dashboard_summary(db)?}}"
+        let raw = dashboard_snapshot(db, false, "2026-04-13T12:00:00Z")?
         let doc = std.json.Cursor.new(raw)
         assert !raw.contains("private-session")
         assert !raw.contains("sensitive")
@@ -60,6 +66,37 @@ test "dashboard hides ids and details, marks clipped sessions and separates miss
 }
 
 test "dashboard activity never prints terminal controls or cuts double-width glyphs in half" {
+    assert report_prefix("東京",2) == "東"
+    assert dashboard_fit("東京",0) == ""
     assert dashboard_fit("東京",3) == "東…"
     assert dashboard_fit("multi\nline",12) == "multi line"
+}
+
+test "report and recommendation signals agree with every embedded dashboard metric" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        dashboard_metrics(db)?
+        let count = db_scalar_i64(db, "SELECT count(DISTINCT signal) FROM metrics", [])?
+        assert count == .Some(signal_keys().len().to_i64())
+        for (key, types) in signal_definitions() {
+            let expected = types.split(",").len().to_i64()
+            let matched = db_scalar_i64(db, "SELECT count(*) FROM metrics WHERE signal=? AND key IN ($types)", [key.clone()])?
+            assert matched == .Some(expected)
+            assert !db_exists(db, "SELECT 1 FROM metrics WHERE signal=? AND key NOT IN ($types)", [key.clone()])?
+        }
+    }
+}
+
+test "summary row values must be JSON and cannot contain multiple rows" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        let out = std.json.Writer.new()
+        out.begin_object()
+        let multiple: Option<()> = try report_fields(db, mut out, "SELECT 1 AS n UNION ALL SELECT 2")
+        assert multiple.is_none()
+        let invalid: Option<()> = try report_fields(db, mut out, "SELECT 'invalid' AS value")
+        assert invalid.is_none()
+    }
 }

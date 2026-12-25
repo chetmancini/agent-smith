@@ -155,10 +155,31 @@ function checkIngestion() {
   console.log("✓ identical emits, byte offsets, partial UTF-8, multi-block records and SQLite rows");
 }
 
+// The two engines now share aggregation SQL. Check the contract independently
+// so a bad event mapping cannot pass by producing the same wrong rows twice.
+function checkAggregates() {
+  for (const system of systems) {
+    database(system, (db) => {
+      assert.equal(db.query("SELECT 1 FROM sqlite_master WHERE type='trigger'").get(), null);
+      assert.deepEqual(
+        db
+          .query(`SELECT event_count,failure_count,duration_seconds,stop_reason,ended_at
+                  FROM sessions WHERE tool='codex'`)
+          .values(),
+        [[4, 1, 20, "ok", "2026-02-01T12:00:00.000Z"]],
+      );
+      assert.deepEqual(db.query("SELECT auto_denial_count,denial_count FROM sessions WHERE session_id='x'").values(), [
+        [1, 0],
+      ]);
+      assert.deepEqual(db.query("SELECT sum(count),sum(session_count) FROM daily_rollup").values(), [[28, 28]]);
+    });
+  }
+}
+
 function checkRollback() {
   for (const system of systems) {
     database(system, (db) =>
-      db.exec(`CREATE TRIGGER reject_end BEFORE INSERT ON events WHEN NEW.event_type='session_end'
+      db.exec(`CREATE TRIGGER reject_end BEFORE INSERT ON sessions WHEN NEW.ended_at IS NOT NULL
       BEGIN SELECT RAISE(ABORT, 'test insert failure'); END;`),
     );
     for (const type of ["tool_attempt", "session_end"]) {
@@ -172,6 +193,8 @@ function checkRollback() {
     run(system, ["rollup", "--json"], false);
     database(system, (db) => {
       assert.equal(db.query("SELECT 1 FROM events WHERE session_id='retry'").get(), null);
+      assert.equal(db.query("SELECT 1 FROM sessions WHERE session_id='retry'").get(), null);
+      assert.equal(db.query("SELECT 1 FROM daily_rollup WHERE date='2026-01-01'").get(), null);
       db.exec("DROP TRIGGER reject_end");
     });
   }
@@ -241,6 +264,24 @@ function checkMigrationAndDrain() {
   console.log("✓ legacy views and costs, partial drain, failed claim recovery with concurrent appends");
 }
 
+function checkCostRecovery() {
+  const store = dir("blood");
+  const queue = join(store, ".transcript_paths");
+  const path = join(store, "assistant.jsonl");
+  const entry = `older\t${path}\tclaude\n`;
+  writeFileSync(path, '{"type":"assistant","message":{"usage":{"input_tokens":42}}}\n');
+  // Simulate interruption between requeue and unlink. A new host on the same
+  // transcript must survive recovery even when its session isn't in SQLite yet.
+  writeFileSync(`${queue}.blood-processing`, entry);
+  writeFileSync(queue, `${entry}older\t${path}\tpi\n`);
+  for (let i = 0; i < 3; i++) run("blood", ["rollup", "--drain"]);
+  assert.equal(readFileSync(queue, "utf8"), `${entry}older\t${path}\tpi\n`);
+  database("blood", (db) => {
+    assert.deepEqual(db.query("SELECT tool,input_tokens FROM sessions").values(), [["claude", 42]]);
+  });
+  console.log("✓ cost recovery retains one retry per host and transcript");
+}
+
 function checkDefaultStore() {
   const env = { HOME: root, PATH: process.env.PATH, AGENT_SMITH_BLOOD_BIN: binary };
   const plugin = resolve(import.meta.dir, "../opencode-plugin/src/lib/metrics.ts");
@@ -303,9 +344,11 @@ try {
   else if (process.argv[2] === "--bench") benchmark();
   else {
     checkIngestion();
+    checkAggregates();
     checkRollback();
     checkReports();
     checkMigrationAndDrain();
+    checkCostRecovery();
     checkDefaultStore();
   }
 } finally {

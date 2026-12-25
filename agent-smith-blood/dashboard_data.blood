@@ -5,26 +5,9 @@ namespace smith
 priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
     db_exec(db, "BEGIN; CREATE TEMP TABLE scope(tool TEXT,project TEXT,days INTEGER,details INTEGER)")?
     let detail = if opts.details { "1" } else { "0" }
-    let _ = db_rows(db, "INSERT INTO scope VALUES (?,?,?,?)", [opts.tool.clone(), opts.project.clone(), "${opts.days}", detail])?
+    db_write(db, "INSERT INTO scope VALUES (?,?,?,?)", [opts.tool.clone(), opts.project.clone(), "${opts.days}", detail])?
+    dashboard_metrics(db)?
     db_exec(db, """
-        CREATE TEMP TABLE metrics(key TEXT PRIMARY KEY, label TEXT, signal TEXT, issue TEXT);
-        INSERT INTO metrics VALUES
-          ('session_start','Session starts',NULL,NULL),
-          ('tool_attempt','Tool calls',NULL,NULL),
-          ('command_failure','Command failures','failures','Command failure'),
-          ('tool_failure','Tool failures','failures','Tool failure'),
-          ('session_error','Session errors','failures','Session error'),
-          ('stop_failure','Stop failures','failures','Stop failure'),
-          ('test_failure_loop','Test loops','testFailureLoops','Test loop'),
-          ('permission_request','Permission requests',NULL,NULL),
-          ('permission_denied','Permission denials','permissionDenials','Permission denied'),
-          ('permission_auto_denied','Auto-denials','permissionDenials','Auto-denial'),
-          ('permission_granted','Permission grants',NULL,NULL),
-          ('clarifying_question','Clarifications','clarifications',NULL),
-          ('context_compression','Compactions','contextCompression',NULL),
-          ('subagent_start','Subagent starts',NULL,NULL),
-          ('file_edited','File edits',NULL,NULL),
-          ('usage','Sessions with usage',NULL,NULL);
         CREATE TEMP TABLE raw AS
           SELECT row_number() OVER(ORDER BY e.ts,e.id) AS seq, s.id AS sid, e.project, e.tool,
             e.ts AS at, e.event_type AS kind, m.signal, m.issue,
@@ -50,28 +33,38 @@ priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Err
         """)?
 }
 
-priv fn dashboard_fixes(db: u64) needs { Sql } fails { Error, std.json.Bad } {
-    if db_rows(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_attempts'",[])? == "[]" { return }
-    let signals = db_rows(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_signals'",[])? != "[]"
+priv fn dashboard_fixes(db: u64) needs { Sql } fails { Error } {
+    let table = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
+    if !db_exists(db, table, ["recommendation_attempts"])? { return }
+    let signals = db_exists(db, table, ["recommendation_signals"])?
     let fields = if signals { "signal, coalesce(project,repo_root)" } else { "NULL AS signal, repo_root" }
     let join = if signals { "LEFT JOIN recommendation_signals ON attempt_id=a.id" } else { "" }
-    // Normalize both POSIX and Windows roots before applying a project filter.
-    let history = db_rows(db, """
-        SELECT a.id,a.tool,$fields AS root,a.recorded_at AS at,a.title,a.state,
-          CASE WHEN json_valid(changed_files_json) THEN json_array_length(changed_files_json) ELSE 0 END AS files,
-          CASE WHEN (SELECT details FROM scope) THEN substr(coalesce(evaluation_summary,apply_summary),1,320) END AS detail
-        FROM recommendation_attempts a $join
-        """, [])?
-    let rows = std.json.Cursor.new(history)
-    while rows.next_elem()? is .Some(row) {
-        let project = project_name(row.str_or("root","")?)
-        let _ = db_rows(db, """
-            INSERT INTO fixes SELECT json_extract(x,'$.id'),json_extract(x,'$.tool'),nullif(p,''),json_extract(x,'$.at'),
-              json_extract(x,'$.signal'),json_extract(x,'$.title'),json_extract(x,'$.state'),json_extract(x,'$.files'),json_extract(x,'$.detail')
-              FROM (SELECT ? AS x,? AS p),scope c
-              WHERE (c.tool='' OR c.tool=json_extract(x,'$.tool')) AND (c.project='' OR c.project=p)
-            """, [std.text.from_utf8_lossy(row.raw()?),project])?
+    db_exec(db, """
+        CREATE TEMP VIEW attempts AS
+          SELECT a.id,a.tool,$fields AS root,a.recorded_at AS at,a.title,a.state,
+            CASE WHEN json_valid(changed_files_json) THEN json_array_length(changed_files_json) ELSE 0 END AS files,
+            CASE WHEN (SELECT details FROM scope) THEN substr(coalesce(evaluation_summary,apply_summary),1,320) END AS detail
+          FROM recommendation_attempts a $join
+          WHERE (SELECT tool FROM scope) IN ('',a.tool);
+        CREATE TEMP TABLE roots(root TEXT PRIMARY KEY, project TEXT);
+        """)?
+    // Only distinct paths need to cross the SQL boundary. Use the same POSIX
+    // and Windows normalization as event ingestion, including for older stores.
+    let paths = db_prepare(db, "SELECT DISTINCT root FROM attempts")?
+    defer Sql.finish(paths)
+    let insert = db_prepare(db, "INSERT INTO roots VALUES (?,nullif(?,''))")?
+    defer Sql.finish(insert)
+    while db_next(db, paths)? {
+        let root = db_column(paths, 0)
+        db_bind(db, insert, 1, root)?
+        db_bind(db, insert, 2, project_name(root))?
+        db_run(db, insert)?
     }
+    db_exec(db, """
+        INSERT INTO fixes(id,tool,project,at,signal,title,state,files,detail)
+          SELECT id,tool,project,at,signal,title,state,files,detail FROM attempts JOIN roots USING(root)
+          WHERE (SELECT project FROM scope) IN ('',project);
+        """)?
 }
 
 priv fn dashboard_activity(db: u64) needs { Sql } fails { Error } {

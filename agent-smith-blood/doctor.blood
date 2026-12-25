@@ -96,19 +96,20 @@ priv fn doctor_market(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn doctor_codex(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
-    let path = "$home/.codex/config.toml"
+    let paths = codex_paths(home, root)
+    let path = paths.codexConfigPath.clone()
     let text = std.sys.Fs.read_text(path) ?? ""
     let cfg = host_parse(text, true) ?? std.json.Value.Null
     let features = host_get(cfg, "features")
     let enabled = host_get(features, "hooks").as_bool() ?? (host_get(features, "codex_hooks").as_bool() ?? true)
     let trusted = host_str(host_get(host_get(cfg, "projects"), root), "trust_level") == "trusted"
-    let market = "$root/.agents/plugins/marketplace.json"
-    let personal = "$home/.agents/plugins/marketplace.json"
-    let plugin = "$home/.codex/plugins/agent-smith"
+    let market = paths.repoMarketplacePath.clone()
+    let personal = paths.personalMarketplacePath.clone()
+    let plugin = paths.personalPluginPath.clone()
     let scope = host_exists(market)
     [
-        doctor_file("codex_repo_manifest", "Repo Codex manifest", "$root/.codex-plugin/plugin.json"),
-        doctor_file("codex_repo_hooks", "Repo Codex hooks file", "$root/.codex/hooks.json"),
+        doctor_file("codex_repo_manifest", "Repo Codex manifest", paths.repoManifestPath),
+        doctor_file("codex_repo_hooks", "Repo Codex hooks file", paths.repoHooksPath),
         doctor_check("codex_plugin_install_surface", "Codex plugin marketplace",
             scope || (host_exists(plugin) && doctor_market(personal)),
             if scope { "$market is available for repo-scoped install" } else { "$personal points to $plugin" },
@@ -163,8 +164,9 @@ priv fn doctor_opencode(home: str, root: str) -> Vec<HostCheck> needs { std.sys.
 }
 
 priv fn doctor_pi(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
-    let base = "$home/.pi/agent"
-    let path = "$base/settings.json"
+    let paths = pi_paths(home, root)
+    let path = paths.piSettingsPath.clone()
+    let base = std.path.parent(path) ?? "."
     let cfg = host_read(path)
     let packages = host_get(cfg, "packages")
     let found = ""
@@ -180,11 +182,11 @@ priv fn doctor_pi(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
         else if !others.is_empty() { "$path points Agent Smith at ${std.text.join(others, ", ")} instead of $root" }
         else { "$path does not install this Agent Smith checkout" }
     [
-        doctor_file("pi_repo_extension", "Repo Pi extension", "$root/.pi/extensions/agent-smith/index.ts"),
-        doctor_file("pi_repo_schema", "Bundled Pi settings schema", "$root/schemas/pi-settings.schema.json"),
-        doctor_check("pi_repo_commands", "Repo Agent Smith prompts", host_exists("$root/commands"),
+        doctor_file("pi_repo_extension", "Repo Pi extension", paths.repoExtensionPath),
+        doctor_file("pi_repo_schema", "Bundled Pi settings schema", paths.repoSchemaPath),
+        doctor_check("pi_repo_commands", "Repo Agent Smith prompts", host_exists(paths.repoCommandsPath),
             "$root/commands exists for Pi prompt discovery", "$root/commands is missing"),
-        doctor_check("pi_repo_skills", "Repo Agent Smith skills", host_exists("$root/skills"),
+        doctor_check("pi_repo_skills", "Repo Agent Smith skills", host_exists(paths.repoSkillsPath),
             "$root/skills exists for Pi skill discovery", "$root/skills is missing"),
         doctor_check("pi_package_installed", "Pi package install", !found.is_empty(), "$path installs $found", reason),
     ]

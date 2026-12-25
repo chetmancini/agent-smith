@@ -3,15 +3,8 @@ namespace smith
 priv fn dashboard_fit(s: str, width: u64) -> str {
     let clean = report_clean(s)
     if std.text.str_width(clean) <= width { return clean }
-    let at: u64 = 0
-    let cells: u64 = 0
-    while at < clean.len() {
-        let next = std.text.next_grapheme(clean,at)
-        cells += std.text.grapheme_width(clean[at..next])
-        if cells >= width { break }
-        at = next
-    }
-    "${clean[0..at]}…"
+    if width == 0 { return "" }
+    "${report_prefix(clean, width-1)}…"
 }
 
 priv fn dashboard_pad(text: str, width: u64, right: bool) -> str {

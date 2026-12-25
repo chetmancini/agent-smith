@@ -64,13 +64,17 @@ priv struct PiResult {
     manualSteps: Vec<str>,
 }
 
+priv fn pi_paths(home: str, root: str) -> PiPaths {
+    PiPaths { repoRoot: root.clone(), repoExtensionPath: "$root/.pi/extensions/agent-smith/index.ts",
+        repoCommandsPath: "$root/commands", repoSkillsPath: "$root/skills", repoSchemaPath: "$root/schemas/pi-settings.schema.json",
+        piSettingsPath: "$home/.pi/agent/settings.json" }
+}
+
 priv fn install_pi(home: str, root: str, json: bool)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
-    let base = "$home/.pi/agent"
-    let path = "$base/settings.json"
-    let paths = PiPaths { repoRoot: root.clone(), repoExtensionPath: "$root/.pi/extensions/agent-smith/index.ts",
-        repoCommandsPath: "$root/commands", repoSkillsPath: "$root/skills", repoSchemaPath: "$root/schemas/pi-settings.schema.json",
-        piSettingsPath: path.clone() }
+    let paths = pi_paths(home, root)
+    let path = paths.piSettingsPath.clone()
+    let base = std.path.parent(path) ?? "."
     install_require(paths.repoExtensionPath, "Pi extension entrypoint")?
     install_require(paths.repoSchemaPath, "bundled Pi schema")?
     install_require(paths.repoCommandsPath, "Agent Smith commands")?
@@ -109,7 +113,7 @@ priv fn install_pi(home: str, root: str, json: bool)
         ] }
     if json { std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")? }
     else {
-        let state = if changed { "updated" } else { "already current" }
+        let state = install_state(changed)
         std.sys.Stdio.write_out("Pi install scaffold is ready.\nRepo root: $root\nUpdated settings: $path\nInstalled source: $source\n\nChanges\n- pi settings: $state\n")?
         if !result.replacedSources.is_empty() {
             std.sys.Stdio.write_out("- replaced old Agent Smith sources: ${std.text.join(result.replacedSources, ", ")}\n")?
@@ -168,17 +172,59 @@ priv fn install_toml(original: str, root: str) -> str fails { Error } {
     }
 }
 
-priv fn install_link(path: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+// Publish a complete file in one rename. For an existing file, the exchange
+// retains its original inode next to the destination until the whole install
+// succeeds. Rollback never needs to allocate another copy on a full disk.
+priv struct InstallEdit {
+    path: str,
+    changed: bool,
+    backup: str = "",
+}
+
+priv fn install_publish(path: str, original: str, next: str) -> InstallEdit
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let edit = InstallEdit { path: path.clone(), changed: original != next }
+    if !edit.changed { return edit }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let stage = "$path.install-$pid-$nonce"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 384)?
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, next)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.exchange(stage, path)?
+        edit.backup = move stage
+    } else { std.sys.Fs.rename(stage, path)? }
+    edit
+}
+
+priv fn install_revert(edit: InstallEdit) needs { std.sys.Fs, std.sys.Stdio } {
+    if !edit.changed { return }
+    if edit.backup.is_empty() {
+        if (try std.sys.Fs.remove(edit.path)).is_err() {
+            std.sys.Stdio.eprintln("Could not remove new file ${edit.path} during rollback")
+        }
+    } else if (try std.sys.Fs.rename(edit.backup, edit.path)).is_err() {
+        std.sys.Stdio.eprintln("Could not restore ${edit.path}. Original retained at ${edit.backup}")
+    }
+}
+
+priv fn install_link(path: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? "."
     std.sys.Fs.make_dir_all(dir)?
-    if std.sys.Fs.exists(path)? {
-        if std.sys.Fs.stat(path)?.kind == .Symlink && host_resolve(dir, std.sys.Fs.read_link(path)?) == root { return false }
-        let backup = "$path.backup-${std.sys.Clock.wall().ns}"
-        if std.sys.Fs.exists(backup)? { fail Error { message: "Backup path already exists: $backup" } }
-        std.sys.Fs.rename(path, backup)?
-        errdefer { let _ = try std.sys.Fs.rename(backup, path) }
+    if !std.sys.Fs.exists(path)? {
         std.sys.Fs.symlink(root, path)?
-    } else { std.sys.Fs.symlink(root, path)? }
+        return true
+    }
+    if std.sys.Fs.stat(path)?.kind == .Symlink && host_resolve(dir, std.sys.Fs.read_link(path)?) == root { return false }
+    let backup = "$path.backup-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.symlink(root, backup)?
+    errdefer { let _ = try std.sys.Fs.remove(backup) }
+    std.sys.Fs.exchange(backup, path)?
     true
 }
 
@@ -203,33 +249,54 @@ priv fn install_state(changed: bool) -> str {
     if changed { "updated" } else { "already current" }
 }
 
-priv fn install_codex(home: str, root: str, json: bool)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
-    let paths = CodexPaths { repoRoot: root.clone(), repoManifestPath: "$root/.codex-plugin/plugin.json",
+priv fn codex_paths(home: str, root: str) -> CodexPaths {
+    CodexPaths { repoRoot: root.clone(), repoManifestPath: "$root/.codex-plugin/plugin.json",
         repoHooksPath: "$root/.codex/hooks.json", repoMarketplacePath: "$root/.agents/plugins/marketplace.json",
         codexConfigPath: "$home/.codex/config.toml", personalPluginPath: "$home/.codex/plugins/agent-smith",
         personalMarketplacePath: "$home/.agents/plugins/marketplace.json" }
+}
+
+// Validate both settings documents before writing either. Publish the link
+// last so a failed setup cannot point Codex at a half-installed checkout.
+priv fn install_codex_files(paths: CodexPaths, manifest: std.json.Value) -> CodexChange
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    let original = install_original(paths.codexConfigPath)?
+    let config = install_toml(original, paths.repoRoot)?
+    let raw = install_original(paths.personalMarketplacePath)?
+    let market = install_marketplace(raw, manifest)?
+    let marketplace = install_publish(paths.personalMarketplacePath, raw, market)?
+    errdefer install_revert(marketplace)
+    let settings = install_publish(paths.codexConfigPath, original, config)?
+    errdefer install_revert(settings)
+    let plugin = install_link(paths.personalPluginPath, paths.repoRoot)?
+    for backup in [marketplace.backup.clone(), settings.backup.clone()] {
+        if !backup.is_empty() && (try std.sys.Fs.remove(backup)).is_err() {
+            std.sys.Stdio.eprintln("Install completed. Could not remove old settings at $backup")
+        }
+    }
+    CodexChange { pluginLink: plugin, marketplace: marketplace.changed, config: settings.changed }
+}
+
+priv fn install_codex(home: str, root: str, json: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
+    let paths = codex_paths(home, root)
     install_require(paths.repoManifestPath, "Codex plugin manifest")?
     install_require(paths.repoHooksPath, "Codex hooks file")?
     let manifest = host_parse(std.sys.Fs.read_text(paths.repoManifestPath)?, false)?
     if host_str(manifest, "name") != "agent-smith" { fail Error { message: "Expected Agent Smith plugin manifest" } }
-    let original = install_original(paths.codexConfigPath)?
-    let config = install_toml(original, root)?
-    let raw = install_original(paths.personalMarketplacePath)?
-    let market = install_marketplace(raw, manifest)?
-    let link_change = install_link(paths.personalPluginPath, root)?
-    let market_change = install_save(paths.personalMarketplacePath, raw, market)?
-    let config_change = install_save(paths.codexConfigPath, original, config)?
-    let result = CodexResult { paths: move paths, changed: CodexChange { pluginLink: link_change,
-        marketplace: market_change, config: config_change }, manualSteps: [
-            "Restart Codex so the updated marketplace and config are reloaded.",
-            "Review the Agent Smith plugin hooks in /hooks before using them.",
-            "Run `agent-smith doctor` to verify the Codex checks.",
-        ] }
+    std.sys.Fs.make_dir_all("$home/.codex")?
+    let changed = std.sys.Fs.with_lock("$home/.codex/.agent-smith-install.lock", .Exclusive) {
+        install_codex_files(paths, manifest)?
+    }?
+    let result = CodexResult { paths: move paths, changed, manualSteps: [
+        "Restart Codex so the updated marketplace and config are reloaded.",
+        "Review the Agent Smith plugin hooks in /hooks before using them.",
+        "Run `agent-smith doctor` to verify the Codex checks.",
+    ] }
     if json { std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")? }
     else {
         std.sys.Stdio.write_out("Codex install scaffold is ready.\nRepo root: $root\nLinked plugin source: ${result.paths.personalPluginPath}\nUpdated marketplace: ${result.paths.personalMarketplacePath}\nUpdated config: ${result.paths.codexConfigPath}\n")?
-        std.sys.Stdio.write_out("\nChanges\n- plugin link: ${install_state(link_change)}\n- personal marketplace: ${install_state(market_change)}\n- codex config: ${install_state(config_change)}\n")?
+        std.sys.Stdio.write_out("\nChanges\n- plugin link: ${install_state(changed.pluginLink)}\n- personal marketplace: ${install_state(changed.marketplace)}\n- codex config: ${install_state(changed.config)}\n")?
         std.sys.Stdio.write_out("\nNext\n- ${std.text.join(result.manualSteps, "\n- ")}\n")?
     }
 }

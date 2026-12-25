@@ -4,7 +4,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${SCRIPT_DIR}/lib/metrics.sh"
+source "${SCRIPT_DIR}/lib/dispatch.sh" permission-request
 
 input=$(cat)
 tool_name=$(jq -r '.tool_name // .details.tool_name // .details.toolName // .tool // "unknown"' <<<"$input")

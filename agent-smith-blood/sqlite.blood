@@ -88,16 +88,46 @@ pub fn db_next(db: u64, stmt: u64) -> bool needs { Sql } fails { Error } {
     }
 }
 
-pub fn db_rows(db: u64, sql: str, params: Vec<str>) -> str needs { Sql } fails { Error } {
+priv fn db_bound(db: u64, sql: str, params: Vec<str>) -> u64 needs { Sql } fails { Error } {
     let stmt = db_prepare(db, sql)?
-    defer Sql.finish(stmt)
+    errdefer Sql.finish(stmt)
     if params.len() != Sql.params(stmt).to_u64() { fail Error { message: "incorrect SQL parameter count" } }
     for i in 0..params.len() {
-        if Sql.bind(stmt, (i + 1).to_i32(), params[i]) != 0 { fail db_error(db) }
+        db_bind(db, stmt, (i + 1).to_i32(), params[i])?
     }
+    stmt
+}
+
+pub fn db_write(db: u64, sql: str, params: Vec<str>) needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    if Sql.columns(stmt) != 0 { fail Error { message: "unexpected result columns for SQL write" } }
+    db_run(db, stmt)?
+}
+
+pub fn db_exists(db: u64, sql: str, params: Vec<str>) -> bool needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    db_next(db, stmt)?
+}
+
+// A missing row is distinct from zero. Finish RETURNING statements before reporting success.
+pub fn db_scalar_i64(db: u64, sql: str, params: Vec<str>) -> Option<i64> needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
+    if !db_next(db, stmt)? { return .None }
+    if Sql.columns(stmt) != 1 || Sql.kind(stmt, 0) != 1 { fail Error { message: "expected an integer column" } }
+    let value = Sql.integer(stmt, 0)
+    if db_next(db, stmt)? { fail Error { message: "expected a single row" } }
+    .Some(value)
+}
+
+pub fn db_rows(db: u64, sql: str, params: Vec<str>) -> str needs { Sql } fails { Error } {
+    let stmt = db_bound(db, sql, params)?
+    defer Sql.finish(stmt)
     let names: Vec<str> = []
     for i in 0..Sql.columns(stmt).to_u64() {
-        names.push(std.json.encode(db_string(stmt, i.to_i32(), 1)))
+        names.push(std.json.encode(db_column_name(stmt, i.to_i32())))
     }
     let rows = "["
     while db_next(db, stmt)? {
@@ -110,8 +140,8 @@ pub fn db_rows(db: u64, sql: str, params: Vec<str>) -> str needs { Sql } fails {
             let col = i.to_i32()
             let kind = Sql.kind(stmt, col)
             if kind == 5 { rows.push("null") }
-            else if kind == 1 || kind == 2 { rows.push(db_string(stmt, col, 0)) }
-            else { rows.push(std.json.encode(db_string(stmt, col, 0))) }
+            else if kind == 1 || kind == 2 { rows.push(db_column(stmt, col)) }
+            else { rows.push(std.json.encode(db_column(stmt, col))) }
         }
         rows.push("}")
     }
@@ -128,12 +158,20 @@ test "SQL values are bound and typed" {
     }
 }
 
+pub fn db_column_name(stmt: u64, index: i32) -> str needs { Sql } {
+    db_string(stmt, index, 1)
+}
+
 pub fn db_column(stmt: u64, index: i32) -> str needs { Sql } {
     db_string(stmt, index, 0)
 }
 
 pub fn db_bind(db: u64, stmt: u64, index: i32, value: str) needs { Sql } fails { Error } {
     if Sql.bind(stmt, index, value) != 0 { fail db_error(db) }
+}
+
+pub fn db_number(db: u64, stmt: u64, index: i32, value: i64) needs { Sql } fails { Error } {
+    if Sql.number(stmt, index, value) != 0 { fail db_error(db) }
 }
 
 pub fn db_optional(db: u64, stmt: u64, index: i32, value: Option<str>) needs { Sql } fails { Error } {
@@ -143,4 +181,23 @@ pub fn db_optional(db: u64, stmt: u64, index: i32, value: Option<str>) needs { S
 
 pub fn db_run(db: u64, stmt: u64) needs { Sql } fails { Error } {
     if Sql.step(stmt) != 101 || Sql.reset(stmt) != 0 { fail db_error(db) }
+}
+
+test "single value queries distinguish missing, zero and malformed results" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        db_exec(db, "CREATE TABLE sample (key TEXT UNIQUE, n INTEGER DEFAULT 0)")?
+        assert !db_exists(db, "SELECT 1 FROM sample", [])?
+        db_write(db, "INSERT INTO sample(key) VALUES (?)", ["a"])?
+        assert db_exists(db, "SELECT 1 FROM sample WHERE key=?", ["a"])?
+        assert db_scalar_i64(db, "SELECT n FROM sample", [])? == .Some(0)
+        assert db_scalar_i64(db, "UPDATE sample SET n=1 WHERE key=? RETURNING n", ["b"])? == .None
+        assert db_scalar_i64(db, "UPDATE sample SET n=1 WHERE key=? RETURNING n", ["a"])? == .Some(1)
+        assert (try db_scalar_i64(db, "SELECT ?", [])) is .Err(_)
+        assert (try db_scalar_i64(db, "SELECT NULL", [])) is .Err(_)
+        assert (try db_scalar_i64(db, "SELECT 1 UNION ALL SELECT 2", [])) is .Err(_)
+        assert (try db_write(db, "INSERT INTO sample(key) VALUES (?)", ["a"])) is .Err(_)
+        db_write(db, "DELETE FROM sample WHERE key=?", ["a"])?
+    }
 }

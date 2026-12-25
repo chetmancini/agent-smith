@@ -1,0 +1,121 @@
+namespace smith
+
+@derive(std.Json)
+priv struct HostIssue {
+    key: str,
+    kind: str,
+    configPaths: Vec<str>,
+    description: Option<str>,
+}
+
+@derive(std.Json)
+priv struct HostFeature {
+    key: str,
+    configPaths: Vec<str>,
+    description: Option<str>,
+    defaultValue: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct HostPlan {
+    tool: str,
+    toolLabel: str,
+    schemaPath: str,
+    metadata: std.json.Value,
+    validation: HostReport,
+    newFeatures: Vec<HostFeature> = [],
+    investigateLater: Vec<HostFeature> = [],
+    issues: Vec<HostIssue> = [],
+    implementationPlan: Vec<str> = [],
+    summary: str = "",
+}
+
+priv fn schema_plural(n: u64, term: str) -> str {
+    if n == 1 { "1 $term" } else { "$n ${term}s" }
+}
+
+priv fn schema_plan(move report: HostReport, props: std.json.Value) -> HostPlan {
+    let plan = HostPlan { tool: report.tool.clone(), toolLabel: report.toolLabel.clone(),
+        schemaPath: report.schemaPath.clone(), metadata: report.metadata.clone(), validation: move report }
+    let issue_paths: Vec<str> = []
+    let feature_paths: Vec<str> = []
+    let kinds: Vec<str> = ["deprecated", "unknown", "available"]
+    for kind in kinds {
+        let grouped: Map<str,Vec<str>> = Map.new()
+        for cfg in plan.validation.configs {
+            let items = match kind {
+                "deprecated" => cfg.deprecatedTopLevelKeys.clone(),
+                "unknown" => cfg.unknownTopLevelKeys.clone(),
+                _ => cfg.availableTopLevelKeys.clone(),
+            }
+            if items.is_empty() { continue }
+            if kind == "available" {
+                if !feature_paths.contains(cfg.configPath) { feature_paths.push(cfg.configPath.clone()) }
+            } else if !issue_paths.contains(cfg.configPath) { issue_paths.push(cfg.configPath.clone()) }
+            for key in items {
+                let paths = grouped.get(key) ?? []
+                if !paths.contains(cfg.configPath) { paths.push(cfg.configPath.clone()) }
+                grouped.insert(key.clone(), move paths)
+            }
+        }
+        // Upgrade proposals sort display names case-insensitively, like the CLI.
+        let keys = grouped.keys()
+        keys.sort_by { a, b => std.text.cmp(std.text.lower(a), std.text.lower(b)) }
+        for key in keys {
+            let paths = grouped.get(key) ?? []
+            paths.sort()
+            let prop = host_get(props, key)
+            let desc = host_str(prop, "description").trim()
+            let description: Option<str> = if desc.is_empty() { .None } else { .Some(move desc) }
+            if kind == "available" {
+                plan.investigateLater.push(HostFeature { key: key.clone(), configPaths: move paths,
+                    description: move description, defaultValue: host_get(prop, "default") })
+            } else {
+                plan.issues.push(HostIssue { key: key.clone(), kind: kind.clone(),
+                    configPaths: move paths, description: move description })
+            }
+        }
+    }
+    issue_paths.sort()
+    feature_paths.sort()
+    plan.implementationPlan.push("Rerun agent-smith validate-agent-config --tool ${plan.tool} --refresh after each config change to keep the cached schema current.")
+    if plan.validation.status == "invalid" {
+        plan.implementationPlan.push("Fix parse or schema validation failures before changing settings coverage.")
+    }
+    let issues = plan.issues.len()
+    if issues > 0 { plan.implementationPlan.push("Remove or migrate deprecated/unknown keys in ${std.text.join(issue_paths, ", ")}.") }
+    let features = plan.investigateLater.len()
+    if features > 0 {
+        plan.implementationPlan.push("Review unset schema keys in ${std.text.join(feature_paths, ", ")} and explicitly adopt only the ones that match your current workflow.")
+    }
+    if plan.implementationPlan.len() == 1 {
+        plan.implementationPlan.push("No schema drift detected; keep the current config and refresh the schema periodically.")
+    }
+    let drift = if issues == 0 { "no deprecated or unknown keys" } else { "${schema_plural(issues, "drift item")} found" }
+    let unset = if features == 0 { "no unset top-level schema keys" } else { "${schema_plural(features, "unset schema key")} to review" }
+    plan.summary = "${schema_plural(plan.validation.configs.len(), "config file")} checked; $drift; $unset"
+    plan
+}
+
+priv fn schema_plan_text(plan: HostPlan) -> str {
+    let out = schema_header("Settings Upgrade Plan", plan.validation)
+    out.push("\nSummary\n  ${plan.summary}\n\nNew Features Worth Adopting\n  None identified automatically\n")
+    out.push("\nDeprecations and Removals\n")
+    if plan.issues.is_empty() { out.push("  None\n") }
+    for item in plan.issues {
+        out.push("- ${item.key} (${item.kind})\n  Config: ${std.text.join(item.configPaths, ", ")}\n")
+        if item.description is .Some(text) { out.push("  Description: $text\n") }
+    }
+    out.push("\nInvestigate Later\n")
+    if plan.investigateLater.is_empty() { out.push("  None\n") }
+    for feature in plan.investigateLater {
+        out.push("- ${feature.key}\n  Config: ${std.text.join(feature.configPaths, ", ")}\n")
+        if feature.description is .Some(text) { out.push("  Description: $text\n") }
+        if !feature.defaultValue.is_null() { out.push("  Default: ${std.json.encode(feature.defaultValue)}\n") }
+    }
+    out.push("\nImplementation Plan\n")
+    for i in 0..plan.implementationPlan.len() {
+        out.push("${i+1}. ${plan.implementationPlan[i]}\n")
+    }
+    out
+}

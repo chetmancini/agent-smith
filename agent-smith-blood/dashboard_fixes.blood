@@ -1,9 +1,10 @@
 namespace smith
 
-priv fn dashboard_fix_rows(db: u64, html: bool) -> str needs { Sql } fails { Error } {
+priv fn dashboard_fix_rows(db: u64, mut out: std.json.Writer, html: bool)
+    needs { Sql } fails { Error, std.json.Bad } {
     let measurement = if html { "" } else { ",'measurement',json((SELECT result FROM measured WHERE id=f.id))" }
     if !html { dashboard_measurements(db)? }
-    dashboard_array(db, """
+    dashboard_array(db, mut out, "fixes", """
         SELECT json_patch(json_object('tool',tool,'project',project,'at',at,'signal',signal,
           'title',title,'state',state,'files',files$measurement),json_object('detail',detail))
           FROM fixes f ORDER BY at DESC,id DESC

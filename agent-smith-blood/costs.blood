@@ -48,9 +48,11 @@ priv fn usage_line(mut total: Usage, line: [u8]) {
     total.model = model.replace("\t", " ").replace("\n", " ").replace("\r", " ")
 }
 
-priv fn usage_tsv(t: Usage) -> str {
-    if !t.valid || t.turns == 0 { return "" }
-    "${t.input}\t${t.output}\t${t.read}\t${t.create}\t${t.model}\t${t.turns}\t${std.text.fmt_f64_fixed(t.cost, 6)}"
+// Only the shell-compatible snapshot needs TSV. Live rollups bind these values directly.
+priv fn usage_columns(t: Usage) -> Vec<str> {
+    if !t.valid || t.turns == 0 { return [] }
+    ["${t.input}", "${t.output}", "${t.read}", "${t.create}", t.model.clone(),
+        "${t.turns}", std.text.fmt_f64_fixed(t.cost, 6)]
 }
 
 // Keep the offset and its totals in the same atomically replaced file. The
@@ -112,27 +114,12 @@ pub fn snapshot_cost(dir: str, identity: CostSession, path: str)
     std.sys.Fs.with_lock(std.path.join(dir, ".transcript_paths.lock"), .Exclusive) {
         let state = read_usage(path, cursor)?
         if !state.total.valid || state.offset == 0 { return }
-        let data = usage_tsv(state.total)
+        let data = std.text.join(usage_columns(state.total), "\t")
         if !data.is_empty() {
             std.sys.write_text(std.path.join(dir, ".cost_snapshot_$key"), "$data\n")?
         }
         std.sys.write_text(cursor, std.json.encode(state))?
     }?
-}
-
-priv fn update_cost(db: u64, data: str, sid: str, host: str) -> bool needs { Sql } fails { Error } {
-    let params = data.split("\t")
-    if params.len() != 7 { return false }
-    params.push(sid.clone())
-    params.push(host.clone())
-    let rows = db_rows(db, """
-        UPDATE sessions SET input_tokens=?1,output_tokens=?2,cache_read_tokens=?3,
-          cache_create_tokens=?4,model=?5,assistant_turns=?6,estimated_cost_usd=?7
-        WHERE session_id=?8 AND
-          ((?9<>'' AND tool=?9) OR (?9='' AND (SELECT count(*) FROM sessions WHERE session_id=?8)=1))
-        RETURNING session_id
-        """, params)?
-    rows != "[]"
 }
 
 priv fn retry_cost(db: u64, dir: str, line: str) -> bool
@@ -147,10 +134,20 @@ priv fn retry_cost(db: u64, dir: str, line: str) -> bool
     let snapshot = std.path.join(dir, ".cost_snapshot_$key")
     let alive = std.sys.Fs.exists(path)?
     let cursor = std.path.join(dir, ".cost_cursor_$key")
-    let data = if alive { usage_tsv(read_usage(path, cursor)?.total) }
-        else if std.sys.Fs.exists(snapshot)? { std.sys.Fs.read_text(snapshot)?.trim() }
+    let params = if alive { usage_columns(read_usage(path, cursor)?.total) }
+        else if std.sys.Fs.exists(snapshot)? { std.sys.Fs.read_text(snapshot)?.trim().split("\t") }
         else { return false }
-    if !update_cost(db, data, sid, host)? { return true }
+    if params.len() != 7 { return true }
+    params.push(sid.clone())
+    params.push(host.clone())
+    let updated = db_scalar_i64(db, """
+        UPDATE sessions SET input_tokens=?1,output_tokens=?2,cache_read_tokens=?3,
+          cache_create_tokens=?4,model=?5,assistant_turns=?6,estimated_cost_usd=?7
+        WHERE session_id=?8 AND
+          ((?9<>'' AND tool=?9) OR (?9='' AND (SELECT count(*) FROM sessions WHERE session_id=?8)=1))
+        RETURNING 1
+        """, params)?
+    if updated is .None { return true }
     for file in [snapshot, cursor] {
         if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
     }
@@ -169,8 +166,13 @@ pub fn rollup_costs(dir: str) needs { Sql, std.sys.Fs } fails { Error, std.sys.I
             if !std.sys.Fs.exists(queue)? { return }
             std.sys.Fs.rename(queue, work)?
         }
+        // A crash after appending retries but before unlinking the claim can
+        // leave a second copy in the next batch. Keep distinct paths and hosts.
+        let seen: Map<str, bool> = Map.new()
         let keep = ""
         for line in std.sys.Fs.read_text(work)?.lines() {
+            if seen.contains(line) { continue }
+            seen.insert(line.clone(), true)
             let retry = retry_cost(db, dir, line) catch {
                 Error { .. } => true,
                 std.sys.IoError { .. } => true,
@@ -214,89 +216,4 @@ test "cost cursors resume before partial assistant turns and reset after truncat
         std.sys.write_text("log", "$next\n")?
         assert read_usage("log", "cursor")?.total.input == 0
     }
-}
-
-priv fn reporting_views_sql() -> str {
-    """
-    BEGIN IMMEDIATE;
-    CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
-    DROP VIEW IF EXISTS reporting_events;
-    CREATE VIEW reporting_events AS
-    SELECT
-        id,
-        ts,
-        tool,
-        session_id,
-        event_type,
-        metadata,
-        json_extract(metadata, '$.cwd') AS cwd,
-        json_extract(metadata, '$.project_type') AS project_type,
-        json_extract(metadata, '$.transcript_hash') AS transcript_hash,
-        json_extract(metadata, '$.stop_reason') AS stop_reason,
-        json_extract(metadata, '$.duration_seconds') AS duration_seconds,
-        json_extract(metadata, '$.prompt_snippet') AS prompt_snippet,
-        json_extract(metadata, '$.is_vague') AS is_vague,
-        json_extract(metadata, '$.tool_name') AS tool_name,
-        json_extract(metadata, '$.error') AS error,
-        json_extract(metadata, '$.command') AS command,
-        json_extract(metadata, '$.exit_code') AS exit_code,
-        json_extract(metadata, '$.stderr_snippet') AS stderr_snippet,
-        json_extract(metadata, '$.stdout_snippet') AS stdout_snippet,
-        json_extract(metadata, '$.file_path') AS file_path,
-        json_extract(metadata, '$.turn_id') AS turn_id,
-        json_extract(metadata, '$.tool_use_id') AS tool_use_id,
-        json_extract(metadata, '$.failure_count') AS failure_count,
-        json_extract(metadata, '$.test_command') AS test_command,
-        json_extract(metadata, '$.trigger') AS trigger,
-        json_extract(metadata, '$.transcript_lines') AS transcript_lines,
-        json_extract(metadata, '$.error_type') AS error_type,
-        json_extract(metadata, '$.agent_id') AS agent_id,
-        json_extract(metadata, '$.agent_type') AS agent_type,
-        json_extract(metadata, '$.mode') AS mode,
-        json_extract(metadata, '$.sessions') AS analysis_sessions,
-        COALESCE(
-            json_extract(metadata, '$.stderr_snippet'),
-            json_extract(metadata, '$.error'),
-            ''
-        ) AS stderr_or_error
-    FROM events;
-
-    DROP VIEW IF EXISTS reporting_sessions;
-    CREATE VIEW reporting_sessions AS
-    SELECT
-        id,
-        session_id,
-        tool,
-        started_at,
-        stopped_at,
-        duration_seconds,
-        stop_reason,
-        event_count,
-        failure_count,
-        test_loop_count,
-        clarification_count,
-        denial_count,
-        auto_denial_count,
-        cwd,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_create_tokens,
-        estimated_cost_usd,
-        model,
-        assistant_turns,
-        compression_count,
-        ended_at,
-        end_reason,
-        CASE
-            WHEN cwd IS NULL OR RTRIM(cwd, '/') = '' THEN NULL
-            ELSE REPLACE(
-                RTRIM(cwd, '/'),
-                RTRIM(RTRIM(cwd, '/'), REPLACE(RTRIM(cwd, '/'), '/', '')),
-                ''
-            )
-        END AS project
-    FROM sessions;
-    COMMIT;
-    """
 }

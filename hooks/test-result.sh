@@ -10,8 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "$_script")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=hooks/lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
-# shellcheck source=hooks/lib/metrics.sh
-source "${SCRIPT_DIR}/lib/metrics.sh"
+# shellcheck source=hooks/lib/dispatch.sh
+source "${SCRIPT_DIR}/lib/dispatch.sh" test-result
 
 input=$(cat)
 # Claude Code sends tool_input.file_path (PostToolUse Edit|Write payload)

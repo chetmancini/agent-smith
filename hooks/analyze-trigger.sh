@@ -4,13 +4,18 @@
 
 set -euo pipefail
 
+# Automatic analysis is opt-in. Public installs should never send telemetry to
+# an LLM without an explicit user choice.
+if [ "${AUTO_ANALYZE_ENABLED:-0}" != "1" ]; then
+	exit 0
+fi
+
 _script="${BASH_SOURCE[0]}"
 [ -L "$_script" ] && _script="$(readlink "$_script")"
 SCRIPT_DIR="$(cd "$(dirname "$_script")" && pwd)"
-source "${SCRIPT_DIR}/lib/metrics.sh"
+source "${SCRIPT_DIR}/lib/dispatch.sh" analyze-trigger
 
 ANALYZE_THRESHOLD="${ANALYZE_THRESHOLD:-50}"
-AUTO_ANALYZE_ENABLED="${AUTO_ANALYZE_ENABLED:-0}"
 AUTO_ANALYZE_MODE="${AUTO_ANALYZE_MODE:-raw}"
 AUTO_ANALYZE_INCLUDE_SETTINGS="${AUTO_ANALYZE_INCLUDE_SETTINGS:-0}"
 METRICS_DIR="${METRICS_DIR:-${HOME}/.config/agent-smith}"
@@ -23,12 +28,6 @@ source "${PLUGIN_ROOT}/scripts/lib/agent-tool.sh"
 
 # Need sqlite3 and the rollup DB to check session count
 if ! command -v sqlite3 >/dev/null 2>&1; then
-	exit 0
-fi
-
-# Automatic analysis is opt-in. Public installs should never send telemetry to
-# an LLM without an explicit user choice.
-if [ "$AUTO_ANALYZE_ENABLED" != "1" ]; then
 	exit 0
 fi
 

@@ -17,7 +17,7 @@ make blood-build
 make blood-test
 ```
 
-The build fetches the locked TOML dependency and generates the embedded dashboard source. Run `make blood-build` once before invoking `blood test` directly in this directory. `make blood-package` creates a tarball of the executable and license plus a SHA-256 checksum in `agent-smith-blood/dist/`. The executable needs the system SQLite library.
+The build fetches the locked TOML dependency and embeds the dashboard, [shared rollup and review statements](../agent-smith-app/src/lib/storage-sql.ts) and [reporting views](../scripts/lib/reporting-views.sql). Run `make blood-build` once before invoking `blood test` directly in this directory. `make blood-package` creates a tarball of the executable and license plus a SHA-256 checksum in `agent-smith-blood/dist/`. The executable needs the system SQLite library.
 
 The demo leaves a temporary project with reports and an offline dashboard. It simulates recommendations, applies two edits in that project and checks the saved files. It does not call a model or start Git or tmux.
 
@@ -66,9 +66,9 @@ The host must be using this checkout's adapters. Pi uses its extension to invoke
 | Hosts | [Detection](hosts.blood), [doctor](doctor.blood), [installers](install.blood), [schema validation and settings plans](schema.blood) |
 | Automation | [Evidence and host commands](improve.blood), [loop](loop.blood), [review and recovery](review.blood) |
 
-The CLI uses a small [C bridge](sqlite.c) to the system SQLite and POSIX APIs. Bun generates the shared offline browser UI and fonts [at build time](dashboard-assets.ts). The executable embeds the template and runs without Bun, including HTML output and the demo. Host installation, bundled schemas and skill dispatch use repository assets.
+The CLI uses a small [C bridge](sqlite.c) to the system SQLite and POSIX APIs. Bun generates the shared offline browser UI and fonts [at build time](build-assets.ts). The executable embeds the template and runs without Bun, including HTML output and the demo. Host installation, bundled schemas and skill dispatch use repository assets.
 
-A poll reads a fixed snapshot in 64 KiB blocks, keeping at most a block and the current record for framing. Only a newline advances the committed cursor. Shorter files restart at zero. Rollup commits inserts, session updates, daily totals and the cursor together. `rollup --drain` also claims complete logs and processes transcript costs. If a claim fails, the next run picks it up. A marker protects committed claims until cleanup. As with TypeScript, replacing a file with one of equal or greater length at the same path can defeat truncation detection in the persisted rollup. Watch tracks file identity and a 128-byte checkpoint. It can miss intermediate rotations between polls or in-place rewrites with an identical checkpoint.
+A poll reads a fixed snapshot in 64 KiB blocks, keeping at most a block and the current record for framing. Only a newline advances the committed cursor. Shorter files restart at zero. Both writers use a connection-local SQLite trigger to maintain session and daily totals on event insertion. These updates commit with the cursor. The trigger never persists in the database. `rollup --drain` also claims complete logs and processes transcript costs. If a claim fails, the next run picks it up. A marker protects committed claims until cleanup. As with TypeScript, replacing a file with one of equal or greater length at the same path can defeat truncation detection in the persisted rollup. Watch tracks file identity and a 128-byte checkpoint. It can miss intermediate rotations between polls or in-place rewrites with an identical checkpoint.
 
 ## Validation and limits
 
@@ -78,7 +78,7 @@ Blood expects RFC 3339 timestamps. JavaScript accepts some additional dates and 
 
 ## SQLite benchmark
 
-Run `make blood-bench` to print CSV. The table shows medians from three paired trials on an Apple M4 Pro with 48 GiB RAM, macOS 26.5.2 arm64, Bun 1.5.0 and Blood 0.0.22. Each trial starts with fresh databases and alternates which implementation runs first. Each measurement includes process startup through database close. Fixture creation and checks of event counts, session totals, daily totals and offsets happen outside the timed section. OS caches are left in place.
+Run `make blood-bench` to print CSV. The table shows baseline medians from three paired trials before the shared aggregation trigger was introduced on an Apple M4 Pro with 48 GiB RAM, macOS 26.5.2 arm64, Bun 1.5.0 and Blood 0.0.22. Each trial starts with fresh databases and alternates which implementation runs first. Each measurement includes process startup through database close. Fixture creation and checks of event counts, session totals, daily totals and offsets happen outside the timed section. OS caches are left in place.
 
 | Workload | TypeScript wall | Blood wall | TypeScript peak RSS | Blood peak RSS |
 | --- | ---: | ---: | ---: | ---: |

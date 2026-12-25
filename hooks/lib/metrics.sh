@@ -4,40 +4,6 @@
 # Never blocks the agent — all operations wrapped in || true
 #
 # Kill switch: set AGENT_METRICS_ENABLED=0 to disable all metrics collection.
-# To fully remove metrics: delete `source metrics.sh` and the single
-# metrics_on_* call from each hook script.
-
-# Keep source-only library consumers on their existing shell functions.
-SMITH_NATIVE=""
-if [[ "${BASH_SOURCE[1]:-}" == "$0" && -n "${SCRIPT_DIR:-}" ]]; then
-	# Keep standalone copies of the shell hooks functional even without the CLI.
-	if [[ -f "$SCRIPT_DIR/../scripts/lib/runtime.sh" ]]; then
-		# shellcheck source=scripts/lib/runtime.sh
-		source "$SCRIPT_DIR/../scripts/lib/runtime.sh"
-		agent_smith_select_runtime "$SCRIPT_DIR/.." || true
-	fi
-fi
-if [[ -n "$SMITH_NATIVE" ]]; then
-	case "${0##*/}" in
-	analyze-trigger.sh)
-		if [ "${AUTO_ANALYZE_ENABLED:-0}" = 1 ]; then
-			export AGENT_SMITH_REPO_ROOT="${AGENT_SMITH_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-			"$SMITH_NATIVE" hook analyze-trigger </dev/null >/dev/null 2>&1 || true
-		fi
-		exit 0
-		;;
-	vague-prompt.sh)
-		# Host parsers expect only the hook JSON even if telemetry is unwritable.
-		"$SMITH_NATIVE" hook vague-prompt 2>/dev/null || true
-		exit 0
-		;;
-	session-*.sh | tool-*.sh | permission-*.sh | subagent-*.sh | test-result.sh | stop-failure.sh | compact.sh)
-		_hook_name="${0##*/}"
-		"$SMITH_NATIVE" hook "${_hook_name%.sh}" || true
-		exit 0
-		;;
-	esac
-fi
 
 AGENT_METRICS_ENABLED="${AGENT_METRICS_ENABLED:-1}"
 METRICS_DIR="${METRICS_DIR:-${HOME}/.config/agent-smith}"

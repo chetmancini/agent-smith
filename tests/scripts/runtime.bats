@@ -80,3 +80,17 @@ SH
 	printf '%s\n' '{"session_id":"demo"}' | bash "$HOOKS_DIR/session-start.sh"
 	[ "$(jq -r .event_type "$log")" = session_start ]
 }
+
+@test "sourcing metrics never dispatches or exits a caller with a hook filename" {
+	cat > session-start.sh <<'SH'
+#!/bin/bash
+set -euo pipefail
+SCRIPT_DIR="$1"
+source "$SCRIPT_DIR/lib/metrics.sh"
+declare -F emit_metric
+SH
+	run bash session-start.sh "$HOOKS_DIR" </dev/null
+	[ "$status" = 0 ]
+	[ "$output" = emit_metric ]
+	[ ! -f "$log" ]
+}

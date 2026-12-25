@@ -107,10 +107,13 @@ priv fn hook_test_args(root: str, source: str) -> Vec<str> needs { std.sys.Fs, s
     []
 }
 
-priv fn hook_run_test(payload: std.json.Value) -> Option<HookRun>
+priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let input = hook_input(payload)
-    let path = hook_field(input, ["file_path","filePath","path","target_file"], hook_field(payload, ["file_path","filePath"], ""))
+    let path = hook_path(hook_input(payload), payload)
+    if payload.get_view("passed") is .Some(value) {
+        let .Some(passed) = value.as_bool() else { return .None }
+        return .Some(HookRun { passed, file: path, command: hook_field(payload, ["test_command", "command"], "") })
+    }
     if path.is_empty() { return .None }
     let workspace = std.sys.Fs.resolve(".")?
     let source = hook_file(workspace, path)
@@ -124,7 +127,7 @@ priv fn hook_run_test(payload: std.json.Value) -> Option<HookRun>
     command.args = argv.slice(1, argv.len())
     command.timeout_ns = 55000000000
     let display = std.text.join(argv, " ")
-    std.sys.Stdio.eprintln("Testing: ${watch_safe(display)}")
+    std.sys.Stdio.eprintln("Testing: ${report_clean(display)}")
     let output = std.sys.run_bytes(command, 1048576)?
     std.sys.Stdio.write_err_bytes(output.stdout)?
     std.sys.Stdio.write_err_bytes(output.stderr)?

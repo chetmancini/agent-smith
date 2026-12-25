@@ -105,3 +105,34 @@ test "watch reads pending records before switching to a larger replacement" {
         assert std.sys.Stdio.Capture.stdout_text()? == "$b\n$c\n$c\n"
     }
 }
+
+test "raw JSON follows from the last newline without indexing old projects" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let row = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
+        let opts = watch_options(["watch", "--json"], true)?
+        assert opts.mode == .Json
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        std.sys.write_text("log", "$row\n$row")?
+        watch_poll(mut state, mut held, "log", opts, true)?
+        assert state.offset == row.len() + 1
+        assert state.projects.len() == 0
+        let writer = std.sys.Fs.open("log", .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.write_all(writer, "\n")?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$row\n"
+    }
+}
+
+test "watch resolves one view and handles controls before clipping labels" {
+    assert watch_options(["watch"], false)?.mode == .Sessions
+    assert watch_options(["watch"], true)?.mode == .Tui
+    assert watch_options(["watch","--view","events"], true)?.mode == .Events
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "pi", session_id: "\x1b[31mabcdefg界\x1b[0m",
+        event_type: "tool_attempt", metadata: std.json.Value.parse("{}")? }
+    let plain = watch_event_line(event, "demo")
+    assert plain.ends_with("abcdefg")
+    assert !plain.contains("\x1b")
+}

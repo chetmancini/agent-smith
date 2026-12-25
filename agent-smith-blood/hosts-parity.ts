@@ -2,8 +2,10 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -31,8 +33,49 @@ function stub(name: string, script: string) {
   chmodSync(path, 0o700);
 }
 
+function checkCodexRollback() {
+  for (const existing of [false, true]) {
+    const home = join(root, existing ? "existing" : "new");
+    const config = join(home, ".codex/config.toml");
+    const marketplace = join(home, ".agents/plugins/marketplace.json");
+    const plugins = join(home, ".codex/plugins");
+    const original = 'model = "keep"\n# preserve my comments\n';
+    const market = '{"plugins":[{"name":"keep"}]}\n';
+    if (existing) {
+      write(config, original);
+      write(marketplace, market);
+    }
+    // A file in place of the plugin directory fails the last publish step.
+    write(plugins, "keep");
+    const run = () =>
+      Bun.spawnSync([executable, "install-codex", "--repo-root", repo, "--json"], {
+        cwd,
+        env: { HOME: home, PATH: bin },
+      });
+    assert.equal(run().exitCode, 1);
+    assert.equal(readFileSync(plugins, "utf8"), "keep");
+    for (const [path, text] of [
+      [config, original],
+      [marketplace, market],
+    ]) {
+      assert.equal(existsSync(path), existing);
+      if (existing) assert.equal(readFileSync(path, "utf8"), text);
+      assert.ok(!readdirSync(dirname(path)).some((file) => file.includes(".install-")));
+    }
+    rmSync(plugins);
+    write(join(plugins, "agent-smith/sentinel"), "old checkout");
+    const result = run();
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.equal(readlinkSync(join(plugins, "agent-smith")), repo);
+    const backup = readdirSync(plugins).find((file) => file.startsWith("agent-smith.backup-"));
+    assert.ok(backup);
+    assert.equal(readFileSync(join(plugins, backup, "sentinel"), "utf8"), "old checkout");
+  }
+}
+
 function exercise(system: "blood" | "typescript") {
-  const home = join(root, system);
+  // Keep both homes on the same side of "project" in sorted path lists.
+  const home = join(root, `home-${system}`);
   const cache = join(home, ".config/agent-smith/schemas");
   const prefix = system === "blood" ? [executable] : [process.execPath, cli];
   const outputs: unknown[] = [];
@@ -108,6 +151,8 @@ function exercise(system: "blood" | "typescript") {
   write(join(cache, "codex-config.schema.json"), JSON.stringify(schema));
   write(join(cache, "gemini-cli-settings.schema.json"), JSON.stringify(schema));
   write(join(env.GEMINI_CLI_HOME, "settings.json"), '{"model":"sample"}');
+  // Group an unset key shared by two scopes and an issue specific to one.
+  write(join(cwd, ".gemini/settings.json"), '{"model":"project","experimental":true}');
   write(join(home, ".grok/config.toml"), 'custom = "allowed"\n');
   for (const tool of ["codex", "gemini", "grok", "pi"]) {
     compareJson(["validate-agent-config", "--tool", tool, "--json"]);
@@ -126,6 +171,7 @@ function exercise(system: "blood" | "typescript") {
 
 try {
   mkdirSync(cwd);
+  checkCodexRollback();
   const typescript = exercise("typescript");
   const blood = exercise("blood");
   for (const [i, expected] of typescript.entries()) assert.deepEqual(blood[i], expected, `host check ${i + 1}`);

@@ -103,6 +103,14 @@ cat > "$METRICS_DIR/metadata"
     await emitFrom(local)
     expect(readFileSync(join(metrics, "args"), "utf8").split("\n")[0]).toBe(override)
 
+    process.env.AGENT_SMITH_BLOOD_BIN = "relative binary"
+    await emitFrom(local)
+    expect(readFileSync(join(metrics, "args"), "utf8").split("\n")[0]).toBe(override)
+
+    // A child may fail after appending. Never run the fallback for this event.
+    writeFileSync(override, "#!/bin/sh\nexit 7\n")
+    process.env.AGENT_SMITH_BLOOD_BIN = override
+    await emitFrom(local)
     process.env.AGENT_SMITH_RUNTIME = "typescript"
     await emitFrom(local)
     delete process.env.AGENT_SMITH_RUNTIME
@@ -111,7 +119,7 @@ cat > "$METRICS_DIR/metadata"
     rmSync(binary)
     await emitFrom(local)
     const lines = readFileSync(events, "utf8").trim().split("\n")
-    expect(lines.map(line => JSON.parse(line).event_type)).toEqual(Array(3).fill("session_start"))
+    expect(lines.map(line => JSON.parse(line).event_type)).toEqual(Array(4).fill("session_start"))
   } finally {
     process.env = env
     rmSync(root, { recursive: true, force: true })

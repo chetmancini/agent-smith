@@ -41,19 +41,45 @@ pub fn host_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
+// Keep ordered host discovery, display names and schema identifiers together.
+priv struct HostDefinition {
+    tool: str,
+    label: str,
+    schema: str,
+    remote: str = "",
+}
+
+priv fn host_definitions() -> Vec<HostDefinition> {
+    [
+        HostDefinition { tool: "claude", label: "Claude Code", schema: "claude-code-settings",
+            remote: "https://json.schemastore.org/claude-code-settings.json" },
+        HostDefinition { tool: "gemini", label: "Gemini CLI", schema: "gemini-cli-settings",
+            remote: "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json" },
+        HostDefinition { tool: "codex", label: "Codex", schema: "codex-config",
+            remote: "https://developers.openai.com/codex/config-schema.json" },
+        HostDefinition { tool: "opencode", label: "OpenCode", schema: "opencode-config",
+            remote: "https://opencode.ai/config.json" },
+        HostDefinition { tool: "pi", label: "Pi", schema: "pi-settings" },
+        HostDefinition { tool: "grok", label: "Grok", schema: "grok-config" },
+    ]
+}
+
+priv fn host_definition(tool: str) -> HostDefinition fails { Error } {
+    for host in host_definitions() {
+        if host.tool == tool { return host.clone() }
+    }
+    fail Error { message: "unsupported tool '$tool'" }
+}
+
 pub fn host_tools() -> Vec<str> {
-    ["claude", "gemini", "codex", "opencode", "pi", "grok"]
+    let names: Vec<str> = []
+    for host in host_definitions() { names.push(host.tool.clone()) }
+    names
 }
 
 pub fn host_label(tool: str) -> str {
-    match tool {
-        "claude" => "Claude Code",
-        "gemini" => "Gemini CLI",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "pi" => "Pi",
-        _ => "Grok",
-    }
+    let host = host_definition(tool) catch { Error { .. } => return tool.clone() }
+    host.label
 }
 
 pub fn host_configs(tool: str, root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {

@@ -28,16 +28,49 @@ priv struct AutoEvaluation {
     nextFocus: Option<str> = .None,
 }
 
+@derive(std.Json)
 priv struct AutoAttempt {
     apply: AutoApply,
+    @std.Json(omit_empty)
     evaluation: Option<AutoEvaluation> = .None,
     state: str = "no_changes",
 }
 
-priv fn auto_result(a: AutoAttempt) -> str {
-    let data = "\"apply\":${std.json.encode(a.apply)}"
-    if a.evaluation is .Some(ev) { data.push(",\"evaluation\":${std.json.encode(ev)}") }
-    data
+@derive(std.Json)
+priv struct AutoDeferred {
+    @std.Json(flatten)
+    recommendation: AutoRec,
+    reviewIds: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct AutoIteration {
+    index: u64,
+    analysisSummary: str,
+    recommendationId: str,
+    recommendationTitle: str,
+    recommendationPriority: str,
+    recommendationCategory: str,
+    safeActionCount: u64,
+    apply: AutoApply,
+    evaluation: AutoEvaluation,
+}
+
+@derive(std.Json)
+priv struct AutoLoop {
+    metricsDir: str,
+    tool: str,
+    repoRoot: str,
+    @std.Json(omit_empty)
+    project: str,
+    review: Vec<AutoDeferred> = [],
+    @std.Json(omit_empty)
+    noChange: Option<AutoApply> = .None,
+    stopReason: str = "max_iterations",
+    finalSummary: str = "",
+    completedRecommendationIds: Vec<str> = [],
+    blockedRecommendationIds: Vec<str> = [],
+    iterations: Vec<AutoIteration> = [],
 }
 
 // On host failure keep verified edits even if another target is no longer accessible.
@@ -125,7 +158,7 @@ priv fn auto_record(db: u64, o: AutoOptions, run: str, index: u64, rec: AutoRec,
     let evaluation = if attempt.evaluation is .Some(ev) { ev.summary.clone() } else { "" }
     let summary = if evaluation.is_empty() { attempt.apply.summary.clone() } else { evaluation.clone() }
     let state = attempt.state
-    auto_write(db, """
+    db_write(db, """
         INSERT INTO recommendation_attempts(repo_root,tool,fingerprint,run_id,iteration_index,recorded_at,state,
             recommendation_id,title,apply_summary,evaluation_summary,changed_files_json)
         VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?,NULLIF(?,''),?)
@@ -133,16 +166,16 @@ priv fn auto_record(db: u64, o: AutoOptions, run: str, index: u64, rec: AutoRec,
         rec.title.clone(), attempt.apply.summary.clone(), move evaluation, std.json.encode(attempt.apply.changedFiles)])?
     if rec.signal is .Some(signal) {
         if !attempt.apply.changedFiles.is_empty() {
-            auto_write(db, "INSERT INTO recommendation_signals VALUES(last_insert_rowid(),?,NULLIF(?,''))", [signal.clone(), o.project.clone()])?
+            db_write(db, "INSERT INTO recommendation_signals VALUES(last_insert_rowid(),?,NULLIF(?,''))", [signal.clone(), o.project.clone()])?
         }
     }
     if !o.id.is_empty() {
-        let updated = db_rows(db, "UPDATE review_queue SET status=? WHERE id=? AND repo_root=? AND tool=? AND status='applying' RETURNING id",
+        let updated = db_scalar_i64(db, "UPDATE review_queue SET status=? WHERE id=? AND repo_root=? AND tool=? AND status='applying' RETURNING id",
             [state.clone(), o.id.clone(), o.root.clone(), o.tool.clone()])?
-        if updated == "[]" { fail Error { message: "Review is no longer in progress" } }
-        auto_write(db, "DELETE FROM review_claims WHERE review_id=?", [o.id.clone()])?
+        if updated.is_none() { fail Error { message: "Review is no longer in progress" } }
+        db_write(db, "DELETE FROM review_claims WHERE review_id=?", [o.id.clone()])?
     }
-    auto_write(db, """
+    db_write(db, """
         UPDATE recommendation_history SET total_attempts=total_attempts+1,last_state=?1,last_summary=?2,
             resolved_count=resolved_count+(?1='resolved'), blocked_count=blocked_count+(?1='blocked'),
             stalled_count=stalled_count+(?1='stalled'), last_attempted_at=last_seen_at,
@@ -184,7 +217,20 @@ priv struct AutoSelection {
     safe: u64,
 }
 
-priv fn auto_select(db: u64, o: AutoOptions, run: str, answer: AutoAnalysis, done: Vec<str>, mut review: Map<str,str>) -> Option<AutoSelection>
+// Retain prior decisions for the supersession pass. Only the first occurrence
+// of a pending action belongs in the current run's review report.
+priv fn auto_defer(db: u64, o: AutoOptions, rec: AutoRec, mut keep: Vec<u64>, mut pending: AutoDeferred)
+    needs { Sql, std.sys.Fs } fails { Error, std.json.Bad } {
+    let row = auto_enqueue(db, o, rec)?
+    if keep.contains(row.id) { return }
+    keep.push(row.id)
+    if row.status == "pending" {
+        pending.reviewIds.push(row.id)
+        pending.recommendation.actions.append_cloned(rec.actions)
+    }
+}
+
+priv fn auto_select(db: u64, o: AutoOptions, run: str, answer: AutoAnalysis, done: Vec<str>, mut review: Map<str,AutoDeferred>) -> Option<AutoSelection>
     needs { Sql, std.sys.Fs } fails { Error, std.json.Bad } {
     db_exec(db, "BEGIN IMMEDIATE")?
     let choice: Option<AutoSelection> = .None
@@ -195,42 +241,24 @@ priv fn auto_select(db: u64, o: AutoOptions, run: str, answer: AutoAnalysis, don
         let _ = review.remove(rec.id)
         let key = auto_mark(db, o, run, rec)?
         let allowed: Vec<AutoAction> = []
-        let deferred: Vec<AutoAction> = []
-        let ids: Vec<u64> = []
+        let metadata = AutoRec { actions: [], ..rec.clone() }
+        let pending = AutoDeferred { recommendation: metadata.clone(), reviewIds: [] }
         let safe: u64 = 0
+        if rec.actions.is_empty() { auto_defer(db, o, rec, mut keep, mut pending)? }
         for action in rec.actions {
             if auto_allowed(o, action) {
                 allowed.push(action.clone())
                 if action.safeToAutoApply { safe += 1 }
             } else {
-                let single = rec.clone()
-                single.actions = [action.clone()]
-                let id = auto_enqueue(db, o, single)?
-                if !keep.contains(id) {
-                    keep.push(id)
-                    let pending = db_rows(db,"SELECT id FROM review_queue WHERE id=? AND status='pending'", ["$id"])?
-                    if pending != "[]" {
-                        deferred.push(action.clone())
-                        ids.push(id)
-                    }
-                }
+                let single = AutoRec { actions: [action.clone()], ..metadata.clone() }
+                auto_defer(db, o, single, mut keep, mut pending)?
             }
         }
-        if rec.actions.is_empty() {
-            let id = auto_enqueue(db, o, rec)?
-            keep.push(id)
-            if db_rows(db, "SELECT id FROM review_queue WHERE id=? AND status='pending'", ["$id"])? != "[]" { ids.push(id) }
-        }
-        if !ids.is_empty() {
-            let pending = rec.clone()
-            pending.actions = move deferred
-            let raw = std.json.encode(pending)
-            review.insert(rec.id.clone(), "${raw[0..raw.len()-1]},\"reviewIds\":${std.json.encode(ids)}}")
-        }
+        if !pending.reviewIds.is_empty() { review.insert(rec.id.clone(), move pending) }
         if choice.is_some() || allowed.is_empty() || done.contains(rec.id) { continue }
         // Locale-specific ordering can give the same Unicode paths a different
         // fingerprint. Never auto-retry an ambiguous blocked or stalled action.
-        let hist = db_rows(db, """
+        let hist = db_scalar_i64(db, """
             SELECT total_attempts FROM recommendation_history h WHERE repo_root=? AND tool=? AND fingerprint=?
             AND last_state NOT IN ('resolved','blocked','stalled') AND (last_state='regressed' OR total_attempts<2)
             AND NOT EXISTS (
@@ -242,14 +270,13 @@ priv fn auto_select(db: u64, o: AutoOptions, run: str, answer: AutoAnalysis, don
                   AND old.target_files_json=h.target_files_json
             )
             """, [o.root.clone(), o.tool.clone(), move key])?
-        if hist != "[]" {
-            let attempts = std.json.Cursor.new(hist).index(0)?.field("total_attempts")?.as_u64()? + 1
-            let selected = rec.clone()
-            selected.actions = move allowed
+        if hist is .Some(count) {
+            let attempts = count.to_u64() + 1
+            let selected = AutoRec { actions: move allowed, ..metadata.clone() }
             choice = .Some(AutoSelection { original: rec.clone(), selected: move selected, attempts, safe })
         }
     }
-    auto_write(db, """
+    db_write(db, """
         UPDATE review_queue SET superseded=1 WHERE repo_root=? AND tool=? AND project=? AND superseded=0
         AND recommendation_id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT value FROM json_each(?))
         """, [o.root.clone(), o.tool.clone(), o.project.clone(), std.json.encode(analyzed), std.json.encode(keep)])?
@@ -257,64 +284,58 @@ priv fn auto_select(db: u64, o: AutoOptions, run: str, answer: AutoAnalysis, don
     move choice
 }
 
-priv fn auto_loop(db: u64, dir: str, o: AutoOptions) -> (str, bool)
+priv fn auto_loop(db: u64, dir: str, o: AutoOptions) -> AutoLoop
     needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process }
     fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     let run = "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
-    let iterations: Vec<str> = []
-    let done: Vec<str> = []
-    let blocked: Vec<str> = []
-    let review: Map<str,str> = Map.new()
-    let stop = "max_iterations"
-    let summary = ""
-    let no_change = ""
+    let report = AutoLoop { metricsDir: dir.clone(), tool: o.tool.clone(), repoRoot: o.root.clone(), project: o.project.clone() }
+    let review: Map<str,AutoDeferred> = Map.new()
     let previous: Vec<str> = []
     for index in 1..=o.iterations {
-        let history = auto_rows(db, """
+        let context = previous.clone()
+        let history = db_rows(db, """
             SELECT '['||last_state||'] '||recommendation_id||': '||COALESCE(last_summary,title) AS summary
             FROM recommendation_history WHERE repo_root=? AND tool=?
             ORDER BY COALESCE(last_attempted_at,last_seen_at) DESC LIMIT 20
             """, [o.root.clone(), o.tool.clone()])?
-        let (evidence, total) = auto_evidence(db, dir, o, index == 1 && o.refresh)?
-        let context = previous.clone()
-        for h in history { context.push(auto_field(h, "summary")) }
-        let answer = auto_analyze(o, evidence, total, std.json.encode(context))?
-        summary = answer.summary.clone()
-        if total == 0 { stop = "no_sessions"; break }
-        let .Some(choice) = auto_select(db, o, run, answer, done, mut review)? else {
-            stop = "no_auto_applicable_recommendations"
+        let rows = std.json.Cursor.new(history)
+        while rows.next_elem()? is .Some(row) { context.push(row.field("summary")?.as_str()?) }
+        let evidence = auto_evidence(db, dir, o, index == 1 && o.refresh)?
+        let answer = auto_analyze(o, evidence, context)?
+        report.finalSummary = answer.summary.clone()
+        if evidence.totalSessions == 0 { report.stopReason = "no_sessions"; break }
+        let .Some(choice) = auto_select(db, o, run, answer, report.completedRecommendationIds, mut review)? else {
+            report.stopReason = "no_auto_applicable_recommendations"
             break
         }
         let rec = choice.original
         let before = auto_snapshot(o.root, choice.selected)
-        let result = auto_execute(db, o, run, index, rec, choice.selected, summary, before, choice.attempts)?
+        let result = auto_execute(db, o, run, index, rec, choice.selected, answer.summary, before, choice.attempts)?
         let .Some(ev) = result.evaluation else {
-            no_change = ",\"noChange\":${std.json.encode(result.apply)}"
-            summary = "No target files changed for ${rec.id}. ${result.apply.summary}"
-            stop = if result.state == "stalled" { "stalled" } else { "no_changes_applied" }
+            report.noChange = .Some(result.apply.clone())
+            report.finalSummary = "No target files changed for ${rec.id}. ${result.apply.summary}"
+            report.stopReason = if result.state == "stalled" { "stalled" } else { "no_changes_applied" }
             break
         }
-        iterations.push("""
-            {"index":$index,"analysisSummary":${auto_q(summary)},"recommendationId":${auto_q(rec.id)},
-             "recommendationTitle":${auto_q(rec.title)},"recommendationPriority":${auto_q(rec.priority)},
-             "recommendationCategory":${auto_q(rec.category)},"safeActionCount":${choice.safe},${auto_result(result)}}
-            """)
+        report.iterations.push(AutoIteration {
+            index, analysisSummary: answer.summary.clone(), recommendationId: rec.id.clone(),
+            recommendationTitle: rec.title.clone(), recommendationPriority: rec.priority.clone(),
+            recommendationCategory: rec.category.clone(), safeActionCount: choice.safe,
+            apply: result.apply.clone(), evaluation: ev.clone()
+        })
         previous.push("${rec.id}: ${result.apply.summary}, evaluation=${ev.outcome}")
-        if result.state == "resolved" { done.push(rec.id.clone()) }
-        if result.state == "blocked" { blocked.push(rec.id.clone()); stop = "blocked"; break }
-        if result.state == "stalled" { stop = "stalled"; break }
-        if !ev.continueLoop { stop = "completed"; break }
+        if result.state == "resolved" { report.completedRecommendationIds.push(rec.id.clone()) }
+        if result.state == "blocked" {
+            report.blockedRecommendationIds.push(rec.id.clone())
+            report.stopReason = "blocked"
+            break
+        }
+        if result.state == "stalled" { report.stopReason = "stalled"; break }
+        if !ev.continueLoop { report.stopReason = "completed"; break }
     }
-    if no_change.is_empty() && !iterations.is_empty() {
-        summary = "Completed ${done.len()} recommendation(s) across ${iterations.len()} iteration(s)."
+    if report.noChange.is_none() && !report.iterations.is_empty() {
+        report.finalSummary = "Completed ${report.completedRecommendationIds.len()} recommendation(s) across ${report.iterations.len()} iteration(s)."
     }
-    let queued: Vec<str> = []
-    review.for_each { _, value => queued.push(value.clone()) }
-    let out = """
-        {"metricsDir":${auto_q(dir)},"tool":${auto_q(o.tool)},"repoRoot":${auto_q(o.root)},
-         "review":${auto_list(queued)}$no_change${auto_project(o.project)},"stopReason":${auto_q(stop)},
-         "finalSummary":${auto_q(summary)},"completedRecommendationIds":${std.json.encode(done)},
-         "blockedRecommendationIds":${std.json.encode(blocked)},"iterations":${auto_list(iterations)}}
-        """
-    (move out, stop == "blocked")
+    review.for_each { _, value => report.review.push(value.clone()) }
+    report
 }

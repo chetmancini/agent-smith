@@ -1,70 +1,19 @@
 namespace smith
 
-@derive(Copy)
-priv struct Writer {
-    db: u64,
-    event: u64,
-    daily: u64,
-    session: u64,
-}
-
-priv fn write_event(w: Writer, e: Event) needs { Sql } fails { Error } {
-    let db = w.db
-    let metadata = std.json.encode(e.metadata)
-    let cwd = event_field(e, "cwd")
-    let project = nonempty(event_project(e))
-    db_bind(db, w.event, 1, e.ts)?
-    db_bind(db, w.event, 2, e.tool)?
-    db_bind(db, w.event, 3, e.session_id)?
-    db_bind(db, w.event, 4, e.event_type)?
-    db_bind(db, w.event, 5, metadata)?
-    db_optional(db, w.event, 6, cwd)?
-    db_optional(db, w.event, 7, project)?
-    db_optional(db, w.event, 8, nonempty(event_snippet(e)))?
-    db_run(db, w.event)?
-
-    db_bind(db, w.daily, 1, e.ts[0..10].clone())?
-    db_bind(db, w.daily, 2, e.tool)?
-    db_bind(db, w.daily, 3, e.event_type)?
-    db_bind(db, w.daily, 4, metadata)?
-    db_run(db, w.daily)?
-
-    let stmt = w.session
-    let kind = e.event_type
-    let stop = kind == "session_stop"
-    let end = kind == "session_end"
-    db_bind(db, stmt, 1, e.session_id)?
+priv fn write_event(db: u64, stmt: u64, e: Event) needs { Sql } fails { Error } {
+    db_bind(db, stmt, 1, e.ts)?
     db_bind(db, stmt, 2, e.tool)?
-    db_optional(db, stmt, 3, if kind == "session_start" { .Some(e.ts.clone()) } else { .None })?
-    db_optional(db, stmt, 4, if stop { .Some(e.ts.clone()) } else { .None })?
-    db_optional(db, stmt, 5, if stop || end { .Some(e.ts.clone()) } else { .None })?
-    let duration: Option<str> = .None
-    if stop || end {
-        if e.metadata.get_view("duration_seconds") is .Some(n) {
-            if n.is_number() { duration = .Some(n.encode()) }
-        }
-    }
-    db_optional(db, stmt, 6, duration)?
-    db_optional(db, stmt, 7, if stop { event_field(e, "stop_reason") } else { .None })?
-    let failure = kind == "tool_failure" || kind == "command_failure" ||
-        kind == "session_error" || kind == "stop_failure"
-    let flags = [failure, kind == "clarifying_question", kind == "test_failure_loop",
-        kind == "permission_denied", kind == "context_compression", kind == "permission_auto_denied"]
-    for i in 0..6 {
-        if Sql.number(stmt, (8 + i).to_i32(), if flags[i] { 1 } else { 0 }) != 0 { fail db_error(db) }
-    }
-    db_optional(db, stmt, 14, if end { event_field(e, "reason") } else { .None })?
-    db_optional(db, stmt, 15, cwd)?
-    db_optional(db, stmt, 16, project)?
+    db_bind(db, stmt, 3, e.session_id)?
+    db_bind(db, stmt, 4, e.event_type)?
+    db_bind(db, stmt, 5, std.json.encode(e.metadata))?
+    db_optional(db, stmt, 6, event_field(e, "cwd"))?
+    db_optional(db, stmt, 7, nonempty(event_project(e)))?
+    db_optional(db, stmt, 8, nonempty(event_snippet(e)))?
     db_run(db, stmt)?
 }
 
 priv fn stored_offset(db: u64, path: str) -> u64 needs { Sql } fails { Error } {
-    let stmt = db_prepare(db, "SELECT byte_offset FROM ingestion_state WHERE file_path=?")?
-    defer Sql.finish(stmt)
-    db_bind(db, stmt, 1, path)?
-    if !db_next(db, stmt)? { return 0 }
-    let value = Sql.integer(stmt, 0)
+    let value = db_scalar_i64(db, "SELECT byte_offset FROM ingestion_state WHERE file_path=?", [path.clone()])? ?? 0
     if value < 0 { fail Error { message: "negative ingestion cursor" } }
     value.to_u64()
 }
@@ -73,7 +22,7 @@ priv fn save_offset(db: u64, path: str, offset: u64) needs { Sql } fails { Error
     let stmt = db_prepare(db, save_offset_sql())?
     defer Sql.finish(stmt)
     db_bind(db, stmt, 1, path)?
-    if Sql.number(stmt, 2, offset.to_i64()) != 0 { fail db_error(db) }
+    db_number(db, stmt, 2, offset.to_i64())?
     db_run(db, stmt)?
 }
 
@@ -113,13 +62,9 @@ priv fn ingest(db: u64, dir: str, drain: bool, mut processed: Vec<str>) -> Scan
         }
     } else { batches.push(file.clone()) }
 
+    db_exec(db, aggregate_event_sql())?
     let event = db_prepare(db, insert_event_sql())?
     defer Sql.finish(event)
-    let daily = db_prepare(db, insert_daily_sql())?
-    defer Sql.finish(daily)
-    let session = db_prepare(db, upsert_session_sql())?
-    defer Sql.finish(session)
-    let writer = Writer { db: db, event: event, daily: daily, session: session }
     let result = Scan {}
     for path in batches {
         let batch = path != file
@@ -128,7 +73,7 @@ priv fn ingest(db: u64, dir: str, drain: bool, mut processed: Vec<str>) -> Scan
             continue
         }
         let offset = stored_offset(db, file)?
-        let chunk = scan_events(path, offset) { e => write_event(writer, e)? }?
+        let chunk = scan_events(path, offset) { e => write_event(db, event, e)? }?
         result.count += chunk.count
         result.skipped += chunk.skipped
         result.offset = if batch { 0 } else { chunk.offset }
@@ -162,7 +107,7 @@ pub fn rollup(dir: str, drain: bool) -> Scan
         if (try std.sys.Fs.remove(batch)) is .Err(e) {
             if e.kind != .NotFound { fail e }
         }
-        let _ = db_rows(db, "DELETE FROM ingestion_state WHERE file_path=?", [batch.clone()])?
+        db_write(db, "DELETE FROM ingestion_state WHERE file_path=?", [batch.clone()])?
     }
     result
 }

@@ -19,7 +19,8 @@ export APP_BUN
 NATIVE_CLI := agent-smith-blood/agent-smith
 DASHBOARD := agent-smith-app/src/lib/dashboard
 NATIVE_SOURCES := $(wildcard agent-smith-blood/*.blood agent-smith-blood/*.c) agent-smith-blood/package.lock
-DASHBOARD_SOURCES := agent-smith-blood/dashboard-assets.ts $(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) VERSION
+EMBEDDED_SOURCES := agent-smith-blood/build-assets.ts agent-smith-app/src/lib/storage-sql.ts scripts/lib/reporting-views.sql \
+	agent-smith-app/src/lib/agent-hosts.ts $(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) VERSION
 NPM_CONFIG_CACHE ?= /tmp/agent-smith-npm-cache
 APP_CMD ?=
 APP_ARGS ?=
@@ -175,11 +176,11 @@ release-test:
 
 blood-build: $(NATIVE_CLI)
 
-$(NATIVE_CLI): $(NATIVE_SOURCES) $(DASHBOARD_SOURCES) agent-smith-blood/dashboard_template.blood
+$(NATIVE_CLI): $(NATIVE_SOURCES) $(EMBEDDED_SOURCES) agent-smith-blood/assets.blood
 	cd agent-smith-blood && $(BLOOD) pkg fetch && $(BLOOD) build -o agent-smith
 
-agent-smith-blood/dashboard_template.blood: $(DASHBOARD_SOURCES)
-	cd agent-smith-blood && $(APP_BUN) dashboard-assets.ts
+agent-smith-blood/assets.blood: $(EMBEDDED_SOURCES)
+	cd agent-smith-blood && $(APP_BUN) build-assets.ts
 
 # Build before checkout commands where the compiler is installed. Hooks never compile.
 ifneq ($(AGENT_SMITH_RUNTIME),typescript)
@@ -275,7 +276,7 @@ typecheck:
 
 app-typecheck:
 	cd agent-smith-app && $(APP_BUN) run typecheck
-	cd agent-smith-app && node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --strict --skipLibCheck --types bun,node ../agent-smith-blood/*.ts src/lib/dashboard/assets.d.ts
+	cd agent-smith-app && node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --strict --skipLibCheck --types bun,node --resolveJsonModule ../agent-smith-blood/*.ts src/lib/dashboard/assets.d.ts
 
 opencode-typecheck:
 	cd opencode-plugin && $(APP_BUN) run typecheck

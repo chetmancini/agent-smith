@@ -11,7 +11,7 @@ priv fn analysis_select(db: u64, o: AnalysisOptions) needs { Sql } fails { Error
             extra.push(", $fallback AS $k")
         }
     }
-    let _ = db_rows(db, """
+    db_write(db, """
         CREATE TEMP TABLE analysis_sessions AS
         SELECT *, CASE WHEN cwd IS NULL OR RTRIM(cwd, '/') = '' THEN NULL
             ELSE REPLACE(RTRIM(cwd, '/'), RTRIM(RTRIM(cwd, '/'), REPLACE(RTRIM(cwd, '/'), '/', '')), '')
@@ -50,7 +50,7 @@ priv fn analysis_table(db: u64, sql: str) -> str needs { Sql } fails { Error } {
     let widths: Vec<u64> = []
     let cells: Vec<str> = []
     for i in 0..columns {
-        let k = db_string(stmt, i.to_i32(), 1)
+        let k = db_column_name(stmt, i.to_i32())
         widths.push(k.len())
         cells.push(move k)
     }

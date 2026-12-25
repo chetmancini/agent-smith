@@ -1,83 +1,5 @@
 namespace smith
 
-pub fn auto_init(db: u64) needs { Sql } fails { Error } {
-    db_exec(db, """
-
-    CREATE TABLE IF NOT EXISTS recommendation_history (
-      repo_root TEXT NOT NULL,
-      tool TEXT NOT NULL,
-      fingerprint TEXT NOT NULL,
-      recommendation_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      priority TEXT NOT NULL,
-      category TEXT NOT NULL,
-      target_files_json TEXT NOT NULL,
-      action_count INTEGER NOT NULL DEFAULT 0,
-      first_seen_at TEXT NOT NULL,
-      last_seen_at TEXT NOT NULL,
-      last_seen_run_id TEXT,
-      last_state TEXT NOT NULL DEFAULT 'seen',
-      last_summary TEXT,
-      total_attempts INTEGER NOT NULL DEFAULT 0,
-      resolved_count INTEGER NOT NULL DEFAULT 0,
-      blocked_count INTEGER NOT NULL DEFAULT 0,
-      stalled_count INTEGER NOT NULL DEFAULT 0,
-      regression_count INTEGER NOT NULL DEFAULT 0,
-      last_attempted_at TEXT,
-      last_resolved_at TEXT,
-      PRIMARY KEY (repo_root, tool, fingerprint)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_recommendation_history_scope
-      ON recommendation_history(repo_root, tool, last_seen_at DESC);
-
-    CREATE TABLE IF NOT EXISTS recommendation_attempts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      repo_root TEXT NOT NULL,
-      tool TEXT NOT NULL,
-      fingerprint TEXT NOT NULL,
-      run_id TEXT NOT NULL,
-      iteration_index INTEGER NOT NULL,
-      recorded_at TEXT NOT NULL,
-      state TEXT NOT NULL,
-      recommendation_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      apply_summary TEXT NOT NULL,
-      evaluation_summary TEXT,
-      changed_files_json TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_queue (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      repo_root TEXT NOT NULL,
-      tool TEXT NOT NULL,
-      project TEXT NOT NULL,
-      recommendation_id TEXT NOT NULL,
-      proposal TEXT NOT NULL,
-      targets TEXT,
-      created_at TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      superseded INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_review_scope ON review_queue(repo_root, tool, project, recommendation_id);
-
-    CREATE TABLE IF NOT EXISTS review_claims (
-      review_id INTEGER PRIMARY KEY REFERENCES review_queue(id),
-      hostname TEXT NOT NULL,
-      pid INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS recommendation_signals (
-      attempt_id INTEGER PRIMARY KEY REFERENCES recommendation_attempts(id),
-      signal TEXT NOT NULL,
-      project TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_recommendation_attempts_scope
-      ON recommendation_attempts(repo_root, tool, fingerprint, recorded_at DESC);
-    """)?
-}
-
 priv fn auto_path(root: str, file: str) -> str {
     let relative = std.path.relative(root, host_resolve(root, file))
     if relative == "." || relative.is_empty() || relative == ".." || relative.starts_with("../") { return file.trim() }
@@ -124,7 +46,7 @@ priv fn auto_digest(root: str, file: str) -> str needs { std.sys.Fs } {
     let path = std.path.join(root, file)
     if !(std.sys.Fs.exists(path) ?? true) { return "null" }
     let body = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
-    auto_q(std.enc.hex_32(std.crypto.sha256(body)))
+    std.json.encode(std.enc.hex_32(std.crypto.sha256(body)))
 }
 
 priv fn auto_snapshot(root: str, item: AutoRec) -> str needs { std.sys.Fs } {
@@ -138,7 +60,7 @@ priv fn auto_snapshot(root: str, item: AutoRec) -> str needs { std.sys.Fs } {
     for file in auto_files(root, item) {
         let digest = auto_digest(root, file)
         if digest.is_empty() { return "" }
-        pairs.push("[${auto_q(file)},$digest]")
+        pairs.push("[${std.json.encode(file)},$digest]")
     }
     auto_list(pairs)
 }
@@ -186,17 +108,17 @@ priv fn auto_mark(db: u64, opts: AutoOptions, run: str, rec: AutoRec) -> str nee
         let flag = if action.safeToAutoApply { "1" } else { "0" }
         let joined = std.text.join(targets, "")
         let order = auto_signature_order("${action.type}:$flag:$joined")
-        let body = "{\"type\":${auto_q(action.type)},\"safeToAutoApply\":${action.safeToAutoApply},\"targetFiles\":${std.json.encode(targets)}}"
+        let body = "{\"type\":${std.json.encode(action.type)},\"safeToAutoApply\":${action.safeToAutoApply},\"targetFiles\":${std.json.encode(targets)}}"
         parts.push(AutoSignature { order: move order, body: move body })
     }
     parts.sort_by { a, b => std.text.cmp(a.order, b.order) }
     let signatures: Vec<str> = []
     for part in parts { signatures.push(part.body.clone()) }
     let normalized_id = std.text.lower(std.text.join(std.text.split_whitespace(rec.id), " "))
-    let shape = "{\"id\":${auto_q(normalized_id)},\"category\":${auto_q(rec.category)},\"actionSignature\":${auto_list(signatures)}}"
+    let shape = "{\"id\":${std.json.encode(normalized_id)},\"category\":${std.json.encode(rec.category)},\"actionSignature\":${auto_list(signatures)}}"
     let hash = std.enc.hex_32(std.crypto.sha256(shape))
     let key = hash[0..16]
-    auto_write(db, """
+    db_write(db, """
         INSERT INTO recommendation_history(repo_root,tool,fingerprint,recommendation_id,title,priority,category,
         target_files_json,action_count,first_seen_at,last_seen_at,last_seen_run_id)
         VALUES(?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),?)
@@ -223,7 +145,6 @@ priv struct AutoReview {
     created_at: str,
     superseded: u64,
     expired: u64,
-    recommendation_id: str,
 }
 
 priv fn auto_reviews(db: u64, clause: str, params: Vec<str>) -> Vec<AutoReview> needs { Sql } fails { Error, std.json.Bad } {
@@ -231,34 +152,63 @@ priv fn auto_reviews(db: u64, clause: str, params: Vec<str>) -> Vec<AutoReview> 
     std.json.decode<Vec<AutoReview>>(db_rows(db, sql, params)?)?
 }
 
-priv fn auto_reason(root: str, row: AutoReview, rec: AutoRec) -> str needs { std.sys.Fs } {
-    if row.status != "pending" { return "" }
-    if row.superseded != 0 { return "Superseded by a newer analysis" }
-    if row.expired != 0 { return "Proposal is at least 30 days old" }
-    let .Some(targets) = row.targets else { return "Requires manual review without eligible local targets" }
-    if targets.is_empty() || auto_snapshot(root, rec) != targets { return "Targets changed or became inaccessible" }
-    ""
+priv fn auto_review_status(root: str, row: AutoReview, rec: AutoRec) -> (str, str) needs { std.sys.Fs } {
+    if row.status != "pending" { return (row.status.clone(), "") }
+    if row.superseded != 0 { return ("stale", "Superseded by a newer analysis") }
+    if row.expired != 0 { return ("stale", "Proposal is at least 30 days old") }
+    let .Some(targets) = row.targets else { return ("pending", "Requires manual review without eligible local targets") }
+    if targets.is_empty() || auto_snapshot(root, rec) != targets { return ("stale", "Targets changed or became inaccessible") }
+    ("pending", "")
 }
 
-priv fn auto_review_json(root: str, row: AutoReview) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+@derive(std.Json)
+priv struct AutoReviewItem {
+    id: u64,
+    tool: str,
+    @std.Json(omit_empty)
+    project: str,
+    createdAt: str,
+    status: str,
+    @std.Json(omit_empty)
+    reason: str,
+    recommendation: AutoRec,
+}
+
+@derive(std.Json)
+priv struct AutoApproval {
+    id: u64,
+    tool: str,
+    @std.Json(flatten)
+    result: AutoAttempt,
+}
+
+priv fn auto_inspect(root: str, row: AutoReview) -> AutoReviewItem needs { std.sys.Fs } fails { std.json.Bad } {
     let rec = std.json.decode<AutoRec>(row.proposal)?
-    let reason = auto_reason(root, row, rec)
-    let stale = !reason.is_empty() && (row.targets.is_some() || row.superseded != 0 || row.expired != 0)
-    let status = if stale { "stale" } else { row.status.clone() }
-    let detail = if reason.is_empty() { "" } else { ",\"reason\":${auto_q(reason)}" }
-    "{\"id\":${row.id},\"tool\":${auto_q(row.tool)}${auto_project(row.project)},\"createdAt\":${auto_q(row.created_at)},\"status\":${auto_q(status)}$detail,\"recommendation\":${row.proposal}}"
+    let (status, reason) = auto_review_status(root, row, rec)
+    AutoReviewItem {
+        id: row.id, tool: row.tool.clone(), project: row.project.clone(), createdAt: row.created_at.clone(),
+        status: move status, reason: move reason, recommendation: move rec,
+    }
+}
+
+@derive(std.Json)
+priv struct AutoQueueEntry {
+    id: u64,
+    status: str,
+    recommendation_id: str,
 }
 
 // Match unchanged suggestions even when the agent supplies different recommendation IDs.
-priv fn auto_enqueue(db: u64, o: AutoOptions, rec: AutoRec) -> u64
+priv fn auto_enqueue(db: u64, o: AutoOptions, rec: AutoRec) -> AutoQueueEntry
     needs { Sql, std.sys.Fs } fails { Error, std.json.Bad } {
     let targets = auto_snapshot(o.root, rec)
     let proposal = std.json.encode(rec)
     // Compare unordered sets of [path, digest] pairs, or the raw target names
     // for manual-only proposals. Keep the stored snapshot in its original order
     // so that approving an existing TypeScript proposal still verifies every file.
-    let matching = auto_reviews(db, """
-        repo_root=?1 AND tool=?2 AND project=?3 AND superseded=0
+    let rows = db_rows(db, """
+        SELECT id,status,recommendation_id FROM review_queue
+        WHERE repo_root=?1 AND tool=?2 AND project=?3 AND superseded=0
         AND (julianday('now') - julianday(created_at) < 30)
         AND (CASE WHEN json_array_length(proposal,'$.actions')=0 THEN
             json_extract(proposal,'$.id')=?5 AND json_array_length(?6,'$.actions')=0
@@ -269,18 +219,21 @@ priv fn auto_enqueue(db: u64, o: AutoOptions, rec: AutoRec) -> u64
                 coalesce(targets,json_extract(proposal,'$.actions[0].targetFiles'))) ORDER BY value))
               =(SELECT json_group_array(value) FROM (SELECT value FROM json_each(
                 coalesce(nullif(?4,''),json_extract(?6,'$.actions[0].targetFiles'))) ORDER BY value))
-        END)
+        END) ORDER BY id DESC LIMIT 1
         """, [o.root.clone(), o.tool.clone(), o.project.clone(), targets.clone(), rec.id.clone(), proposal.clone()])?
+    let matching = std.json.decode<Vec<AutoQueueEntry>>(rows)?
     if !matching.is_empty() {
         let row = matching[0]
-        auto_write(db, "UPDATE review_queue SET recommendation_id=? WHERE id=?", [rec.id.clone(), "${row.id}"])?
-        return row.id
+        if row.recommendation_id != rec.id {
+            db_write(db, "UPDATE review_queue SET recommendation_id=? WHERE id=?", [rec.id.clone(), "${row.id}"])?
+        }
+        return row.clone()
     }
     let inserted = db_rows(db, """
         INSERT INTO review_queue(repo_root,tool,project,recommendation_id,proposal,targets,created_at)
-        VALUES(?,?,?,?,?,NULLIF(?,''),strftime('%Y-%m-%dT%H:%M:%fZ','now')) RETURNING id
+        VALUES(?,?,?,?,?,NULLIF(?,''),strftime('%Y-%m-%dT%H:%M:%fZ','now')) RETURNING id,status,recommendation_id
         """, [o.root.clone(), o.tool.clone(), o.project.clone(), rec.id.clone(), move proposal, move targets])?
-    std.json.Cursor.new(inserted).index(0)?.field("id")?.as_u64()?
+    std.json.Cursor.new(inserted).index(0)?.decode<AutoQueueEntry>()?
 }
 
 test "automation blocks non-local paths" {
@@ -292,79 +245,72 @@ test "automation blocks non-local paths" {
 }
 
 priv fn auto_recover(db: u64, o: AutoOptions)
-    needs { Sql, std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError, std.json.Bad } {
+    needs { Sql, std.sys.Process, std.sys.Env } fails { Error, std.sys.IoError } {
     if !o.inspected { fail Error { message: "Confirm the host has stopped and inspect the working tree before using --inspected" } }
-    let owner = db_rows(db, "SELECT pid FROM review_claims WHERE review_id=? AND hostname=? AND pid>0",
+    let owner = db_scalar_i64(db, "SELECT pid FROM review_claims WHERE review_id=? AND hostname=? AND pid>0",
         [o.id.clone(), std.sys.Env.hostname()?])?
-    if owner == "[]" { fail Error { message: "Cannot verify the original approval process on this machine" } }
-    let pid = std.json.Cursor.new(owner).index(0)?.field("pid")?.as_u64()?
+    let .Some(raw) = owner else { fail Error { message: "Cannot verify the original approval process on this machine" } }
+    let pid = raw.to_u64()
     let gone = try {
         std.sys.Process.kill(pid, 0)?
         false
     } catch { std.os.Errno { code } => code == std.os.ESRCH }
     if !gone { fail Error { message: "Approval process $pid is still running or cannot be verified" } }
-    auto_write(db, "DELETE FROM review_claims WHERE review_id=?", [o.id.clone()])?
+    db_write(db, "DELETE FROM review_claims WHERE review_id=?", [o.id.clone()])?
 }
 
-priv fn auto_review(db: u64, o: AutoOptions) -> (str, bool)
+priv fn auto_transition(action: str, row: AutoReview) -> str fails { Error } {
+    match action {
+        "dismiss" if row.status == "pending" => "dismissed",
+        "approve" if row.status == "pending" => "applying",
+        "recover" if row.status == "applying" => "blocked",
+        "reopen" if row.status == "dismissed" || row.status == "blocked" || row.status == "no_changes" => "pending",
+        _ => fail Error { message: "Cannot $action review #${row.id} while ${row.status}" },
+    }
+}
+
+priv fn auto_review(db: u64, o: AutoOptions) -> AutoReport
     needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
     fails { Error, std.sys.IoError, std.json.Bad } {
     let action = o.action
     if action == "list" {
-        let items = auto_reviews(db, "repo_root=?1 AND (?2='' OR tool=?2) AND (?3='all' OR status IN ('pending','applying'))",
+        let rows = auto_reviews(db, "repo_root=?1 AND (?2='' OR tool=?2) AND (?3='all' OR status IN ('pending','applying'))",
             [o.root.clone(), o.tool.clone(), if o.all { "all" } else { "pending" }])?
-        let out: Vec<str> = []
-        for item in items { out.push(auto_review_json(o.root, item)?) }
-        return (auto_list(out), false)
+        let items: Vec<AutoReviewItem> = []
+        for row in rows { items.push(auto_inspect(o.root, row)?) }
+        return .List(move items)
     }
-    db_exec(db, "BEGIN IMMEDIATE")?
+    if action != "show" { db_exec(db, "BEGIN IMMEDIATE")? }
     let rows = auto_reviews(db, "repo_root=?1 AND (?2='' OR tool=?2) AND id=?3", [o.root.clone(), o.tool.clone(), o.id.clone()])?
     if rows.is_empty() { fail Error { message: "Review #${o.id} not found in this scope" } }
     let row = rows[0].clone()
-    if action == "show" {
-        db_exec(db, "COMMIT")?
-        return (auto_review_json(o.root, row)?, false)
+    if action == "show" { return .Review(auto_inspect(o.root, row)?) }
+
+    let next = auto_transition(action, row)?
+    // Inspect pending targets on approval and on reopen. Manual-only items can be
+    // reopened for review, never approved. Stale proposals cannot do either.
+    if action != "approve" { row.status = next.clone() }
+    let item = auto_inspect(o.root, row)?
+    if item.status == "stale" || (action == "approve" && !item.reason.is_empty()) {
+        fail Error { message: "Cannot $action #${o.id}. ${item.reason}. Run loop for a fresh proposal." }
     }
-    let can_reopen = row.status == "dismissed" || row.status == "blocked" || row.status == "no_changes"
-    let valid = match action {
-        "reopen" => can_reopen,
-        "recover" => row.status == "applying",
-        "dismiss" => row.status == "pending",
-        "approve" => row.status == "pending",
-        _ => false,
-    }
-    if !valid { fail Error { message: "Cannot $action review #${o.id} while ${row.status}" } }
     if action == "recover" { auto_recover(db, o)? }
-    if action == "approve" || action == "reopen" {
-        row.status = "pending"
-        let rec = std.json.decode<AutoRec>(row.proposal)?
-        let reason = auto_reason(o.root, row, rec)
-        if !reason.is_empty() && (action == "approve" || row.targets.is_some() || row.expired != 0 || row.superseded != 0) {
-            fail Error { message: "Cannot $action #${o.id}. $reason. Run loop for a fresh proposal." }
-        }
-        if action == "approve" {
-            if rec.actions.len() != 1 { fail Error { message: "Expected one action for approval" } }
-            let opts = o.clone()
-            opts.tool = row.tool.clone()
-            opts.project = row.project.clone()
-            let .Some(snapshot) = row.targets else { fail Error { message: "Missing target snapshot" } }
-            auto_write(db, "INSERT INTO review_claims(review_id,hostname,pid) VALUES(?,?,?)",
-                [o.id.clone(), std.sys.Env.hostname()?, "${std.sys.Process.pid()}"])?
-            auto_write(db, "UPDATE review_queue SET status='applying' WHERE id=?", [o.id.clone()])?
-            db_exec(db, "COMMIT")?
-            let run = "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
-            let result = auto_execute(db, opts, run, 1, rec, rec, rec.rationale, snapshot, 1)?
-            return ("{\"id\":${row.id},\"tool\":${auto_q(row.tool)},\"state\":${auto_q(result.state)},${auto_result(result)}}", result.state == "blocked")
-        }
+    if action == "approve" {
+        if item.recommendation.actions.len() != 1 { fail Error { message: "Expected one action for approval" } }
+        db_write(db, "INSERT INTO review_claims(review_id,hostname,pid) VALUES(?,?,?)",
+            [o.id.clone(), std.sys.Env.hostname()?, "${std.sys.Process.pid()}"])?
     }
-    row.status = match action {
-        "recover" => "blocked",
-        "dismiss" => "dismissed",
-        _ => "pending",
-    }
-    auto_write(db, "UPDATE review_queue SET status=? WHERE id=?", [row.status.clone(), o.id.clone()])?
+    db_write(db, "UPDATE review_queue SET status=? WHERE id=?", [move next, o.id.clone()])?
     db_exec(db, "COMMIT")?
-    (auto_review_json(o.root, row)?, false)
+    if action != "approve" { return .Review(move item) }
+
+    // Run the agent only after the claim is visible and the writer lock released.
+    let .Some(snapshot) = row.targets else { fail Error { message: "Missing target snapshot" } }
+    let opts = AutoOptions { tool: row.tool.clone(), project: row.project.clone(), ..o.clone() }
+    let rec = item.recommendation
+    let run = "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}"
+    let result = auto_execute(db, opts, run, 1, rec, rec, rec.rationale, snapshot, 1)?
+    .Approved(AutoApproval { id: row.id, tool: row.tool.clone(), result: move result })
 }
 
 test "automation reviews reuse unchanged actions, preserve dismissals and reject stale approvals" {
@@ -373,20 +319,23 @@ test "automation reviews reuse unchanged actions, preserve dismissals and reject
         defer tmp.close_quiet()
         let db = db_open(":memory:")?
         defer db_close(db)
-        auto_init(db)?
+        db_exec(db, schema_history_sql())?
         let opts = AutoOptions { tool: "codex", root: tmp.path().clone(), id: "1", action: "dismiss" }
         let rec = std.json.decode<AutoRec>(r#"{"id":"x","title":"t","priority":"high","category":"prompt","rationale":"r","evidence":[],"actions":[{"type":"prompt_change","description":"f","targetFiles":["x.md"],"safeToAutoApply":false}]}"#)?
-        assert auto_enqueue(db, opts, rec)? == 1
+        assert auto_enqueue(db, opts, rec)?.id == 1
         let _ = auto_review(db, opts)?
-        assert auto_enqueue(db, opts, rec)? == 1
+        let dismissed = auto_enqueue(db, opts, rec)?
+        assert dismissed.id == 1 && dismissed.status == "dismissed"
         opts.action = "list"
-        let (empty, _) = auto_review(db, opts)?
+        let empty = auto_json(auto_review(db, opts)?)
         assert empty == "[]"
         opts.action = "reopen"
         let _ = auto_review(db, opts)?
         std.sys.write_text(std.path.join(opts.root, "x.md"), "changed")?
         opts.action = "show"
-        let (changed, _) = auto_review(db, opts)?
+        let report = auto_review(db, opts)?
+        let changed = auto_json(report)
         assert std.json.Cursor.new(changed).field("status")?.as_str()? == "stale"
+        assert auto_text(report, opts)[0].starts_with("#1 [stale] codex")
     }
 }

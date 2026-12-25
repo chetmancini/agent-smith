@@ -43,34 +43,62 @@ priv fn auto_response(text: str) -> str fails { Error } {
     fail Error { message: "agent output did not include a valid JSON object" }
 }
 
-priv fn auto_signal(key: str) -> str {
-    match key {
-        "failures" => "'command_failure','tool_failure','session_error','stop_failure'",
-        "clarifications" => "'clarifying_question'",
-        "permissionDenials" => "'permission_denied','permission_auto_denied'",
-        "contextCompression" => "'context_compression'",
-        "testFailureLoops" => "'test_failure_loop'",
-        _ => "",
-    }
+@derive(Copy, std.Json)
+priv struct AutoRate {
+    sessions: u64,
+    totalSessions: u64,
+    rate: f64,
+    eventCount: u64,
 }
 
-priv fn auto_evidence(db: u64, dir: str, o: AutoOptions, refresh: bool) -> (str, u64)
+@derive(std.Json)
+priv struct AutoHostEvidence {
+    schema: std.json.Value,
+    config: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct AutoEvidence {
+    @std.Json(flatten)
+    host: AutoHostEvidence,
+    tool: str,
+    @std.Json(omit_empty)
+    project: str,
+    sessions: u64,
+    totalSessions: u64,
+    report: std.json.Value,
+    signalRates: Map<str,AutoRate>,
+    recentExamples: Map<str,std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct AutoImprovement {
+    metricsDir: str,
+    tool: str,
+    @std.Json(omit_empty)
+    project: str,
+    evidence: AutoEvidence,
+    @std.Json(flatten)
+    analysis: AutoAnalysis,
+}
+
+priv fn auto_evidence(db: u64, dir: str, o: AutoOptions, refresh: bool) -> AutoEvidence
     needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
     fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     let report = report_json(dir, o.tool, o.project, o.limit, o.sessions)?
     let cursor = std.json.Cursor.new(report)
     let total = cursor.field("totalSessions")?.as_u64()?
     let health = cursor.field("health")?
-    let keys: Vec<str> = ["failures", "clarifications", "permissionDenials", "contextCompression", "testFailureLoops"]
-    let examples: Vec<str> = []
-    let rates: Vec<str> = []
+    let keys = signal_keys()
+    let examples: Map<str,std.json.Value> = Map.new()
+    let rates: Map<str,AutoRate> = Map.new()
     for key in keys {
-        let value = health.field(if key == "contextCompression" { "contextCompressions" } else { key })?
+        let value = health.field(signal_health_key(key))?
         let count = value.field("sessions")?.as_u64()?
         let events = value.field("events")?.as_u64()?
         let rate = if total > 0 { ((count * 1000 + total / 2) / total).to_f64() / 1000.0 } else { 0.0 }
-        rates.push("\"$key\":{\"sessions\":$count,\"totalSessions\":$total,\"rate\":$rate,\"eventCount\":$events}")
-        let types = auto_signal(key)
+        rates.insert(key.clone(), AutoRate { sessions: count, totalSessions: total, rate, eventCount: events })
+        let types = signal_event_types(key)
         let rows = db_rows(db, """
             WITH scope AS (SELECT * FROM events WHERE tool=? AND (?='' OR project=?)),
             recent AS (SELECT session_id FROM scope GROUP BY session_id ORDER BY MAX(ts) DESC, MAX(id) DESC LIMIT ?)
@@ -78,24 +106,26 @@ priv fn auto_evidence(db: u64, dir: str, o: AutoOptions, refresh: bool) -> (str,
             FROM scope WHERE session_id IN (SELECT session_id FROM recent) AND event_type IN ($types)
             ORDER BY ts DESC, id DESC LIMIT ?
             """, [o.tool.clone(), o.project.clone(), o.project.clone(), "${o.sessions}", "${o.limit}"])?
-        examples.push("\"$key\":$rows")
+        examples.insert(key.clone(), std.json.Value.parse(rows)?)
     }
-    let schema = if total == 0 {
-        let path = auto_q(host_schema_path(o.tool)?)
-        "{\"schema\":{\"schemaPath\":$path,\"metadata\":null,\"topLevelKeys\":[],\"schemaDescriptionByKey\":{}},\"config\":{\"files\":[]}}"
+    let raw = if total == 0 {
+        let path = std.json.encode(host_schema_path(o.tool)?)
+        """
+        {"schema":{"schemaPath":$path,"metadata":null,"topLevelKeys":[],"schemaDescriptionByKey":{}},"config":{"files":[]}}
+        """
     } else {
         host_evidence(o.tool, o.root, HostOptions { refresh, settings: o.settings })?
     }
-    let prefix = schema[0..schema.len()-1]
-    let rate_text = std.text.join(rates, ",")
-    let example_text = std.text.join(examples, ",")
-    let result = "$prefix,\"tool\":${auto_q(o.tool)}${auto_project(o.project)},\"sessions\":${o.sessions},\"totalSessions\":$total,\"report\":$report,\"signalRates\":{$rate_text},\"recentExamples\":{$example_text}}"
-    (move result, total)
+    AutoEvidence {
+        host: std.json.decode<AutoHostEvidence>(raw)?, tool: o.tool.clone(), project: o.project.clone(),
+        sessions: o.sessions, totalSessions: total, report: std.json.Value.parse(report)?,
+        signalRates: move rates, recentExamples: move examples,
+    }
 }
 
-priv fn auto_analyze(o: AutoOptions, evidence: str, total: u64, history: str) -> AutoAnalysis
+priv fn auto_analyze(o: AutoOptions, evidence: AutoEvidence, history: Vec<str>) -> AutoAnalysis
     needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
-    if total == 0 {
+    if evidence.totalSessions == 0 {
         return AutoAnalysis { summary: "No matching sessions for ${o.tool}. Check the project filter and run agent-smith doctor to verify collection.", recommendations: [] }
     }
     let prompt = """
@@ -106,9 +136,9 @@ priv fn auto_analyze(o: AutoOptions, evidence: str, total: u64, history: str) ->
         {"summary":"string","recommendations":[{"id":"slug","title":"string","priority":"high|medium|low","category":"prompt|config|workflow|testing|telemetry|investigation","signal":"failures|clarifications|permissionDenials|contextCompression|testFailureLoops|null","rationale":"string","evidence":["string"],"actions":[{"type":"config_change|prompt_change|workflow_change|investigate","description":"string","targetFiles":["relative/path"],"safeToAutoApply":false}]}]}
         If a recommendation id is already completed or blocked, do not repeat it.
         Historical recommendation outcomes from prior loop runs:
-        $history
+        ${std.json.encode(history)}
         Evidence JSON:
-        ${auto_prompt_json(std.json.Cursor.new(evidence))?}
+        ${auto_prompt_json(std.json.Cursor.new(std.json.encode(evidence)))?}
         """
     let answer = std.json.decode<AutoAnalysis>(auto_run(o, prompt, false)?)?
     let priorities: Vec<str> = ["high", "medium", "low"]
@@ -118,7 +148,7 @@ priv fn auto_analyze(o: AutoOptions, evidence: str, total: u64, history: str) ->
         if !priorities.contains(rec.priority) || !categories.contains(rec.category) {
             fail Error { message: "Invalid recommendation category or priority" }
         }
-        if rec.signal is .Some(key) { if auto_signal(key).is_empty() { rec.signal = .None } }
+        if rec.signal is .Some(key) { if signal_event_types(key).is_empty() { rec.signal = .None } }
         for action in mut rec.actions {
             if !kinds.contains(action.type) { fail Error { message: "Invalid action type" } }
             let safe = auto_safe(o.root, action)
@@ -150,11 +180,11 @@ priv fn auto_prompt_json(input: std.json.Cursor) -> str fails { std.json.Bad } {
                 let key = field.key_str()?
                 let value = if (key == "snippet" || key == "lastSnippet") && field.value.kind()? == .Str {
                     let text = field.value.as_str()?
-                    if text.len() > 500 { auto_q(text[0..text.floor_char_boundary(500)]) } else { auto_q(text) }
+                    if text.len() > 500 { std.json.encode(text[0..text.floor_char_boundary(500)]) } else { std.json.encode(text) }
                 } else {
                     auto_prompt_json(field.value)?
                 }
-                parts.push("${auto_q(key)}:$value")
+                parts.push("${std.json.encode(key)}:$value")
             }
             let fields = std.text.join(parts, ",")
             "{$fields}"

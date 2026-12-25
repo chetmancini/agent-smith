@@ -24,7 +24,8 @@ priv fn hook_name(payload: std.json.Value) -> str {
     }
 }
 
-priv fn hook_kind(input: str) -> str {
+priv fn hook_kind(input: str, host: str) -> str {
+    if input == "PostToolUse" && host == "codex" { return "tool_failure" }
     match input {
         "SessionStart" => "session_start",
         "Stop" => "session_stop",
@@ -153,6 +154,10 @@ priv fn hook_input(payload: std.json.Value) -> std.json.Value {
     hook_object(payload, ["tool_input", "toolInput", "args", "input"])
 }
 
+priv fn hook_path(input: std.json.Value, payload: std.json.Value) -> str {
+    hook_field(input, ["file_path","filePath","path","target_file"], hook_field(payload, ["file_path","filePath"], ""))
+}
+
 priv fn hook_command(input: std.json.Value) -> str {
     let command = hook_field(input, ["command", "cmd"], "")
     if !command.is_empty() { return command }
@@ -208,7 +213,7 @@ priv fn hook_tool(mut meta: std.json.ObjectBuilder, payload: std.json.Value, hos
     if attempt && name != "Bash" && name != "Write" && name != "Edit" && name != "Agent" { return false }
     let input = hook_input(payload)
     let command = hook_command(input)
-    let file = hook_field(input, ["file_path", "filePath", "path", "target_file"], live_text(payload, "filePath"))
+    let file = hook_path(input, payload)
     if !attempt && name == "Bash" {
         // Match the probe executable, not an argument such as "bun test -t".
         let trimmed = command.trim()
@@ -225,6 +230,20 @@ priv fn hook_tool(mut meta: std.json.ObjectBuilder, payload: std.json.Value, hos
     attempt || hook_failure(mut meta, payload, host)
 }
 
+// The second record projects the same normalized failure. Preserve ids,
+// exit codes and snippets exactly, without parsing the host response again.
+priv fn hook_command_failure(event: Event) -> Option<Event> {
+    if event.event_type != "tool_failure" || live_text(event.metadata, "tool_name") != "Bash" ||
+        live_text(event.metadata, "command").is_empty() { return .None }
+    let command = std.json.object()
+    let .Object { keys, values } = event.metadata else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] != "tool_name" && keys[i] != "file_path" { command.push(keys[i], values[i]) }
+    }
+    .Some(Event { ts: event.ts.clone(), tool: event.tool.clone(), session_id: event.session_id.clone(),
+        event_type: "command_failure", metadata: command.finish() })
+}
+
 priv fn hook_line_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.is_empty() || !std.sys.Fs.exists(path)? { return 0 }
     let fd = std.sys.Fs.open(path, .ReadNonBlock)?
@@ -233,7 +252,7 @@ priv fn hook_line_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.I
     let block = std.bytes.Bytes.new()
     let count: u64 = 0
     while std.sys.Fs.read_some(fd, mut block)? > 0 {
-        for c in block.view_of() { if c == 10 { count += 1 } }
+        count += std.bytes.count_byte(block.view_of(), 10)
         block.clear()
     }
     count
@@ -330,14 +349,7 @@ priv fn hook_dispatch(dir: str, host: str, kind: str, payload: std.json.Value, t
     }
     let event = Event { ts: now_iso(), tool: host.clone(), session_id: sid.clone(), event_type, metadata: meta.finish() }
     append_event(dir, event)?
-    if kind == "tool_failure" && hook_name(payload) == "Bash" && !live_text(event.metadata, "command").is_empty() {
-        let command = std.json.object()
-        if hook_tool(mut command, payload, host, "command_failure") {
-            event.metadata = command.finish()
-            event.event_type = "command_failure"
-            append_event(dir, event)?
-        }
-    }
+    if hook_command_failure(event) is .Some(command) { append_event(dir, command)? }
     if (kind == "session_stop" || kind == "session_end") && !transcript.is_empty() {
         snapshot_cost(dir, identity, transcript)?
     }
@@ -376,7 +388,7 @@ priv fn run_hook(args: Vec<str>, dir: str) -> u8
         fail Error { message: "usage: hook EVENT [--tool HOST]" }
     }
     let host = if args.len() == 4 { args[3].clone() } else { std.sys.Env.var("AGENT_SMITH_TOOL") ?? "claude" }
-    let kind = if args[1] == "PostToolUse" && host == "codex" { "tool_failure" } else { hook_kind(args[1]) }
+    let kind = hook_kind(args[1], host)
     let setting = std.sys.Env.var("AGENT_METRICS_ENABLED") ?? ""
     let enabled = setting.is_empty() || setting == "1"
     if !enabled && kind != "clarifying_question" && kind != "stop_failure" && kind != "test_result" { return 0 }
@@ -384,17 +396,8 @@ priv fn run_hook(args: Vec<str>, dir: str) -> u8
     let payload = std.json.Value.parse_bytes(std.sys.Stdio.read_all_bytes(16777216)?)?
     if !payload.is_object() { fail Error { message: "Expected a hook payload object" } }
     if !hook_advice(host, kind, payload)? { return 0 }
-    let test_run: Option<HookRun> = .None
-    if kind == "test_result" {
-        if payload.get_view("passed") is .Some(value) {
-            let .Some(passed) = value.as_bool() else { return 0 }
-            test_run = .Some(HookRun { passed, file: hook_field(payload, ["file_path", "filePath"], ""),
-                command: hook_field(payload, ["test_command", "command"], "") })
-        } else {
-            test_run = hook_run_test(payload)?
-            if test_run.is_none() { return 0 }
-        }
-    }
+    let test_run: Option<HookRun> = if kind == "test_result" { hook_test_result(payload)? } else { .None }
+    if kind == "test_result" && test_run.is_none() { return 0 }
     if enabled { hook_dispatch(dir, host, kind, payload, test_run)? }
     0
 }

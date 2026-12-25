@@ -77,3 +77,20 @@ test "hook suppresses successful post-tool events and keeps explicit failures" {
     assert hook_tool(mut attempt, grok, "grok", "tool_attempt")
     assert live_text(attempt.finish(), "file_path") == "todo.ts"
 }
+
+test "paired command failures inherit the normalized error and identifiers" {
+    let payload = std.json.Value.parse(r#"{"tool_name":"run_shell_command","tool_input":{"command":"bun test","filePath":"script"},"tool_response":{"exit_code":2,"stdout":"out","stderr":"boom"},"turnId":"turn","toolUseId":"call"}"#)?
+    let meta = std.json.object()
+    assert hook_tool(mut meta, payload, "codex", "tool_failure")
+    let event = Event { ts: "2026-01-01T00:00:01Z", tool: "codex", session_id: "s",
+        event_type: "tool_failure", metadata: meta.finish() }
+    let .Some(command) = hook_command_failure(event) else { assert false; return }
+    assert command.event_type == "command_failure"
+    assert command.ts == event.ts && command.tool == event.tool && command.session_id == event.session_id
+    for field in ["command", "turn_id", "tool_use_id", "exit_code", "stdout_snippet", "stderr_snippet", "error"] {
+        assert command.metadata.get(field)? == event.metadata.get(field)?
+    }
+    assert command.metadata.get_view("tool_name").is_none()
+    assert command.metadata.get_view("file_path").is_none()
+    assert hook_command_failure(command).is_none()
+}
