@@ -94,3 +94,40 @@ SH
 	[ "$output" = emit_metric ]
 	[ ! -f "$log" ]
 }
+
+@test "post-edit hooks find a runner and tests above the working directory" {
+	local project runtime file
+	mkdir -p repo/src repo/tests bin
+	project="$(cd repo && pwd -P)"
+	printf '{}\n' > repo/package.json
+	touch repo/vitest.config.ts repo/src/item.ts repo/tests/item.test.ts
+	cat > bin/npx <<'SH'
+#!/bin/bash
+pwd -P > "$HOME/runner-cwd"
+printf '%s\n' "$@" > "$HOME/args"
+SH
+	chmod +x bin/npx
+	export PATH="$PWD/bin:$PATH" AGENT_METRICS_ENABLED=0
+	cd repo/src
+	for runtime in typescript blood; do
+		rm -f "$HOME/args" "$HOME/runner-cwd"
+		printf '{"filePath":"%s/item.ts"}\n' "$project/src" | AGENT_SMITH_RUNTIME="$runtime" bash "$HOOKS_DIR/test-result.sh"
+		grep -Fxq vitest "$HOME/args"
+		grep -Fxq "$project/tests/item.test.ts" "$HOME/args"
+		if [ "$runtime" = blood ]; then
+			[ "$(cat "$HOME/runner-cwd")" = "$project" ]
+		fi
+	done
+
+	# Both source and test paths must resolve inside the enclosing project.
+	rm "$HOME/args" "$project/tests/item.test.ts"
+	printf '{}\n' > "$HOME/package.json"
+	touch "$HOME/vitest.config.ts" "$HOME/outside.ts" "$HOME/outside.test.ts"
+	ln -s "$HOME/outside.test.ts" "$project/tests/item.test.ts"
+	ln -s "$HOME/outside.ts" escaped.ts
+	touch escaped.test.ts
+	for file in item.ts escaped.ts "$HOME/outside.ts"; do
+		printf '{"filePath":"%s"}\n' "$file" | AGENT_SMITH_RUNTIME=blood bash "$HOOKS_DIR/test-result.sh"
+		[ ! -e "$HOME/args" ]
+	done
+}

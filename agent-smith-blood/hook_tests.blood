@@ -26,6 +26,18 @@ test "hook excludes host probes, successful commands, and specific prompts" {
     assert !hook_filename_ok("../../escape")
 }
 
+test "post-edit discovery uses the nearest package within the enclosing project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/packages/app/src")?
+        assert hook_project_root("/work/packages", "/").is_none()
+        std.sys.write_text("/work/.git", "gitdir: /repo/.git/worktrees/work")?
+        std.sys.write_text("/work/packages/app/package.json", "{}")?
+        assert hook_project_root("/work/packages", "/") == .Some("/work")
+        assert hook_project_root("/work/packages/app/src", "/work") == .Some("/work/packages/app")
+        assert hook_project_root("/work/packages", "/work").is_none()
+    }
+}
+
 test "test discovery returns argv and rejects sources outside the workspace" {
     provide { std.sys.MemFs, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("/work/src")?

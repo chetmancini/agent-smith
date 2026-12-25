@@ -19,15 +19,20 @@ priv fn hook_file(root: str, path: str) -> str needs { std.sys.Fs } {
     if stat.kind == .File { resolved } else { "" }
 }
 
-priv fn hook_test_root(workspace: str, dir: str) -> str needs { std.sys.Fs } {
+// Search canonical ancestors up to (but excluding) the boundary. Never use
+// the filesystem root as a project or let an edit choose its own workspace.
+priv fn hook_project_root(dir: str, boundary: str) -> Option<str> needs { std.sys.Fs } {
     let root = dir.clone()
-    while hook_inside(workspace, root) {
+    while root != boundary && root != "/" && !root.is_empty() {
         for name in ["package.json", "Cargo.toml", "go.mod", ".git"] {
-            if host_exists(std.path.join(root, name)) { return root }
+            let marker = std.sys.Fs.lstat(std.path.join(root, name)) catch {
+                std.sys.IoError { .. } => continue
+            }
+            if marker.kind == .File || (name == ".git" && marker.kind == .Dir) { return .Some(root) }
         }
         root = std.path.parent(root) ?? ""
     }
-    workspace.clone()
+    .None
 }
 
 priv fn hook_js_runner(root: str) -> str needs { std.sys.Fs } {
@@ -115,10 +120,12 @@ priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
         return .Some(HookRun { passed, file: path, command: hook_field(payload, ["test_command", "command"], "") })
     }
     if path.is_empty() { return .None }
-    let workspace = std.sys.Fs.resolve(".")?
+    let cwd = host_cwd()?
+    let workspace = hook_project_root(cwd, "/") ?? cwd
     let source = hook_file(workspace, path)
     if source.is_empty() { return .None }
-    let root = hook_test_root(workspace, std.path.parent(source) ?? "")
+    // Prefer a nested package for an edit in a monorepo.
+    let root = hook_project_root(std.path.parent(source) ?? "", workspace) ?? workspace
     let argv = hook_test_args(root, source)
     if argv.is_empty() { return .None }
     let .Some(program) = std.sys.which(argv[0], .AllowScripts) else { return .None }
