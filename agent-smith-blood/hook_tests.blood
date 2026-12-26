@@ -47,11 +47,13 @@ test "test discovery returns argv and rejects sources outside the workspace" {
         std.sys.write_text("/outside.py", "bar")?
         assert hook_file("/work", "/outside.py").is_empty()
         assert hook_file("/work", "/work/src/item name.py") == "/work/src/item name.py"
-        let args = hook_test_args("/work", "/work/src/item name.py")
+        let .Some(plan) = hook_target("/work", "/work/src/item name.py") else { assert false; return }
+        assert plan.file == "/work/tests/test_item name.py"
+        let args = plan.argv
         assert args.len() == 5
         assert args[0] == "pytest"
         assert args[1] == "/work/tests/test_item name.py"
-        assert hook_test_args("/work", "/work/tests/test_item name.py").is_empty()
+        assert hook_target("/work", "/work/tests/test_item name.py").is_none()
     }
 }
 

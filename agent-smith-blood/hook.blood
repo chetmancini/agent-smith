@@ -391,10 +391,14 @@ priv fn run_hook(args: Vec<str>, dir: str) -> u8
     let kind = hook_kind(args[1], host)
     let setting = std.sys.Env.var("AGENT_METRICS_ENABLED") ?? ""
     let enabled = setting.is_empty() || setting == "1"
-    if !enabled && kind != "clarifying_question" && kind != "stop_failure" && kind != "test_result" { return 0 }
+    if !enabled && kind != "clarifying_question" && kind != "stop_failure" && kind != "test_result" && kind != "test_target" { return 0 }
     if !hook_filename_ok(host) { fail Error { message: "Invalid host name" } }
     let payload = std.json.Value.parse_bytes(std.sys.Stdio.read_all_bytes(16777216)?)?
     if !payload.is_object() { fail Error { message: "Expected a hook payload object" } }
+    if kind == "test_target" {
+        std.sys.Stdio.write_out("${hook_target_json(payload)?}\n")?
+        return 0
+    }
     if !hook_advice(host, kind, payload)? { return 0 }
     let test_run: Option<HookRun> = if kind == "test_result" { hook_test_result(payload)? } else { .None }
     if kind == "test_result" && test_run.is_none() { return 0 }

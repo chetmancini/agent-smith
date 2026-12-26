@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from "bun:test"
 import { $ } from "bun"
 import { execFileSync } from "node:child_process"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -61,7 +61,8 @@ test("the installed bundle discovers a post-edit test and preserves argument bou
 })
 
 test("the local bundle discovers Blood, respects runtime selection and preserves the shared metrics path", async () => {
-  const root = mkdtempSync(join(tmpdir(), "opencode runtime "))
+  // The module URL resolves symlinks (including macOS /var -> /private/var).
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "opencode runtime ")))
   const env = { ...process.env }
   try {
     process.env.HOME = root

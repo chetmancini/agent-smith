@@ -84,7 +84,7 @@ priv struct AutoImprovement {
 
 priv fn auto_evidence(db: u64, dir: str, o: AutoOptions, refresh: bool) -> AutoEvidence
     needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
-    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    fails { Error, std.sys.IoError, std.json.Bad } {
     let report = report_json(dir, o.tool, o.project, o.limit, o.sessions)?
     let cursor = std.json.Cursor.new(report)
     let total = cursor.field("totalSessions")?.as_u64()?

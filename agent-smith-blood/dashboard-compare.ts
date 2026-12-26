@@ -6,13 +6,14 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "smith-dashboard-"));
 const programs = {
@@ -110,11 +111,104 @@ function snapshot(text: string, html: boolean) {
   return value;
 }
 
+function checkOpen() {
+  const launcher = process.platform === "darwin" ? "open" : "xdg-open";
+  const temp = join(root, "private & temporary");
+  const launched = join(root, "launched");
+  mkdirSync(temp);
+  // No system PATH in this test, including for help, invalid flags and missing launchers.
+  writeFileSync(
+    join(root, launcher),
+    `#!/bin/sh
+test "$#" -eq 1 && test -s "$1" || exit 9
+printf '%s' "$1" > "$LAUNCH_LOG"
+echo ignored
+echo ignored >&2
+exit "$LAUNCH_STATUS"
+`,
+    { mode: 0o700 },
+  );
+  function invoke(program: Program, args: string[], status = 0) {
+    return Bun.spawnSync([...programs[program], "open", ...args], {
+      cwd: root,
+      env: {
+        HOME: root,
+        PATH: status === -1 ? temp : root,
+        TMPDIR: temp,
+        METRICS_DIR: dir(program),
+        LAUNCH_LOG: launched,
+        LAUNCH_STATUS: String(status),
+      },
+    });
+  }
+
+  for (const flag of ["-h", "--help"]) {
+    const help = invoke("blood", [flag]);
+    assert.equal(help.exitCode, 0);
+    assert.equal(help.stdout.toString(), invoke("reference", [flag]).stdout.toString());
+    assert.match(help.stdout.toString(), /default browser/);
+  }
+  for (const args of [
+    ["--output", "file"],
+    ["--format", "html"],
+    ["--limit", "1"],
+    ["--days", "0"],
+    ["--days", "36501"],
+    ["--project"],
+  ]) {
+    for (const program of ["reference", "blood"] as const) {
+      const result = invoke(program, args);
+      assert.equal(result.exitCode, 1);
+      assert(result.stderr.toString().includes(args[0]));
+    }
+  }
+  assert.deepEqual(readdirSync(temp), []);
+  const filters = ["--tool", "codex", "--project", "site", "--days", "10", "--include-details"];
+  function checkLauncher(program: Program) {
+    assert(run(program, ["--help"]).includes("agent-smith open"));
+    const opened = invoke(program, filters);
+    assert.equal(opened.exitCode, 0, opened.stderr.toString());
+    const file = readFileSync(launched, "utf8");
+    assert.equal(dirname(file), temp);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(opened.stdout.toString(), `Opened dashboard: ${file}\n`);
+    assert.equal(opened.stderr.toString(), "");
+    const html = readFileSync(file, "utf8");
+    const data = snapshot(html, true);
+    assert.deepEqual(data.scope, { tool: "codex", project: "site", days: 10 });
+    assert(data.issues.some((issue: { detail?: string }) => issue.detail === "</script><private>"));
+    assert(!html.includes("</script><private>"));
+    const failed = invoke(program, [], 3);
+    const fallback = readFileSync(launched, "utf8");
+    assert.notEqual(fallback, file);
+    assert.equal(failed.exitCode, 1);
+    assert.equal(failed.stdout.toString(), "");
+    assert.equal(
+      failed.stderr.toString(),
+      `Could not open the dashboard with ${launcher} (exit 3). Open this file in your browser.\n${fallback}\n`,
+    );
+    assert.equal(readFileSync(file, "utf8"), html);
+    const fallbackHtml = readFileSync(fallback, "utf8");
+    assert(!fallbackHtml.includes("<private>"));
+    const missing = invoke(program, [], -1);
+    assert.equal(missing.exitCode, 1);
+    assert.equal(missing.stdout.toString(), "");
+    const manual = missing.stderr.toString().trim().split("\n").at(-1);
+    assert(manual && dirname(manual) === temp);
+    assert.equal(statSync(manual).mode & 0o777, 0o600);
+    assert.equal(readFileSync(launched, "utf8"), fallback);
+    return [data, snapshot(fallbackHtml, true), snapshot(readFileSync(manual, "utf8"), true)];
+  }
+  assert.deepEqual(checkLauncher("blood"), checkLauncher("reference"));
+  console.log("✓ open matched help, filters, private snapshots and browser fallback with isolated launchers");
+}
+
 try {
   // Exercise a relocated native binary with no sibling assets or source tree.
   copyFileSync(join(import.meta.dir, "agent-smith"), programs.blood[0]);
   setup("reference");
   setup("blood");
+  checkOpen();
   for (const args of [
     ["report"],
     ["report", "--tool", "codex"],

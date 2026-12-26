@@ -386,7 +386,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
       const fileEditTools = new Set(["edit", "write", "patch", "multiedit", "apply_patch"])
       if (fileEditTools.has(toolName.toLowerCase())) {
         for (const filePath of editedFilePaths) {
-          const testInfo = findTestForFile(resolve(directory, filePath))
+          const testInfo = findTestForFile(resolve(directory, filePath), directory)
           if (!testInfo) {
             continue
           }

@@ -1,11 +1,13 @@
 /**
  * Test runner utility for agent-smith.
- * Delegates test target discovery to the shared repo helper used by shell hooks.
+ * Use native discovery when available, or the packaged source helper.
  */
 
-import { existsSync } from "node:fs"
 import { execFileSync } from "node:child_process"
+import { existsSync } from "node:fs"
+import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { nativeBinary } from "./native.js"
 
 export interface TestResult {
   found: boolean
@@ -30,14 +32,20 @@ const sharedHelperPath = fileURLToPath(new URL(
 /**
  * Find the test file and command for a given source file
  */
-export function findTestForFile(filePath: string): { testFile: string; testCommand: string[] } | null {
+export function findTestForFile(filePath: string, directory = dirname(resolve(filePath))): { testFile: string; testCommand: string[] } | null {
   if (!existsSync(filePath)) return null
 
   try {
-    const raw = execFileSync("bash", [sharedHelperPath, filePath], {
-      encoding: "utf-8",
-      env: process.env,
-    }).trim()
+    const binary = nativeBinary()
+    const raw = binary
+      ? execFileSync(binary, ["hook", "test-target", "--tool", "opencode"], {
+          cwd: directory,
+          input: JSON.stringify({ filePath: resolve(filePath) }),
+          encoding: "utf-8",
+          stdio: ["pipe", "pipe", "ignore"],
+          timeout: 3000,
+        })
+      : execFileSync("bash", [sharedHelperPath, filePath], { encoding: "utf-8" })
     if (!raw) return null
 
     const result = JSON.parse(raw) as SharedTestTarget

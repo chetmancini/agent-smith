@@ -50,16 +50,23 @@ priv fn hook_js_runner(root: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn hook_test_args(root: str, source: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+priv struct HookTarget {
+    root: str,
+    source: str,
+    file: str,
+    argv: Vec<str>,
+}
+
+priv fn hook_target(root: str, source: str) -> Option<HookTarget> needs { std.sys.Fs, std.sys.Env } {
     let dir = std.path.parent(source) ?? ""
     let name = std.path.file_name(source) ?? ""
     let ext = std.path.extension(name) ?? ""
-    if ext.is_empty() || name.len() <= ext.len() + 1 { return [] }
+    if ext.is_empty() || name.len() <= ext.len() + 1 { return .None }
     let stem = name[0..name.len()-ext.len()-1].clone()
     let candidates: Vec<str> = []
     match ext {
         "ts" | "tsx" | "js" | "jsx" | "mjs" => {
-            if stem.ends_with(".test") || stem.ends_with(".spec") || source.contains("/__tests__/") { return [] }
+            if stem.ends_with(".test") || stem.ends_with(".spec") || source.contains("/__tests__/") { return .None }
             candidates = ["$dir/$stem.test.$ext", "$dir/$stem.spec.$ext", "$dir/__tests__/$stem.test.$ext",
                 "$dir/__tests__/$stem.$ext", "$root/tests/$stem.test.$ext", "$root/test/$stem.test.$ext"]
             if ext == "tsx" || ext == "jsx" {
@@ -69,47 +76,71 @@ priv fn hook_test_args(root: str, source: str) -> Vec<str> needs { std.sys.Fs, s
             }
         },
         "py" => {
-            if stem.starts_with("test_") || stem.ends_with("_test") { return [] }
+            if stem.starts_with("test_") || stem.ends_with("_test") { return .None }
             candidates = ["$dir/test_$stem.py", "$dir/${stem}_test.py", "$root/tests/test_$stem.py",
                 "$root/test/test_$stem.py", "$root/tests/${stem}_test.py"]
         },
         "go" => {
-            if stem.ends_with("_test") { return [] }
+            if stem.ends_with("_test") { return .None }
             candidates = ["$dir/${stem}_test.go"]
         },
         "rs" => {
-            if hook_file(root, "$root/Cargo.toml").is_empty() { return [] }
-            if host_exists("$root/tests") || (std.sys.Fs.read_text(source) ?? "").contains("#[cfg(test)]") {
-                return ["cargo", "test"]
-            }
-            return []
+            if hook_file(root, "$root/Cargo.toml").is_empty() { return .None }
+            if !host_exists("$root/tests") && !(std.sys.Fs.read_text(source) ?? "").contains("#[cfg(test)]") { return .None }
+            candidates = [source.clone()]
         },
         "rb" => {
-            if stem.ends_with("_test") || stem.ends_with("_spec") { return [] }
+            if stem.ends_with("_test") || stem.ends_with("_spec") { return .None }
             let rel = std.path.relative(root, dir)
             candidates = ["$root/spec/${stem}_spec.rb", "$root/test/${stem}_test.rb",
                 "$root/spec/$rel/${stem}_spec.rb", "$root/test/$rel/${stem}_test.rb"]
         },
-        _ => return [],
+        _ => return .None,
     }
     for candidate in candidates {
         let target = hook_file(root, candidate)
         if target.is_empty() { continue }
-        if ext == "py" { return ["pytest", target, "-x", "-q", "--tb=short"] }
-        if ext == "go" { return ["go", "test", dir, "-run", ".", "-count=1"] }
-        if ext == "rb" {
-            if target.ends_with("_spec.rb") && std.sys.which("rspec", .AllowScripts).is_some() {
-                return ["rspec", target, "--format", "progress"]
-            }
-            return ["ruby", "-Itest", target]
+        let argv: Vec<str> = match ext {
+            "py" => ["pytest", target.clone(), "-x", "-q", "--tb=short"],
+            "go" => ["go", "test", dir, "-run", ".", "-count=1"],
+            "rs" => ["cargo", "test"],
+            "rb" => {
+                if target.ends_with("_spec.rb") && std.sys.which("rspec", .AllowScripts).is_some() {
+                    ["rspec", target.clone(), "--format", "progress"]
+                } else { ["ruby", "-Itest", target.clone()] }
+            },
+            _ => match hook_js_runner(root) {
+                "vitest" => ["npx", "--no-install", "vitest", "run", target.clone(), "--reporter=verbose"],
+                "jest" => ["npx", "--no-install", "jest", "--runTestsByPath", target.clone(), "--passWithNoTests"],
+                _ => return .None,
+            },
         }
-        match hook_js_runner(root) {
-            "vitest" => return ["npx", "--no-install", "vitest", "run", target, "--reporter=verbose"],
-            "jest" => return ["npx", "--no-install", "jest", "--runTestsByPath", target, "--passWithNoTests"],
-            _ => return [],
-        }
+        return .Some(HookTarget { root: root.clone(), source: source.clone(), file: target, argv })
     }
-    []
+    .None
+}
+
+priv fn hook_find_target(path: str) -> Option<HookTarget> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if path.is_empty() { return .None }
+    let cwd = host_cwd()?
+    let workspace = hook_project_root(cwd, "/") ?? cwd
+    let source = hook_file(workspace, path)
+    if source.is_empty() { return .None }
+    // Prefer a nested package for an edit in a monorepo.
+    let root = hook_project_root(std.path.parent(source) ?? "", workspace) ?? workspace
+    hook_target(root, source)
+}
+
+// OpenCode owns test execution. Return argv as data rather than interpolating
+// a command line, and apply the same workspace checks as the post-edit hook.
+priv fn hook_target_json(payload: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(target) = hook_find_target(hook_path(hook_input(payload), payload))? else {
+        return r#"{"found":false}"#
+    }
+    let file = std.json.encode(target.file)
+    let argv = std.json.encode(target.argv)
+    "{\"found\":true,\"test_file\":$file,\"test_command\":$argv}"
 }
 
 priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
@@ -119,18 +150,11 @@ priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
         let .Some(passed) = value.as_bool() else { return .None }
         return .Some(HookRun { passed, file: path, command: hook_field(payload, ["test_command", "command"], "") })
     }
-    if path.is_empty() { return .None }
-    let cwd = host_cwd()?
-    let workspace = hook_project_root(cwd, "/") ?? cwd
-    let source = hook_file(workspace, path)
-    if source.is_empty() { return .None }
-    // Prefer a nested package for an edit in a monorepo.
-    let root = hook_project_root(std.path.parent(source) ?? "", workspace) ?? workspace
-    let argv = hook_test_args(root, source)
-    if argv.is_empty() { return .None }
+    let .Some(target) = hook_find_target(path)? else { return .None }
+    let argv = target.argv
     let .Some(program) = std.sys.which(argv[0], .AllowScripts) else { return .None }
     let command = std.sys.command(program)
-    command.cwd = root
+    command.cwd = target.root.clone()
     command.args = argv.slice(1, argv.len())
     command.timeout_ns = 55000000000
     let display = std.text.join(argv, " ")
@@ -140,5 +164,5 @@ priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
     std.sys.Stdio.write_err_bytes(output.stderr)?
     let passed = output.status == .Code(0) && !output.truncated && !output.timed_out
     std.sys.Stdio.eprintln(if passed { "Tests passed" } else { "Tests failed — review output above" })
-    .Some(HookRun { file: source, command: display, passed })
+    .Some(HookRun { file: target.source.clone(), command: display, passed })
 }

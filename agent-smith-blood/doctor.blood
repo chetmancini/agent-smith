@@ -38,6 +38,8 @@ priv fn doctor_file(id: str, label: str, path: str) -> HostCheck needs { std.sys
 priv fn doctor_claude(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
     let base = "$home/.claude"
     let market = host_read("$base/plugins/known_marketplaces.json")
+    let source = host_get(host_get(market, "agent-smith"), "source")
+    let local = host_str(source, "source") == "directory" && host_str(source, "path") == root
     let installed = host_get(host_read("$base/plugins/installed_plugins.json"), "plugins")
     let enabled = host_get(host_read("$base/settings.json"), "enabledPlugins")
     let plugin = "agent-smith@agent-smith"
@@ -45,7 +47,7 @@ priv fn doctor_claude(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs
         doctor_file("claude_repo_manifest", "Repo Claude manifest", "$root/.claude-plugin/plugin.json"),
         doctor_file("claude_repo_hooks", "Repo Claude hooks file", "$root/hooks/hooks.json"),
         doctor_check("claude_marketplace_known", "Claude marketplace source",
-            host_str(host_get(host_get(market, "agent-smith"), "source"), "repo") == "chetmancini/agent-smith",
+            local || host_str(source, "repo") == "chetmancini/agent-smith",
             "Claude knows the agent-smith marketplace source", "Claude marketplace source for agent-smith is missing or points elsewhere"),
         doctor_check("claude_plugin_installed", "Claude installed plugin", !host_get(installed, plugin).is_null(),
             "$plugin is present in installed_plugins.json", "$plugin is not present in ~/.claude/plugins/installed_plugins.json"),
@@ -256,10 +258,17 @@ priv fn doctor_run(root: str, home: str) -> DoctorResult needs { std.sys.Fs, std
 
 pub fn doctor_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process }
     fails { Error, std.sys.IoError } {
-    for i in 1..args.len() {
-        if args[i] != "--json" { fail Error { message: "Unknown doctor argument: ${args[i]}" } }
+    let root = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--repo-root" && i+1 < args.len() && !args[i+1].is_empty() {
+            i += 1
+            root = host_resolve(host_cwd()?, args[i])
+        } else if args[i] != "--json" { fail Error { message: "Unknown doctor argument: ${args[i]}" } }
+        i += 1
     }
-    let report = doctor_run(host_repo()?, host_home()?)
+    if root.is_empty() { root = host_repo()? }
+    let report = doctor_run(root, host_home()?)
     if args.contains("--json") {
         std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
     } else {
