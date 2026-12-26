@@ -53,7 +53,8 @@ priv fn analysis_mapping(tool: str) -> str {
 priv fn analysis_llm(o: AnalysisOptions, scope: str, summary: str, date: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { Error, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let root = host_repo()?
+    let checkout = host_checkout()?
+    let root = if checkout is .Some(path) { path.clone() } else { native_assets()? }
     let settings = analysis_settings(o)?
     let prompt = """
         You are an AI agent configuration tuner. Analyze the session metrics below and produce a tuning report with specific, actionable suggestions.
@@ -82,7 +83,10 @@ priv fn analysis_llm(o: AnalysisOptions, scope: str, summary: str, date: str) ->
     if o.automatic { prompt.push("\nThis is an automated analysis run. Produce the report only. Do not suggest interactive actions.") }
     let cmd = std.sys.command(host_env("AGENT_CLI", o.tool))
     cmd.args = match o.tool {
-        "codex" => ["exec", "-C", root.clone(), prompt.clone()],
+        // Only the private bundle we just verified is safe to use outside Git.
+        "codex" => if checkout.is_none() {
+            ["exec", "-C", root.clone(), "--skip-git-repo-check", "--sandbox", "read-only", prompt.clone()]
+        } else { ["exec", "-C", root.clone(), prompt.clone()] },
         "claude" => ["-p", "--output-format", "text", prompt.clone()],
         "opencode" => ["run", prompt.clone()],
         _ => ["-p", prompt.clone()]
@@ -112,13 +116,11 @@ priv fn analysis_dispatch(o: AnalysisOptions)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process }
     fails { Error, std.sys.IoError, std.Malformed } {
     let bin = std.sys.Process.self_path()?
-    let parent = std.path.parent(bin) ?? ""
-    // Never discover executable skill adapters from the caller's working directory.
-    let root = host_env("AGENT_SMITH_REPO_ROOT", std.path.parent(parent) ?? "")
+    let root = host_checkout()? ?? ""
     let script = "$root/scripts/run-agent-skill.sh"
     let skill = o.llm && o.tool != "gemini" && root.starts_with("/") && host_exists(script)
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", r#"nohup "$@" </dev/null >/dev/null 2>&1 &"#, "agent-smith"]
+    cmd.args = ["-c", r#"trap '' HUP; "$@" </dev/null >/dev/null 2>&1 &"#, "agent-smith"]
     if skill {
         cmd.args.push("bash")
         cmd.args.push(script.clone())

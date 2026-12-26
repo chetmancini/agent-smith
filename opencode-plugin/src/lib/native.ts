@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { accessSync, constants, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -18,11 +18,22 @@ interface MetricEvent {
   metadata: unknown
 }
 
-export function dispatchMetric(event: MetricEvent, dir: string): "dispatched" | "fallback" {
+export function nativeBinary(): string | undefined {
   const mode = process.env.AGENT_SMITH_RUNTIME || "auto"
-  if (mode !== "auto" && mode !== "blood") return "fallback"
+  if (mode !== "auto" && mode !== "blood") return
   const binary = process.env.AGENT_SMITH_BLOOD_BIN || checkoutBinary
-  if (!binary || !isAbsolute(binary) || !existsSync(binary)) return "fallback"
+  if (!binary || !isAbsolute(binary)) return
+  try {
+    accessSync(binary, constants.X_OK)
+    if (statSync(binary).isFile()) return binary
+  } catch {
+    // The source checkout and standalone npm package also work without Blood.
+  }
+}
+
+export function dispatchMetric(event: MetricEvent, dir: string): "dispatched" | "fallback" {
+  const binary = nativeBinary()
+  if (!binary) return "fallback"
 
   // Keep potentially sensitive payloads off the process command line.
   const { error } = spawnSync(binary, [

@@ -6,6 +6,8 @@ import { capabilitiesFor } from "../agent-smith-app/src/lib/dashboard/coverage";
 import { dashboardDocument } from "../agent-smith-app/src/lib/dashboard/html";
 import { storageSql } from "../agent-smith-app/src/lib/storage-sql";
 
+import { hostAssets } from "./host-assets";
+
 const capabilities = capabilitiesFor([...SUPPORTED_AGENT_TOOLS]);
 const html = dashboardDocument("__SMITH_SNAPSHOT__");
 const [version, reporting_views] = await Promise.all([
@@ -24,6 +26,8 @@ namespace smith
 pub fn smith_version() -> str { ${literal(version.trim())} }
 
 ${statements}
+
+${await hostAssets(version.trim(), literal)}
 
 priv fn dashboard_config() -> str { ${literal(JSON.stringify(capabilities))} }
 

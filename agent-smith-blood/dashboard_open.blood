@@ -1,0 +1,59 @@
+namespace smith
+
+priv fn open_usage() -> str {
+    "agent-smith open [--tool TOOL] [--project NAME] [--days N] [--include-details]"
+}
+
+// Exclusive creation protects both explicit exports and temporary browser snapshots.
+// A launcher must only see a closed, fully written file.
+priv fn dashboard_save(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    std.sys.Fs.write_all(fd, content) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn dashboard_launch(launcher: str, file: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command([launcher.clone(), file.clone()])
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "launcher not found",
+        std.sys.IoError { .. } => return "failed to start launcher",
+    }
+    let status = std.sys.IoChild.wait(move child) catch {
+        std.sys.IoError { .. } => return "failed to wait for launcher",
+    }
+    match status {
+        .Code(0) => "",
+        .Code(code) => "exit $code",
+        .Signal(number) => "signal $number",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn dashboard_open(html: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, Error } {
+    let id = std.Uuid.v4() catch {
+        std.os.Errno { .. } => fail Error { message: "Could not generate a dashboard filename" }
+    }
+    let temp = std.sys.temp_dir()
+    let base = if std.path.is_abs(temp) { temp.clone() } else { std.sys.Fs.resolve(temp)? }
+    let file = std.path.join(base, "agent-smith-${id.text()}.html")
+    dashboard_save(file, html)?
+    let launcher = if std.os.macos() { "open" } else { "xdg-open" }
+    let reason = dashboard_launch(launcher, file)
+    if !reason.is_empty() {
+        std.sys.Stdio.eprintln("Could not open the dashboard with $launcher ($reason). Open this file in your browser.\n${report_clean(file)}")
+        return 1
+    }
+    std.sys.Stdio.write_out("Opened dashboard: ${report_clean(file)}\n")?
+    0
+}

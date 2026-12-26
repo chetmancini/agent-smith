@@ -17,7 +17,7 @@ make blood-build
 make blood-test
 ```
 
-The build fetches the locked TOML dependency and embeds the dashboard, [shared rollup and review statements](../agent-smith-app/src/lib/storage-sql.ts) and [reporting views](../scripts/lib/reporting-views.sql). Run `make blood-build` once before invoking `blood test` directly in this directory. `make blood-package` creates a tarball of the executable and license plus a SHA-256 checksum in `agent-smith-blood/dist/`. The executable needs the system SQLite library.
+The build fetches the locked TOML dependency and embeds the dashboard, [shared rollup and review statements](../agent-smith-app/src/lib/storage-sql.ts), [reporting views](../scripts/lib/reporting-views.sql) and [host integrations](host-assets.ts). Run `make blood-build` once before invoking `blood test` directly in this directory. `make blood-package` creates a tarball of the executable and license plus a SHA-256 checksum in `agent-smith-blood/dist/`. The executable needs the system SQLite library.
 
 The demo leaves a temporary project with reports and an offline dashboard. It simulates recommendations, applies two edits in that project and checks the saved files. It does not call a model or start Git or tmux.
 
@@ -31,7 +31,19 @@ The [comparison runner](compare.ts) copies the input once, duplicates that snaps
 
 The comparison reads JSONL only. Existing SQLite history, pending batches and transcript costs elsewhere on disk are outside that snapshot. A log previously drained by the shell rollup may be empty.
 
-### Select a runtime
+## Standalone integrations
+
+Put the [release executable](../README.md#install-the-native-cli) in a stable location on your PATH. Run `agent-smith install` to prepare the host files and see the commands for connecting each host. Use `agent-smith install --json` to get the directory as `repoRoot`.
+
+- Run `agent-smith install --tool codex` to set up the personal marketplace, `--tool pi` to update the package list or `--tool grok` to invoke Grok's trusted plugin installer.
+- For Claude Code, add the local marketplace and install its plugin. Link the Gemini extension or add the local OpenCode plugin path using the instructions printed by `install`.
+- After upgrading, repeat setup for the hosts you use. Each bundle lives under `~/.local/share/agent-smith/<version>-<digest>/` and links to the executable. Keep old directories until their registrations have been replaced. Use `agent-smith doctor` to check the current configuration.
+
+The generated Claude, Codex, Gemini and Grok hook commands call the executable directly. Pi and OpenCode run small adapters in their hosts. The standalone installation can refresh Pi and Grok schemas offline. Other schema sources can require curl, validation can use ajv and agent-backed workflows require the selected host CLI.
+
+Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
+
+## Select a checkout runtime
 
 ```sh
 ./agent-smith --runtime
@@ -66,11 +78,13 @@ The host must be using this checkout's adapters. Pi uses its extension to invoke
 | Hosts | [Detection](hosts.blood), [doctor](doctor.blood), [installers](install.blood), [schema validation and settings plans](schema.blood) |
 | Automation | [Evidence and host commands](improve.blood), [loop](loop.blood), [review and recovery](review.blood) |
 
-The CLI uses a small [C bridge](sqlite.c) to the system SQLite and POSIX APIs. Bun generates the shared offline browser UI and fonts [at build time](build-assets.ts). The executable embeds the template and runs without Bun, including HTML output and the demo. Host installation, bundled schemas and skill dispatch use repository assets.
+The CLI uses a small [C bridge](sqlite.c) to the system SQLite and POSIX APIs. Bun generates the shared offline browser UI and fonts [at build time](build-assets.ts). The executable runs without Bun, including HTML output and the demo. A checkout build uses the source integrations by default for `doctor` and `install-<tool>`. Use `doctor --repo-root PATH` to inspect a specific source tree or bundle.
 
 A poll reads a fixed snapshot in 64 KiB blocks, keeping at most a block and the current record for framing. Only a newline advances the committed cursor. Shorter files restart at zero. Both writers use a connection-local SQLite trigger to maintain session and daily totals on event insertion. These updates commit with the cursor. The trigger never persists in the database. `rollup --drain` also claims complete logs and processes transcript costs. If a claim fails, the next run picks it up. A marker protects committed claims until cleanup. As with TypeScript, replacing a file with one of equal or greater length at the same path can defeat truncation detection in the persisted rollup. Watch tracks file identity and a 128-byte checkpoint. It can miss intermediate rotations between polls or in-place rewrites with an identical checkpoint.
 
 ## Validation and limits
+
+`make blood-package-test` verifies the checksum and runs the extracted executable with a temporary home and an empty PATH. The [standalone checks](standalone-parity.ts) exercise repeated installation, host registrations, telemetry and refusal to follow a substituted directory.
 
 `make blood-test` runs Blood tests, checks and lint, then compares the real executables using temporary data. The [report](dashboard-compare.ts), [live](live-parity.ts), [host](hosts-parity.ts) and [automation](automation-parity.ts) suites cover filtering, offline HTML, partial UTF-8, resume, simulated sessions, mock installs, settings redaction, approvals and recovery. It also runs the OpenCode, hook, schema and runtime selection tests. The host suites use mock agents and temporary installations. They do not validate live provider behavior.
 

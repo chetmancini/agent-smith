@@ -19,15 +19,23 @@ export APP_BUN
 NATIVE_CLI := agent-smith-blood/agent-smith
 DASHBOARD := agent-smith-app/src/lib/dashboard
 NATIVE_SOURCES := $(wildcard agent-smith-blood/*.blood agent-smith-blood/*.c) agent-smith-blood/package.lock
-EMBEDDED_SOURCES := agent-smith-blood/build-assets.ts agent-smith-app/src/lib/storage-sql.ts scripts/lib/reporting-views.sql \
-	agent-smith-app/src/lib/agent-hosts.ts $(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) VERSION
+HOST_ASSETS := .agents/plugins/marketplace.json .codex-plugin/plugin.json .codex/hooks.json .grok/hooks/hooks.json \
+	.pi/extensions/agent-smith/index.ts .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json \
+	gemini-extension/gemini-extension.json gemini-extension/hooks/hooks.json \
+	grok-plugin/plugin.json grok-plugin/hooks/hooks.json assets/agent-smith.svg \
+	opencode-plugin/package.json $(wildcard opencode-plugin/src/*.ts opencode-plugin/src/lib/*.ts) \
+	$(wildcard schemas/*.schema.json commands/*.md skills/*/SKILL.md)
+EMBEDDED_SOURCES := agent-smith-blood/build-assets.ts agent-smith-blood/host-assets.ts agent-smith-blood/native-hooks.ts \
+	agent-smith-blood/bundle-opencode.ts agent-smith-app/src/lib/storage-sql.ts scripts/lib/reporting-views.sql \
+	agent-smith-app/src/lib/agent-hosts.ts $(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) $(HOST_ASSETS) VERSION
+NATIVE_ARCHIVE = agent-smith-$(shell cat VERSION)-$(shell uname -s)-$(shell uname -m).tar.gz
 NPM_CONFIG_CACHE ?= /tmp/agent-smith-npm-cache
 APP_CMD ?=
 APP_ARGS ?=
 TOOL_ARG := $(if $(TOOL),--tool $(TOOL),)
 VERSION ?=
 
-.PHONY: blood-build blood-package blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
+.PHONY: blood-build blood-package blood-package-test blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
 
 help:
 	@$(MAKE) --no-print-directory _help HELP_MODE=full
@@ -116,6 +124,7 @@ _help:
 		print_row "make test" "Run the native, reference and integration tests"; \
 		print_row "make blood-build" "Build the native Blood CLI"; \
 		print_row "make blood-package" "Package the native CLI and write its checksum"; \
+		print_row "make blood-package-test" "Verify the archive without a checkout or dev tools"; \
 		print_row "make blood-test" "Compare Blood with TypeScript in isolated directories"; \
 		print_row "make blood-bench" "Benchmark both SQLite rollup implementations"; \
 		print_row "make app-test" "Run the standalone Agent Smith app test suite"; \
@@ -193,17 +202,21 @@ endif
 
 blood-package: blood-build
 	@set -e; \
-	name="agent-smith-$$(cat VERSION)-$$(uname -s)-$$(uname -m).tar.gz"; \
+	name="$(NATIVE_ARCHIVE)"; \
 	mkdir -p agent-smith-blood/dist; \
 	COPYFILE_DISABLE=1 tar -czf "agent-smith-blood/dist/$$name" LICENSE -C agent-smith-blood agent-smith; \
 	cd agent-smith-blood/dist && shasum -a 256 "$$name" > "$$name.sha256"; \
 	echo "Created agent-smith-blood/dist/$$name"
 
+blood-package-test: blood-package
+	bash scripts/test-native-package.sh "agent-smith-blood/dist/$(NATIVE_ARCHIVE)"
+
 blood-test: blood-build
 	cd agent-smith-blood && $(BLOOD) test && $(BLOOD) check && $(BLOOD) lint
 	cd agent-smith-blood && $(APP_BUN) compare.ts && $(APP_BUN) dashboard-compare.ts
 	cd agent-smith-blood && $(APP_BUN) hosts-parity.ts && $(APP_BUN) automation-parity.ts
-	cd agent-smith-blood && $(APP_BUN) live-parity.ts
+	cd agent-smith-blood && $(APP_BUN) live-parity.ts && $(APP_BUN) standalone-parity.ts
+	cd agent-smith-blood && $(APP_BUN) test native-hooks.test.ts
 	AGENT_SMITH_RUNTIME=blood AGENT_SMITH_BLOOD_BIN="$(CURDIR)/$(NATIVE_CLI)" $(BATS) --print-output-on-failure tests/hooks tests/scripts/schema_tools.bats tests/scripts/codex_hook_layout.bats
 	AGENT_SMITH_RUNTIME=auto AGENT_SMITH_BLOOD_BIN= $(BATS) --print-output-on-failure tests/scripts/runtime.bats
 	cd opencode-plugin && AGENT_SMITH_RUNTIME=blood AGENT_SMITH_BLOOD_BIN="$(CURDIR)/$(NATIVE_CLI)" $(APP_BUN) test
@@ -289,6 +302,7 @@ pre-push:
 	@$(MAKE) typecheck
 	@$(MAKE) test
 	@$(MAKE) build
+	@$(MAKE) blood-package-test
 	@$(MAKE) app-pack-check
 
 install-git-hooks:

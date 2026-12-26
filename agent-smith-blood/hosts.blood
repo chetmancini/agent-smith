@@ -19,22 +19,24 @@ pub fn host_cwd() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.resolve(".")?
 }
 
-pub fn host_repo() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cwd = host_cwd()?
+// Only a deliberate override or the compiler's checkout layout can supply
+// executable adapters. The project being inspected is never searched.
+priv fn host_checkout() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let explicit = host_env("AGENT_SMITH_REPO_ROOT", "")
-    if !explicit.is_empty() { return host_resolve(cwd, explicit) }
-    let binary = std.sys.Process.self_path()?
-    let starts: Vec<str> = [std.path.parent(binary) ?? cwd.clone(), cwd.clone()]
-    for start in starts {
-        let path = start.clone()
-        loop {
-            if host_exists("$path/agent-smith-app/package.json") { return path }
-            let parent = std.path.parent(path) ?? ""
-            if parent == path || parent.is_empty() { break }
-            path = move parent
-        }
+    if !explicit.is_empty() { return .Some(host_resolve(host_cwd()?, explicit)) }
+    let binary = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let dir = std.path.parent(binary) ?? ""
+    if !dir.ends_with("/agent-smith-blood") { return .None }
+    let root = std.path.parent(dir) ?? ""
+    if host_exists("$root/agent-smith-blood/package.blood") && host_exists("$root/agent-smith-app/package.json") {
+        return .Some(root)
     }
-    cwd
+    .None
+}
+
+pub fn host_repo() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Error } {
+    if host_checkout()? is .Some(path) { return path }
+    native_assets()?
 }
 
 pub fn host_exists(path: str) -> bool needs { std.sys.Fs } {

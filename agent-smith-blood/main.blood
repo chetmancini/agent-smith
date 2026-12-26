@@ -8,6 +8,7 @@ priv fn usage() -> str {
                 [--metadata JSON | --metadata-file FILE | --metadata-stdin]
       rollup [--json] [--drain]
       report [--tool HOST] [--project NAME] [--limit N] [--format text|json|html]
+      ${open_usage()}  Open the dashboard in your browser
       dashboard [--tool HOST] [--project NAME] [--days N] [--include-details] [--format text|json|html] [--output FILE]
       watch [--tool HOST] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
       hook EVENT [--tool HOST]
@@ -18,7 +19,8 @@ priv fn usage() -> str {
         loop also accepts [--iterations N] [--include-unsafe]
       review [list [--all] | show ID | dismiss ID | approve ID | reopen ID | recover ID --inspected]
              [--tool HOST] [--repo-root PATH] [--format text|json]
-      doctor [--json]
+      install [--tool codex|pi|grok] [--json]
+      doctor [--repo-root PATH] [--json]
       refresh-schemas [--tool HOST] [--json]
       validate-agent-config | validate-schemas [--tool HOST] [--refresh] [--json]
       upgrade-settings | update-settings [--tool HOST] [--refresh|--no-refresh] [--format text|json]
@@ -91,7 +93,7 @@ priv fn emit_cli(args: Vec<str>, dir: str) -> u8
 }
 
 priv fn run_cli(args: Vec<str>) -> u8
-    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Signals }
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Signals, std.sys.Random }
     fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         std.sys.Stdio.write_out("${usage()}\n")?
@@ -101,7 +103,12 @@ priv fn run_cli(args: Vec<str>) -> u8
         std.sys.Stdio.write_out("agent-smith ${smith_version()} (Blood)\n")?
         return 0
     }
+    if args[0] == "--runtime" {
+        std.sys.Stdio.write_out("blood\n")?
+        return 0
+    }
     let command = args[0]
+    if command == "install" { return setup_cli(args)? }
     let dir = if std.sys.Env.var("METRICS_DIR") is .Some(override_dir) { override_dir }
         else { std.path.join(host_home()?, ".config/agent-smith") }
     if dir.is_empty() { fail Error { message: "empty METRICS_DIR" } }
@@ -131,7 +138,7 @@ priv fn run_cli(args: Vec<str>) -> u8
     if command == "analyze-config" { analyze_config(args, dir)?; return 0 }
     if command == "hook" && args.len() == 2 && args[1] == "analyze-trigger" { analyze_trigger(dir)?; return 0 }
     if command == "watch" || command == "demo" || command == "hook" { return live(args, dir)? }
-    if command == "report" || command == "dashboard" { return reports(args, dir)? }
+    if command == "report" || command == "dashboard" || command == "open" { return reports(args, dir)? }
     if command == "improve" || command == "loop" || command == "review" {
         return automation(args, dir)?
     }

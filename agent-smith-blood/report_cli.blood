@@ -6,21 +6,30 @@ priv struct ReportOptions {
     format: str = "",
     output: str = "",
     details: bool = false,
+    help: bool = false,
     days: u64 = 0,
     limit: u64 = 5,
     width: u64 = 88,
 }
 
 priv fn report_args(args: Vec<str>) -> ReportOptions fails { Error } {
-    let dashboard = args[0] == "dashboard"
+    let opening = args[0] == "open"
+    let dashboard = args[0] != "report"
     let opts = ReportOptions {}
     let i: u64 = 1
     while i < args.len() {
         let flag = args[i]
         i += 1
+        if opening && (flag == "--help" || flag == "-h") {
+            opts.help = true
+            return opts
+        }
         if dashboard && flag == "--include-details" {
             opts.details = true
             continue
+        }
+        if opening && flag != "--tool" && flag != "--project" && flag != "--days" {
+            fail Error { message: "Unknown open argument: $flag" }
         }
         if i == args.len() || args[i].is_empty() { fail Error { message: "Missing value for $flag" } }
         let v = args[i]
@@ -38,14 +47,19 @@ priv fn report_args(args: Vec<str>) -> ReportOptions fails { Error } {
             opts.limit = std.num.parse_u64(v) catch { _ => fail Error { message: "Invalid integer for --limit: $v" } }
         } else { fail Error { message: "Unknown ${args[0]} argument: $flag" } }
     }
+    if opening { opts.format = "html" }
     if opts.format.is_empty() { opts.format = if opts.output.is_empty() { "text" } else { "html" } }
     opts
 }
 
 pub fn reports(args: Vec<str>, dir: str) -> u8
-    needs { Sql, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty }
+    needs { Sql, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, Error, std.json.Bad } {
     let opts = report_args(args)?
+    if opts.help {
+        std.sys.Stdio.write_out("${open_usage()}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory.\n")?
+        return 0
+    }
     let terminal = opts.output.is_empty() && opts.format == "text"
     if terminal { opts.width = report_width() }
     let _ = rollup(dir,false)?
@@ -55,12 +69,11 @@ pub fn reports(args: Vec<str>, dir: str) -> u8
     } else {
         dashboard_render(dir, opts)?
     }
+    if args[0] == "open" { return dashboard_open(content)? }
     if terminal && report_colors() { std.sys.Stdio.write_out(report_style(content))? }
     else if opts.output.is_empty() { std.sys.Stdio.write_out(content)? }
     else {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(opts.output), .CreateNew, 384)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, content)?
+        dashboard_save(opts.output, content)?
         std.sys.Stdio.write_out("Dashboard saved to ${report_clean(opts.output)}\n")?
     }
     0

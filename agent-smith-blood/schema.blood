@@ -48,7 +48,7 @@ priv struct HostCache {
 
 priv fn schema_cache(tool: str, refresh: bool, full_refresh: bool, configs: Vec<str>) -> HostCache
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
-    fails { Error, std.sys.IoError, std.Malformed } {
+    fails { Error, std.sys.IoError } {
     let host = host_definition(tool)?
     let file = "${host.schema}.schema.json"
     let url = if host.remote.is_empty() { "bundled://schemas/$file" } else { host.remote.clone() }
@@ -60,7 +60,7 @@ priv fn schema_cache(tool: str, refresh: bool, full_refresh: bool, configs: Vec<
     let models_needed = tool == "opencode" && (full_refresh || (!configs.is_empty() && std.sys.which("ajv", .BinaryOnly).is_some()))
     if refresh || !host_exists(path) || (models_needed && !host_exists(reference)) {
         let body = if host.remote.is_empty() {
-            let raw = std.sys.Fs.read_text("${host_repo()?}/schemas/$file")?
+            let raw = host_asset("schemas/$file")?
             std.json.encode_pretty(host_parse(raw, false)?)
         } else { schema_download(url)? }
         std.sys.Fs.make_dir_all(dir)?
@@ -231,7 +231,7 @@ priv fn schema_validation_text(report: HostReport, shell: bool, permissive: bool
 
 pub fn schema_cli(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process }
-    fails { Error, std.sys.IoError, std.Malformed } {
+    fails { Error, std.sys.IoError } {
     let upgrade = args[0] == "upgrade-settings" || args[0] == "update-settings"
     let fetch = args[0] == "refresh-schemas"
     let refresh = fetch || upgrade
