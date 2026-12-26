@@ -33,10 +33,10 @@ beforeEach(() => {
   metrics = join(root, "metrics");
   mkdirSync(dirname(binary));
   symlinkSync(cli, binary);
-  mkdirSync(join(root, "empty"));
+  mkdirSync(join(root, "bin"));
   process.env.HOME = root;
   process.env.METRICS_DIR = metrics;
-  process.env.PATH = join(root, "empty");
+  process.env.PATH = join(root, "bin");
   process.env.AGENT_METRICS_ENABLED = "1";
   process.env.AUTO_ANALYZE_ENABLED = "0";
   delete process.env.AGENT_SMITH_RUNTIME;
@@ -129,14 +129,14 @@ test("Pi uses native hooks, selects explicit and unbuilt fallback, and never ret
   expect(readFileSync(join(root, "fallback"), "utf8")).toBe("xx");
 });
 
-test("installed OpenCode discovers argv without a shell helper, even when telemetry is disabled", async () => {
+test("installed OpenCode skips missing runners and preserves argv even with telemetry disabled", async () => {
   const entry = join(root, "opencode-plugin/dist/index.js");
   mkdirSync(dirname(entry), { recursive: true });
   writeFileSync(entry, await bundleOpenCode());
   const { default: plugin } = await import(pathToFileURL(entry).href);
   const directory = join(root, "work");
   mkdirSync(directory);
-  for (const file of ["widget one.ts", "widget one.test.ts", "vitest.config.ts"]) {
+  for (const file of ["widget one.ts", "widget one.test.ts", "vitest.config.ts", "item.py", "test_item.py"]) {
     writeFileSync(join(directory, file), "");
   }
   const calls: string[][] = [];
@@ -147,19 +147,32 @@ test("installed OpenCode discovers argv without a shell helper, even when teleme
       nothrow: () => (_: TemplateStringsArray, argv: string[]) => ({
         quiet: async () => {
           calls.push(argv);
-          return { exitCode: 0 };
+          return { exitCode: 1 };
         },
       }),
     },
   });
   await hooks.event({ event: { type: "session.created", properties: { info: { id: "fixture" } } } });
   expect(events()[0].tool).toBe("opencode");
+  const edit = (filePath: string) =>
+    hooks["tool.execute.after"](
+      { tool: "edit", sessionID: "fixture", args: { filePath } },
+      { title: "edit", output: "", metadata: { exitCode: 0 } },
+    );
+  // Three failed commands would trigger test_failure_loop.
+  for (let i = 0; i < 3; i++) await edit("item.py");
+  await edit("widget one.ts");
+  expect(calls).toEqual([]);
+  expect(events().some((event) => event.event_type === "test_failure_loop")).toBe(false);
+  writeFileSync(join(root, "bin", "pytest"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  await edit("item.py");
+  expect(calls).toEqual([["pytest", join(directory, "test_item.py"), "-x", "-q", "--tb=short"]]);
+
   process.env.AGENT_METRICS_ENABLED = "0";
-  await hooks["tool.execute.after"](
-    { tool: "edit", sessionID: "fixture", args: { filePath: "widget one.ts" } },
-    { title: "edit", output: "", metadata: { exitCode: 0 } },
-  );
+  writeFileSync(join(root, "bin", "npx"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  await edit("widget one.ts");
   expect(calls).toEqual([
+    ["pytest", join(directory, "test_item.py"), "-x", "-q", "--tb=short"],
     ["npx", "--no-install", "vitest", "run", join(directory, "widget one.test.ts"), "--reporter=verbose"],
   ]);
 });

@@ -120,7 +120,7 @@ priv fn hook_target(root: str, source: str) -> Option<HookTarget> needs { std.sy
     .None
 }
 
-priv fn hook_find_target(path: str) -> Option<HookTarget> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+priv fn hook_find_target(path: str) -> Option<(HookTarget, str)> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     if path.is_empty() { return .None }
     let cwd = host_cwd()?
     let workspace = hook_project_root(cwd, "/") ?? cwd
@@ -128,14 +128,17 @@ priv fn hook_find_target(path: str) -> Option<HookTarget> needs { std.sys.Fs, st
     if source.is_empty() { return .None }
     // Prefer a nested package for an edit in a monorepo.
     let root = hook_project_root(std.path.parent(source) ?? "", workspace) ?? workspace
-    hook_target(root, source)
+    let .Some(target) = hook_target(root, source) else { return .None }
+    // Both callers must skip unavailable runners before recording a test result.
+    let .Some(program) = std.sys.which(target.argv[0], .AllowScripts) else { return .None }
+    .Some((target, program))
 }
 
 // OpenCode owns test execution. Return argv as data rather than interpolating
 // a command line, and apply the same workspace checks as the post-edit hook.
 priv fn hook_target_json(payload: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let .Some(target) = hook_find_target(hook_path(hook_input(payload), payload))? else {
+    let .Some((target, _)) = hook_find_target(hook_path(hook_input(payload), payload))? else {
         return r#"{"found":false}"#
     }
     let file = std.json.encode(target.file)
@@ -150,9 +153,8 @@ priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
         let .Some(passed) = value.as_bool() else { return .None }
         return .Some(HookRun { passed, file: path, command: hook_field(payload, ["test_command", "command"], "") })
     }
-    let .Some(target) = hook_find_target(path)? else { return .None }
+    let .Some((target, program)) = hook_find_target(path)? else { return .None }
     let argv = target.argv
-    let .Some(program) = std.sys.which(argv[0], .AllowScripts) else { return .None }
     let command = std.sys.command(program)
     command.cwd = target.root.clone()
     command.args = argv.slice(1, argv.len())
