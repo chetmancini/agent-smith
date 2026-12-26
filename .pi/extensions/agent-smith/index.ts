@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type {
@@ -28,27 +29,43 @@ function transcriptPath(ctx: ExtensionContext): string {
   return ctx.sessionManager.getSessionFile() ?? "";
 }
 
+// Resolve only the binary installed beside this extension or an explicit
+// absolute override. Never look for the CLI in the edited project or PATH.
+function nativeBinary(): string | undefined {
+  const mode = process.env.AGENT_SMITH_RUNTIME || "auto";
+  if (mode !== "auto" && mode !== "blood") return;
+  const path = process.env.AGENT_SMITH_BLOOD_BIN || join(REPO_ROOT, "agent-smith-blood", "agent-smith");
+  if (!isAbsolute(path)) return;
+  try {
+    accessSync(path, constants.X_OK);
+    if (statSync(path).isFile()) return path;
+  } catch {
+    // Source installs can use the legacy shell hooks until the CLI is built.
+  }
+}
+
 function runHook(
-  scriptName: string,
+  name: string,
   payload: Record<string, unknown>,
   options: { cwd?: string; env?: Record<string, string> } = {},
-): { stdout: string; stderr: string; status: number } {
-  const proc = spawnSync("bash", [join(HOOKS_ROOT, scriptName)], {
+): string {
+  const binary = nativeBinary();
+  const script = join(HOOKS_ROOT, `${name}.sh`);
+  if (!binary && !existsSync(script)) return "";
+  // An error can follow a successful append, so choose once and never replay.
+  const proc = spawnSync(binary ?? "bash", binary ? ["hook", name] : [script], {
     cwd: options.cwd ?? REPO_ROOT,
     env: {
       ...process.env,
       AGENT_SMITH_TOOL: "pi",
+      AGENT_SMITH_REPO_ROOT: process.env.AGENT_SMITH_REPO_ROOT || REPO_ROOT,
       ...options.env,
     },
     input: `${JSON.stringify(payload)}\n`,
     encoding: "utf8",
+    timeout: name === "test-result" ? 60_000 : 10_000,
   });
-
-  return {
-    stdout: proc.stdout ?? "",
-    stderr: proc.stderr ?? "",
-    status: proc.status ?? 1,
-  };
+  return proc.stdout ?? "";
 }
 
 function registerAliasCommand(pi: ExtensionAPI, commandName: string, targetPrompt: string): void {
@@ -180,7 +197,7 @@ function testResultPayload(event: ToolResultEvent, ctx: ExtensionContext): Recor
 }
 
 function onSessionStart(event: SessionStartEvent, ctx: ExtensionContext): void {
-  runHook("session-start.sh", {
+  runHook("session-start", {
     cwd: ctx.cwd,
     session_id: sessionId(ctx),
     transcript_path: transcriptPath(ctx),
@@ -189,7 +206,7 @@ function onSessionStart(event: SessionStartEvent, ctx: ExtensionContext): void {
 }
 
 function onTurnEnd(_event: TurnEndEvent, ctx: ExtensionContext): void {
-  runHook("session-stop.sh", {
+  runHook("session-stop", {
     stop_reason: "turn_complete",
     session_id: sessionId(ctx),
     transcript_path: transcriptPath(ctx),
@@ -197,12 +214,12 @@ function onTurnEnd(_event: TurnEndEvent, ctx: ExtensionContext): void {
 }
 
 function onSessionShutdown(_event: SessionShutdownEvent, ctx: ExtensionContext): void {
-  runHook("session-end.sh", {
+  runHook("session-end", {
     reason: "shutdown",
     session_id: sessionId(ctx),
     transcript_path: transcriptPath(ctx),
   });
-  runHook("analyze-trigger.sh", {
+  runHook("analyze-trigger", {
     session_id: sessionId(ctx),
   });
 }
@@ -212,7 +229,7 @@ function onSessionCompact(_event: SessionCompactEvent, ctx: ExtensionContext): v
   // compaction was automatic or user-initiated, so we record an explicit
   // "unknown" trigger instead of guessing and overstating parity with Claude/Gemini.
   runHook(
-    "compact.sh",
+    "compact",
     {
       session_id: sessionId(ctx),
       transcript_path: transcriptPath(ctx),
@@ -229,11 +246,11 @@ function onInput(
     return undefined;
   }
 
-  const result = runHook("vague-prompt.sh", {
+  const result = runHook("vague-prompt", {
     prompt: event.text,
     session_id: sessionId(ctx),
   });
-  const note = result.stdout.trim();
+  const note = result.trim();
   if (!note) {
     return undefined;
   }
@@ -252,7 +269,7 @@ function onToolCall(event: ToolCallEvent, ctx: ExtensionContext): void {
 
   const payload = toolAttemptPayload(event, ctx);
   if (payload) {
-    runHook("tool-attempt.sh", payload);
+    runHook("tool-attempt", payload);
   }
 }
 
@@ -264,14 +281,14 @@ function onToolResult(event: ToolResultEvent, ctx: ExtensionContext): void {
   if (event.isError) {
     const failurePayload = toolFailurePayload(event, ctx);
     if (failurePayload) {
-      runHook("tool-failure.sh", failurePayload);
+      runHook("tool-failure", failurePayload);
     }
     return;
   }
 
   const testPayload = testResultPayload(event, ctx);
   if (testPayload) {
-    runHook("test-result.sh", testPayload, { cwd: ctx.cwd });
+    runHook("test-result", testPayload, { cwd: ctx.cwd });
   }
 }
 

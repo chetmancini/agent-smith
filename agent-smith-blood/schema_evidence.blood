@@ -32,7 +32,7 @@ pub struct HostOptions { refresh: bool, settings: bool }
 
 pub fn host_evidence(tool: str, root: str, options: HostOptions) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
-    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    fails { Error, std.sys.IoError, std.json.Bad } {
     let configs = host_configs(tool, root)?
     let cache = schema_cache(tool, options.refresh, false, configs)?
     let props = host_get(schema_document(cache)?, "properties")

@@ -18,6 +18,29 @@ Agent Smith:
 - Generates agent-backed analysis reports by agent or project
 - Helps apply safe config improvements and surfaces larger changes for review
 
+## Install the native CLI
+
+Choose a [GitHub release](https://github.com/chetmancini/agent-smith/releases) with native archives. Download `agent-smith-<version>-<platform>.tar.gz` and its matching `.sha256` file into an empty directory. Use `Darwin-arm64` for Apple silicon, `Linux-x86_64` for Intel or AMD Linux, or `Linux-aarch64` for ARM64 Linux. The executable uses the system SQLite library.
+
+From that directory, verify the archive and install the binary on your PATH.
+
+```sh
+(
+  set -e
+  shasum -a 256 -c agent-smith-*.tar.gz.sha256
+  tar -xzf agent-smith-*.tar.gz agent-smith
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 agent-smith "$HOME/.local/bin/agent-smith"
+)
+export PATH="$HOME/.local/bin:$PATH"
+agent-smith --runtime
+agent-smith install
+```
+
+`agent-smith install` prepares the bundled integrations and prints the steps for all six hosts. It leaves your host settings alone. Choose a host to connect, for example `agent-smith install --tool pi`. Codex and Grok also accept `--tool`. For Claude Code, Gemini CLI and OpenCode, follow the printed instructions. Restart the host and run `agent-smith doctor` to check its registration.
+
+Keep the executable in place. After an upgrade, rerun `agent-smith install` and reconnect the hosts you use to the new [versioned integration directory](agent-smith-blood/README.md#standalone-integrations). Your telemetry stays in `~/.config/agent-smith` or `METRICS_DIR`.
+
 ## Run from a checkout
 
 [Blood](agent-smith-blood/README.md) is the default CLI after building. Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16 or later, SQLite development headers and Bun. From the repository root run
@@ -33,7 +56,7 @@ The launcher, checkout hooks and local OpenCode plugin prefer the built executab
 
 ## Activity dashboard
 
-With the [CLI](agent-smith-app/README.md#distribution) on your PATH, run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity.
+Run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity. The native CLI writes a private HTML file and prints its path even if the browser launcher fails.
 
 From this checkout, run `make dashboard` for a terminal summary or save an interactive report for later.
 
@@ -68,6 +91,8 @@ The selected model receives examples such as commands, errors and prompt snippet
 For a simulated run with isolated data and no model calls, run `make demo APP_ARGS='--no-watch'`.
 
 ## Installation
+
+Use the following instructions for source installations. The [native CLI](#install-the-native-cli) bundles its own host files and runs local reports without Bun.
 
 ### Prerequisites
 
@@ -406,7 +431,7 @@ make typecheck
 
 ### Releases
 
-Agent Smith uses [`VERSION`](VERSION) for the native executable and package manifests. `make blood-package` writes a host-specific archive and checksum in `agent-smith-blood/dist/`. Packaging is local and separate from publishing.
+Agent Smith uses [`VERSION`](VERSION) for the native executable and package manifests. `make blood-package-test` builds and tests a host-specific archive and checksum in `agent-smith-blood/dist/`. Publishing a GitHub release triggers CI to build and test all three platforms before attaching the archives and checksums to that release.
 
 ```bash
 # one-command release: run tests, bump, commit, tag, push, and publish notes

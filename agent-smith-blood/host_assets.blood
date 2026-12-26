@@ -1,0 +1,87 @@
+namespace smith
+
+pub fn native_shell_word(word: str) -> str {
+    "'${word.replace("'", "'\\''")}'"
+}
+
+// Keep embedded data out of checkout discovery. An absolute binary name also
+// works in host caches that copy only the hook manifest and not its siblings.
+priv fn native_text(relative: str, root: str) -> str fails { Error } {
+    let text = host_asset(relative)?
+    let executable = native_shell_word("$root/agent-smith-blood/agent-smith")
+    if relative.ends_with("hooks.json") {
+        let escaped = std.json.encode(executable)
+        return text.replace("__SMITH_NATIVE_EXECUTABLE__", escaped[1..escaped.len()-1])
+    }
+    if relative.ends_with(".md") { return text.replace("__SMITH_NATIVE_COMMAND__", executable) }
+    text
+}
+
+// lstat every component before descending through a preexisting installation.
+priv fn native_dir(path: str, private_dir: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    let forbidden: u16 = if private_dir { 63 } else { 18 }
+    if info.kind != .Dir || (info.mode & forbidden) != 0 {
+        fail Error { message: "Unsafe host asset directory: $path" }
+    }
+}
+
+priv fn native_verify(root: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    native_dir(root, true)?
+    for relative in host_asset_paths() {
+        let parts = relative.split("/")
+        let path = root.clone()
+        for i in 0..parts.len() {
+            path.push("/${parts[i]}")
+            if i+1 < parts.len() { native_dir(path, true)? }
+        }
+        if std.sys.Fs.stat(path)?.kind != .File || (std.sys.Fs.read_text(path) ?? "") != native_text(relative, root)? {
+            fail Error { message: "Modified host asset: $path. Move the installation aside and reinstall." }
+        }
+    }
+    native_dir("$root/agent-smith-blood", true)?
+}
+
+priv fn native_publish(base: str, root: str, binary: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let stage = "$base/.install-$pid-$nonce"
+    if std.sys.Fs.exists(root)? {
+        native_verify(root)?
+        let link = "$root/agent-smith-blood/agent-smith"
+        if std.sys.Fs.read_link(link)? == binary { return }
+        // The same release may have moved since the previous install.
+        std.sys.Fs.symlink(binary, stage)?
+        errdefer { let _ = try std.sys.Fs.remove(stage) }
+        std.sys.Fs.rename(stage, link)?
+        return
+    }
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
+    for relative in host_asset_paths() {
+        let path = "$stage/$relative"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.write_text(path, native_text(relative, root)?)?
+    }
+    std.sys.Fs.create_dir_mode("$stage/agent-smith-blood", 448)?
+    std.sys.Fs.symlink(binary, "$stage/agent-smith-blood/agent-smith")?
+    std.sys.Fs.rename(stage, root)?
+}
+
+// Publish once under a private, versioned path. Never refresh arbitrary files
+// in place, and never resolve an executable relative to the user's project.
+pub fn native_assets() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Error } {
+    let binary = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let base = host_home()?
+    for part in [".local", "share", "agent-smith"] {
+        base.push("/$part")
+        std.sys.Fs.create_dir_mode(base, 448) catch {
+            std.sys.IoError { kind: .Exists, .. } => native_dir(base, part == "agent-smith")?,
+            _ => ?
+        }
+    }
+    let root = "$base/${host_asset_version()}"
+    std.sys.Fs.with_lock("$base/.install.lock", .Exclusive) {
+        native_publish(base, root, binary)?
+    }?
+    root
+}

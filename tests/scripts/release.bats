@@ -249,3 +249,78 @@ EOF
 	[[ "$(cat "${set_version_log}")" == *"1.2.3"* ]]
 	[[ "$(cat "${gh_log}")" == *"release create v1.2.3 --generate-notes"* ]]
 }
+
+# Exercise the exact release-only shell steps with fake GitHub responses.
+release_step() {
+	bun -e '
+		const [file, job, id] = process.argv.slice(1);
+		const workflow = Bun.YAML.parse(await Bun.file(file).text());
+		process.stdout.write(workflow.jobs[job].steps.find(step => step.id === id).run);
+	' "$PROJECT_ROOT/.github/workflows/tests.yml" "$1" "$2"
+}
+
+@test "binary release requires a checkout matching the tagged VERSION" {
+	local check
+	check="$(release_step blood verify-release)"
+	cd "$PROJECT_ROOT"
+	export TAG GITHUB_SHA GITHUB_REF
+	TAG="v$(cat VERSION)"
+	GITHUB_SHA="$(git rev-parse HEAD)"
+	GITHUB_REF="refs/tags/$TAG"
+
+	run bash -ec "$check"
+	[ "$status" -eq 0 ]
+	run env TAG=v0.0.0-invalid GITHUB_REF=refs/tags/v0.0.0-invalid bash -ec "$check"
+	[ "$status" -ne 0 ]
+	run env GITHUB_SHA=other bash -ec "$check"
+	[ "$status" -ne 0 ]
+}
+
+@test "binary uploads require complete matching archives and an unchanged release" {
+	local publish archive target
+	publish="$(release_step publish-binaries attach-binaries)"
+	cd "$TEST_TMPDIR"
+	export TAG=v1.2.3-rc.1 GITHUB_SHA=original RELEASE_ID=123 GH_REPO=test/repo GH_TOKEN=fake
+	export PATH="$TEST_TMPDIR:$PATH"
+	cat >gh <<'EOF'
+#!/bin/bash
+case "$1 $2" in
+"api repos/test/repo/releases/tags/$TAG") cat release.json ;;
+"api repos/test/repo/commits/refs/tags/$TAG") echo "${TAG_SHA:-original}" ;;
+"release upload") printf '%s\n' "${@:3}" >uploaded ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod 700 gh
+	echo '{"id":123,"draft":false,"assets":[]}' >release.json
+	for target in Darwin-arm64 Linux-x86_64 Linux-aarch64; do
+		archive="agent-smith-${TAG#v}-$target.tar.gz"
+		echo "$target" >"$archive"
+		shasum -a 256 "$archive" >"$archive.sha256"
+	done
+
+	run env TAG_SHA=moved bash -c "$publish"
+	[ "$status" -ne 0 ]
+	run env RELEASE_ID=456 bash -c "$publish"
+	[ "$status" -ne 0 ]
+	echo corrupt >>"$archive"
+	run bash -c "$publish"
+	[ "$status" -ne 0 ]
+	[ ! -e uploaded ]
+
+	echo "$target" >"$archive"
+	run bash -c "$publish"
+	[ "$status" -eq 0 ]
+	[ "$(head -n 1 uploaded)" = "$TAG" ]
+	[ "$(tail -n +2 uploaded | sort)" = "$(printf '%s\n' agent-smith-*.tar.gz* | sort)" ]
+
+	# A partial upload is resumable without clobbering published files.
+	jq --arg name "$archive" --arg digest "sha256:$(shasum -a 256 "$archive" | cut -d' ' -f1)" \
+		'.assets = [{$name, $digest}]' release.json >partial.json
+	mv partial.json release.json
+	run bash -c "$publish"
+	[ "$status" -eq 0 ]
+	[ "$(wc -l <uploaded)" -eq 6 ]
+	run grep -Fx "$archive" uploaded
+	[ "$status" -eq 1 ]
+}

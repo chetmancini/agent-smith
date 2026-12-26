@@ -1,0 +1,61 @@
+namespace smith
+
+// Installing the host files is local and reversible. Only an explicit tool
+// selection may register a plugin, edit settings or invoke a host installer.
+priv fn setup_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let json = false
+    let tool = ""
+    let installers: Vec<str> = ["codex", "pi", "grok"]
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                std.sys.Stdio.write_out("Usage: agent-smith install [--tool codex|pi|grok] [--json]\nPrepare the bundled integrations. Select a tool to register it.\n")?
+                return 0
+            },
+            "--json" => json = true,
+            "--tool" => {
+                i += 1
+                if !tool.is_empty() || i >= args.len() || !installers.contains(args[i]) {
+                    fail Error { message: "Choose one installer with --tool codex, --tool pi or --tool grok" }
+                }
+                tool = args[i].clone()
+            },
+            _ => fail Error { message: "Unknown install argument: ${args[i]}" },
+        }
+        i += 1
+    }
+    let root = native_assets()?
+    match tool {
+        "codex" => install_codex(host_home()?, root, json)?,
+        "pi" => install_pi(host_home()?, root, json)?,
+        "grok" => return install_grok(root, json)?,
+        _ => {
+            if json {
+                let result = std.json.object()
+                result.push("repoRoot", .Str(root.clone()))
+                std.sys.Stdio.write_out("${result.finish().encode()}\n")?
+            } else {
+                let plugin = std.json.encode("$root/opencode-plugin")
+                let instructions = """
+                    Prepared Agent Smith integrations in $root
+                    No host settings changed. Choose a host to connect.
+
+                      Codex       agent-smith install --tool codex
+                      Pi          agent-smith install --tool pi
+                      Grok        agent-smith install --tool grok
+                      Claude      claude plugins marketplace add ${native_shell_word(root)}
+                                  claude plugins install agent-smith@agent-smith
+                      Gemini      gemini extensions link ${native_shell_word("$root/gemini-extension")}
+                      OpenCode    Add $plugin to the plugin array in opencode.json
+
+                    Run agent-smith doctor to check the installation.
+                    """
+                std.sys.Stdio.write_out("$instructions\n")?
+            }
+        },
+    }
+    0
+}
