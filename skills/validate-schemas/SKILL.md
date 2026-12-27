@@ -16,6 +16,7 @@ Refresh the active agent's schema cache, validate that agent's installed config 
 | Codex | `https://developers.openai.com/codex/config-schema.json` | `~/.codex/config.toml` |
 | OpenCode | `https://opencode.ai/config.json` | `~/.config/opencode/opencode.json` |
 | Pi | `bundled://schemas/pi-settings.schema.json` | `~/.pi/agent/settings.json`, `.pi/settings.json` |
+| Antigravity CLI | `https://antigravity.google/schemas/v1/settings.json` | `~/.gemini/antigravity-cli/settings.json` |
 | Gemini CLI | `https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json` | `~/.gemini/settings.json`, `.gemini/settings.json` |
 
 ## Process
@@ -29,7 +30,7 @@ Before running any scripts, resolve `AGENT_SMITH_ROOT`:
 
 Resolve the initiating agent:
 
-- Use `claude` when running inside Claude Code, `gemini` inside Gemini CLI, `codex` when running inside Codex, `opencode` when running inside OpenCode, `pi` inside Pi, and `grok` inside Grok.
+- Use `claude` when running inside Claude Code, `gemini` inside Gemini CLI, `antigravity` inside Antigravity CLI (`agy`), `codex` when running inside Codex, `opencode` when running inside OpenCode, `pi` inside Pi, and `grok` inside Grok.
 - Unless the user explicitly asks for cross-agent validation, only inspect the initiating agent's config family.
 - Export `AGENT_SMITH_TOOL=<initiating-agent>` before running the helper scripts so they do not guess when multiple agents are installed.
 
@@ -194,4 +195,4 @@ AGENT_SMITH_TOOL=claude bash "${AGENT_SMITH_ROOT}/scripts/refresh-schemas.sh"
 - After applying tuning suggestions from the analyze-config skill
 - When troubleshooting configuration issues
 - Periodically, to catch schema drift after tool updates
-- When a new version of Claude Code, Gemini CLI, Codex, OpenCode, Pi, or Grok is released
+- When a new version of Claude Code, Gemini CLI, Codex, OpenCode, Pi, Grok, or Antigravity CLI is released

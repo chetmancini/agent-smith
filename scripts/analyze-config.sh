@@ -1,6 +1,6 @@
 #!/bin/bash
 # Config analyzer: gather metrics and optionally invoke the active agent for tuning suggestions
-# Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi|grok] [--llm] [--include-settings] [--auto]
+# Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi|grok|antigravity] [--llm] [--include-settings] [--auto]
 
 set -euo pipefail
 
@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
 		;;
 	-h | --help)
 		cat <<'EOF'
-Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi|grok] [--llm] [--include-settings] [--auto]
+Usage: analyze-config.sh [--sessions N] [--project NAME] [--tool claude|gemini|codex|opencode|pi|grok|antigravity] [--llm] [--include-settings] [--auto]
 
 Generate a local Agent Smith metrics report, optionally followed by active-agent recommendations.
 EOF
@@ -73,7 +73,7 @@ if ! [[ "$SESSIONS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 if [ -n "$TOOL_FILTER" ] && ! agent_smith_validate_tool_name "$TOOL_FILTER"; then
-	echo "Error: unsupported tool '$TOOL_FILTER' (expected claude, gemini, codex, opencode, pi, or grok)" >&2
+	echo "Error: unsupported tool '$TOOL_FILTER' (expected claude, gemini, codex, opencode, pi, grok, or antigravity)" >&2
 	exit 1
 fi
 
@@ -105,6 +105,7 @@ llm_cli_bin() {
 llm_cli_label() {
 	case "$1" in
 	claude) printf '%s\n' 'Claude' ;;
+	antigravity) printf '%s\n' 'Antigravity CLI' ;;
 	gemini) printf '%s\n' 'Gemini CLI' ;;
 	codex) printf '%s\n' 'Codex' ;;
 	grok) printf '%s\n' 'Grok' ;;
@@ -118,6 +119,9 @@ run_llm_prompt() {
 	case "$LLM_TOOL" in
 	claude)
 		"$LLM_BIN" -p --output-format text "$prompt" >"$output_file" 2>/dev/null
+		;;
+	antigravity)
+		"$LLM_BIN" --mode plan --disable-slash-commands -p "$prompt" >"$output_file" 2>/dev/null
 		;;
 	gemini)
 		"$LLM_BIN" -p "$prompt" >"$output_file" 2>/dev/null
@@ -221,8 +225,8 @@ read_redacted_settings_snapshot() {
 		fi
 		return 1
 		;;
-	gemini)
-		if settings_path=$(agent_smith_first_existing_tool_config gemini); then
+	gemini | antigravity)
+		if settings_path=$(agent_smith_first_existing_tool_config "$tool"); then
 			redact_settings_json "$settings_path"
 			return $?
 		fi
@@ -300,6 +304,9 @@ EOF
 - Pi currently emits session lifecycle, vague prompt, context compression, and Bash/Edit/Write telemetry through the repo-local extension.
 - Permission prompts, explicit session-error events, and subagent signals are not surfaced by the current Pi integration.
 EOF
+		;;
+	antigravity)
+		printf '%s\n' 'Antigravity records session starts and stops, selected tool attempts and failures without command text or tool output.'
 		;;
 	grok)
 		cat <<'EOF'
@@ -942,7 +949,7 @@ Use these mappings when suggesting changes:
 - Do not suggest Claude-specific or Codex-specific settings when the filtered tool is opencode
 EOF
 	)
-elif [ "$TOOL_FILTER" = "gemini" ] || [ "$TOOL_FILTER" = "pi" ]; then
+elif [ "$TOOL_FILTER" = "antigravity" ] || [ "$TOOL_FILTER" = "gemini" ] || [ "$TOOL_FILTER" = "pi" ]; then
 	CONFIG_SECTION_TITLE="${LLM_LABEL} Configuration"
 	CONFIG_LOCATIONS="$(agent_smith_tool_config_candidates "$TOOL_FILTER")"
 	CONFIG_FILE_MAPPING="Use the $LLM_LABEL settings schema for configuration changes. Review repository instructions for prompt and workflow changes. Only suggest settings supported by $LLM_LABEL."

@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { type SupportedAgentTool, findBinary } from "./agent-hosts";
+import { type SupportedAgentTool, findBinary, toolBinary } from "./agent-hosts";
 
 export interface AgentRunInput {
   tool: SupportedAgentTool;
@@ -24,7 +24,7 @@ export function agentCommand(
   env: NodeJS.ProcessEnv,
   phase: AgentRunInput["phase"] = "analysis",
 ): string[] {
-  const name = env.AGENT_CLI || tool;
+  const name = env.AGENT_CLI || toolBinary(tool);
   const binary = name.includes("/") ? resolve(name) : findBinary(name, env);
   if (!binary) throw new Error(`${name} CLI not found in PATH`);
 
@@ -33,6 +33,8 @@ export function agentCommand(
     case "claude":
     case "grok":
       return [binary, "--permission-mode", apply ? "acceptEdits" : "plan", "-p", prompt];
+    case "antigravity":
+      return [binary, "--mode", apply ? "accept-edits" : "plan", "--disable-slash-commands", "-p", prompt];
     case "gemini":
       return [binary, "--approval-mode", apply ? "auto_edit" : "plan", "-p", prompt];
     case "codex":

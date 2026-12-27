@@ -13,6 +13,7 @@ import {
   validateToolName,
   improvementRoot,
   findBinary,
+  toolBinary,
   SUPPORTED_AGENT_TOOLS,
 } from "./lib/agent-hosts";
 import { installCodexPlugin } from "./lib/codex-install";
@@ -448,7 +449,7 @@ async function handleImprovement(
   const errors = [];
   let blocked = false;
   for (const host of SUPPORTED_AGENT_TOOLS) {
-    if (blocked || (!runtime.runAgent && !env.AGENT_CLI && !findBinary(host, env))) {
+    if (blocked || (!runtime.runAgent && !env.AGENT_CLI && !findBinary(toolBinary(host), env))) {
       skipped.push(host);
       if (!json) io.stdout(`${host} skipped (${blocked ? "previous loop blocked" : "CLI not installed"})\n`);
       continue;

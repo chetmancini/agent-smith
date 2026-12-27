@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 
-export type AgentTool = "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok" | "unknown";
+export type AgentTool = "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok" | "antigravity" | "unknown";
 
 export interface AgentSmithEvent {
   ts: string;

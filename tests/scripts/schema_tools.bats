@@ -79,6 +79,9 @@ done
 	  https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json)
     printf '%s\n' '{"tool":"gemini"}' > "$output"
     ;;
+  https://antigravity.google/schemas/v1/settings.json)
+    printf '%s\n' '{"tool":"antigravity"}' > "$output"
+    ;;
   https://developers.openai.com/codex/config-schema.json)
     printf '%s\n' '{"tool":"codex"}' > "$output"
     ;;
@@ -99,6 +102,7 @@ EOF
 
 	[ "$status" -eq 0 ]
 	[ -f "$home_dir/.config/agent-smith/schemas/claude-code-settings.schema.json" ]
+	[ -f "$home_dir/.config/agent-smith/schemas/antigravity-cli-settings.schema.json" ]
 	[ -f "$home_dir/.config/agent-smith/schemas/gemini-cli-settings.schema.json" ]
 	[ -f "$home_dir/.config/agent-smith/schemas/codex-config.schema.json" ]
 	[ -f "$home_dir/.config/agent-smith/schemas/opencode-config.schema.json" ]

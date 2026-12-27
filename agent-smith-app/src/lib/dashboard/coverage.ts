@@ -54,6 +54,11 @@ const integrations: Record<SupportedAgentTool, Integration> = {
     subagent_start: true,
     usage: transcript,
   },
+  antigravity: {
+    session_start: true,
+    tool_attempt: "Shell, edit, write and subagent calls",
+    tool_failure: "Runtime errors and nonzero shell exit codes, without commands or output",
+  },
   gemini: {
     ...common,
     tool_attempt: "Shell, write and replace",

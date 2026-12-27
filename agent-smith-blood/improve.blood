@@ -5,11 +5,12 @@ priv fn auto_run(opts: AutoOptions, prompt: str, apply: bool) -> str
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
     let tool = opts.tool
     if !host_tools().contains(tool) { fail Error { message: "Unsupported tool: $tool" } }
-    let program = host_env("AGENT_CLI", tool)
+    let program = host_env("AGENT_CLI", host_binary(tool))
     let cmd = std.sys.command(program)
     cmd.cwd = opts.root.clone()
     cmd.args = match tool {
         "codex" => ["exec", "-C", opts.root.clone(), "--sandbox", if apply { "workspace-write" } else { "read-only" }, prompt.clone()],
+        "antigravity" => ["--mode", if apply { "accept-edits" } else { "plan" }, "--disable-slash-commands", "-p", prompt.clone()],
         "gemini" => ["--approval-mode", if apply { "auto_edit" } else { "plan" }, "-p", prompt.clone()],
         "opencode" => if apply { ["run", prompt.clone()] } else { ["run", "--agent", "plan", prompt.clone()] },
         "pi" => if apply { ["-p", prompt.clone()] } else { ["--tools", "read,grep,find,ls", "-p", prompt.clone()] },

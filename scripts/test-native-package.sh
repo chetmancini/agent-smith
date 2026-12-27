@@ -46,7 +46,10 @@ for manifest in .claude-plugin/plugin.json .codex-plugin/plugin.json gemini-exte
 done
 test ! -e "$tmp/home/.codex/config.toml"
 test ! -e "$tmp/home/.pi/agent/settings.json"
-smith doctor --json | jq -e --arg root "$assets" '.repoRoot == $root and (.hosts | length) == 6' >/dev/null
+smith doctor --json | jq -e --arg root "$assets" '.repoRoot == $root and (.hosts | length) == 7' >/dev/null
+test ! -e "$tmp/home/.gemini/config/hooks.json"
+smith install --tool antigravity --json | jq -e '.changed.hooks' >/dev/null
+smith install-antigravity --json | jq -e '.changed.hooks == false' >/dev/null
 for tool in pi grok; do
 	smith refresh-schemas --tool "$tool" --json >/dev/null
 done

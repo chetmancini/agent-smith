@@ -19,12 +19,12 @@ priv fn usage() -> str {
         loop also accepts [--iterations N] [--include-unsafe]
       review [list [--all] | show ID | dismiss ID | approve ID | reopen ID | recover ID --inspected]
              [--tool HOST] [--repo-root PATH] [--format text|json]
-      install [--tool codex|pi|grok] [--json]
+      install [--tool codex|pi|grok|antigravity] [--json]
       doctor [--repo-root PATH] [--json]
       refresh-schemas [--tool HOST] [--json]
       validate-agent-config | validate-schemas [--tool HOST] [--refresh] [--json]
       upgrade-settings | update-settings [--tool HOST] [--refresh|--no-refresh] [--format text|json]
-      install-codex | install-pi | install-grok [--repo-root PATH] [--json]
+      install-codex | install-pi | install-grok | install-antigravity [--repo-root PATH] [--json]
 
     Default storage is ~/.config/agent-smith. METRICS_DIR overrides it.
     """

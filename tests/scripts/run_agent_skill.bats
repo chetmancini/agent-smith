@@ -137,3 +137,12 @@ EOF
 	[[ "$output" == --plugin-dir\ "$PROJECT_ROOT"\ -p* ]]
 	[[ "$output" == *"validate the current claude configuration files only"* ]]
 }
+
+@test "Antigravity uses agy in plan mode" {
+	local fakebin="$TEST_TMPDIR/fakebin"
+	create_fake_agent "$fakebin" agy
+	run env PATH="$fakebin:$PATH" bash "$PROJECT_ROOT/scripts/run-agent-skill.sh" analyze-config --tool antigravity
+	[ "$status" -eq 0 ]
+	[[ "$output" == "--mode plan --disable-slash-commands -p "* ]]
+	[[ "$output" == *"--tool antigravity"* ]]
+}

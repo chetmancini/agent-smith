@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli";
-import { modelsDevSchemaCachePath, schemaCachePath, SUPPORTED_AGENT_TOOLS } from "../src/lib/agent-hosts";
+import { modelsDevSchemaCachePath, schemaCachePath, SUPPORTED_AGENT_TOOLS, toolBinary } from "../src/lib/agent-hosts";
 import { createEvent } from "../src/lib/events";
 import type { ImprovementLoopReport } from "../src/lib/loop";
 import { resolvePaths } from "../src/lib/paths";
@@ -47,11 +47,16 @@ describe("improvement commands", () => {
     for (const tool of SUPPORTED_AGENT_TOOLS) {
       if (tool !== "pi" && tool !== "grok") writeFileSync(schemaCachePath(tool, env), '{"properties":{}}');
       writeFileSync(
-        join(root, "bin", tool),
+        join(root, "bin", toolBinary(tool)),
         `#!/bin/bash
 set -eu
 [[ "$AGENT_METRICS_ENABLED" == 0 && "$AUTO_ANALYZE_ENABLED" == 0 && "$AGENT_SMITH_TOOL" == "${tool}" ]]
 prompt="\${!#}"
+if [[ "$AGENT_SMITH_TOOL" == antigravity ]]; then
+  mode=plan
+  if [[ "$prompt" == *"applying one"* ]]; then mode=accept-edits; fi
+  [[ "$1 $2 $3 $4" == "--mode $mode --disable-slash-commands -p" ]]
+fi
 echo '{"progress":"running"}'
 case "$prompt" in
   *"reasoning engine"*)

@@ -8,7 +8,7 @@
 
 Agent configuration is hard, fragile, and always changing. Agent Smith outsources that tuning work to your agent: it gathers empirical data from watching real sessions and recommends concrete changes to prompts, settings, and workflow.
 
-Get a feedback loop based on how Claude Code, Codex, Gemini CLI, OpenCode, Pi, or Grok actually behave on your real work instead of guessing what might help.
+Get a feedback loop based on how Claude Code, Codex, Gemini CLI, OpenCode, Pi, Grok, or Antigravity CLI actually behave on your real work instead of guessing what might help.
 
 Agent Smith:
 
@@ -37,7 +37,7 @@ agent-smith --runtime
 agent-smith install
 ```
 
-`agent-smith install` prepares the bundled integrations and prints the steps for all six hosts. It leaves your host settings alone. Choose a host to connect, for example `agent-smith install --tool pi`. Codex and Grok also accept `--tool`. For Claude Code, Gemini CLI and OpenCode, follow the printed instructions. Restart the host and run `agent-smith doctor` to check its registration.
+`agent-smith install` prepares the bundled integrations and prints the steps for all seven hosts. It leaves your host settings alone. Choose a host to connect, for example `agent-smith install --tool pi`. Codex, Grok and Antigravity also accept `--tool`. For Claude Code, Gemini CLI and OpenCode, follow the printed instructions. Restart the host and run `agent-smith doctor` to check its registration.
 
 Keep the executable in place. After an upgrade, rerun `agent-smith install` and reconnect the hosts you use to the new [versioned integration directory](agent-smith-blood/README.md#standalone-integrations). Your telemetry stays in `~/.config/agent-smith` or `METRICS_DIR`.
 
@@ -80,7 +80,7 @@ make loop TOOL=codex SESSIONS=25 APP_ARGS='--repo-root /path/to/site --project s
 - `report` summarizes local telemetry without calling a model.
 - `improve` asks the selected CLI to review telemetry and schema checks. It requests recommendations only.
 - `loop` analyzes, applies one eligible recommendation, and evaluates the result. It runs up to three iterations per host. Use `make improve` or its alias `make agent-loop` for a review without edits.
-- Set `TOOL` to `claude`, `gemini`, `codex`, `opencode`, `pi`, or `grok`. For `improve` and `loop`, `TOOL=all` runs installed CLIs sequentially with separate evidence and history. Each CLI may incur usage charges. Empty histories skip model calls.
+- Set `TOOL` to `claude`, `gemini`, `codex`, `opencode`, `pi`, `grok`, or `antigravity`. For `improve` and `loop`, `TOOL=all` runs installed CLIs sequentially with separate evidence and history. Each CLI may incur usage charges. Empty histories skip model calls.
 
 The target directory defaults to the working directory. Use `--repo-root PATH` to choose where agents inspect local config and make edits. The independent `--project NAME` filter selects telemetry by directory basename. Without it, evidence covers the host's most recent 50 sessions across projects. `SESSIONS` changes this window and `--limit` controls the number of examples.
 
@@ -131,6 +131,20 @@ Then:
 5. Review the plugin hooks using `/hooks`, then run `make app-doctor`.
 
 The installer enables `features.hooks = true`, links the plugin into `~/.codex/plugins/agent-smith`, and configures the personal marketplace entry. The plugin and checkout share [`.codex/hooks.json`](.codex/hooks.json). When working in this checkout, enable only one copy to avoid duplicate events. [Codex requires review](https://developers.openai.com/codex/hooks) when a hook or bundled script changes.
+
+### Antigravity CLI
+
+Use `agent-smith install --tool antigravity` with the standalone binary. From a checkout, run `make antigravity-install` to build and register the native executable. Start a new `agy` session, then check the registration and activity.
+
+```bash
+agent-smith doctor
+agent-smith report --tool antigravity
+agent-smith dashboard --tool antigravity
+```
+
+The installer manages the `agent-smith` entry in [Antigravity’s user hooks](https://antigravity.google/docs/hooks/?tab=cli) at `~/.gemini/config/hooks.json`. It preserves other integrations. Remove that entry to disconnect. The hooks record conversation starts, turn stops, selected tool attempts, runtime errors and nonzero shell exits. Shell failures count as tool failures. Prompts, commands, tool output and transcripts stay out of these events.
+
+Agent Smith detects `agy` separately from Gemini CLI and validates `~/.gemini/antigravity-cli/settings.json` against [Google’s settings schema](https://antigravity.google/schemas/v1/settings.json). Analysis and evaluation use plan mode. The apply phase of `loop` uses accept-edits mode.
 
 ### Gemini CLI
 
@@ -219,32 +233,32 @@ The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for
 
 ### Workflow Surface
 
-| Surface | Claude Code | Gemini CLI | Codex | OpenCode | Pi | Grok |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Install path in this repo | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `agent-smith doctor` coverage | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Slash commands | ✓ |  | ✓ | ✓ | ✓ | (skills) |
-| Shared shell commands | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Surface | Claude Code | Gemini CLI | Codex | OpenCode | Pi | Grok | Antigravity CLI |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Install path in this repo | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `agent-smith doctor` coverage | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Slash commands | ✓ |  | ✓ | ✓ | ✓ | (skills) |  |
+| Shared shell commands | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ### Telemetry Surface
 
-| Feature | Claude Code | Gemini CLI | Codex | OpenCode | Pi | Grok |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Session lifecycle | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Bash failure tracking | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Vague prompt guidance | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ | (stub) |
-| Tool attempts | Selected | Selected |  |  | Selected | Selected |
-| Tool failures | ✓ | Shell | Bash | ✓ | Bash, edit, write | ✓ |
-| Permission requests | ✓ | ✓ |  |  |  |  |
-| Permission denials |  |  |  | ✓ |  |  |
-| Permission grants |  |  |  | ✓ |  |  |
-| Session errors |  |  |  | ✓ |  |  |
-| File-edited telemetry |  |  |  | ✓ |  |  |
-| Context compression |  | ✓ | ✓ | ✓ | ✓ | ✓ (PreCompact) |
-| Edit-triggered test-loop detection | ✓ | ✓ |  | ✓ | ✓ | ✓ |
-| Subagent lifecycle | ✓ |  | ✓ |  |  | ✓ |
+| Feature | Claude Code | Gemini CLI | Codex | OpenCode | Pi | Grok | Antigravity CLI |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Session lifecycle | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Bash failure tracking | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | Tool failures |
+| Vague prompt guidance | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |  |
+| Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ | (stub) | ✓ |
+| Tool attempts | Selected | Selected |  |  | Selected | Selected | Selected |
+| Tool failures | ✓ | Shell | Bash | ✓ | Bash, edit, write | ✓ | Runtime and shell |
+| Permission requests | ✓ | ✓ |  |  |  |  |  |
+| Permission denials |  |  |  | ✓ |  |  |  |
+| Permission grants |  |  |  | ✓ |  |  |  |
+| Session errors |  |  |  | ✓ |  |  |  |
+| File-edited telemetry |  |  |  | ✓ |  |  |  |
+| Context compression |  | ✓ | ✓ | ✓ | ✓ | ✓ (PreCompact) |  |
+| Edit-triggered test-loop detection | ✓ | ✓ |  | ✓ | ✓ | ✓ |  |
+| Subagent lifecycle | ✓ |  | ✓ |  |  | ✓ |  |
 
 Blank cells indicate events that the shipped integration does not register. Selected tools vary by host. See the [dashboard coverage guide](agent-smith-app/README.md#telemetry-coverage) for the limits and the meaning of each symbol.
 
@@ -382,6 +396,7 @@ Session start stores the transcript path. Stop hooks snapshot token usage and es
 | `agent-smith-app/` | TypeScript fallback, npm CLI and shared offline dashboard assets |
 | `.claude-plugin/` | Claude Code manifest |
 | `.codex-plugin/` | Codex manifest |
+| `antigravity/` | Antigravity CLI native hook template |
 | `gemini-extension/` | Gemini CLI extension |
 | `opencode-plugin/` | Native OpenCode plugin |
 | `.pi/extensions/agent-smith/` | Pi extension entrypoint packaged from this repo |
@@ -475,7 +490,7 @@ make pre-push
 make install-git-hooks
 ```
 
-The Makefile keeps a single parameterized interface: use `TOOL=claude|gemini|codex|opencode|pi|grok` for the agent-backed `agent-*`, `refresh-schemas`, and `validate-agent-config` targets.
+The Makefile keeps a single parameterized interface: use `TOOL=claude|gemini|codex|opencode|pi|grok|antigravity` for the agent-backed `agent-*`, `refresh-schemas`, and `validate-agent-config` targets.
 
 ## License
 

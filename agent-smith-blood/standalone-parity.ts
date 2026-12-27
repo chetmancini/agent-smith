@@ -70,13 +70,17 @@ try {
   assert.equal(existsSync(join(home, ".codex/config.toml")), false);
   assert.equal(existsSync(join(home, ".pi/agent/settings.json")), false);
 
-  for (const tool of ["codex", "pi", "grok", "claude", "gemini", "opencode"]) {
+  const registry = join(home, ".gemini/config/hooks.json");
+  assert.equal(existsSync(registry), false);
+  const other = { PreInvocation: [{ type: "command", command: "preserve-me" }] };
+  write(registry, JSON.stringify({ other, "agent-smith": { Stop: [] } }));
+  for (const tool of ["codex", "pi", "grok", "claude", "gemini", "opencode", "agy"]) {
     const script = tool === "grok" ? 'printf "%s\\n" "$@" > "$HOME/grok.args"' : "exit 99";
     const stub = join(bin, tool);
     write(stub, `#!/bin/sh\n${script}\n`);
     chmodSync(stub, 0o700);
   }
-  for (const tool of ["codex", "pi", "grok"]) {
+  for (const tool of ["codex", "pi", "grok", "antigravity"]) {
     assert.equal(run(`install-${tool}`).paths.repoRoot, root);
     if (tool !== "grok") {
       const { changed } = run("install", "--tool", tool);
@@ -138,6 +142,99 @@ try {
   ]) {
     assert.doesNotMatch(readFileSync(join(root, path), "utf8"), /scripts\/|__SMITH_NATIVE_/);
   }
+
+  const config = JSON.parse(readFileSync(registry, "utf8"));
+  assert.deepEqual(config.other, other);
+  const hooks = config["agent-smith"];
+  assert.deepEqual(hooks.PreToolUse[0].matcher, ".*");
+  const metrics = join(home, "antigravity metrics");
+  const call = { name: "run_command", id: "call", args: { CommandLine: "private-command" } };
+  function fire(event: string, extra = {}, enabled = "1") {
+    const handler = hooks[event][0];
+    const command = handler.hooks?.[0].command ?? handler.command;
+    const payload = {
+      conversationId: "conversation",
+      workspacePaths: [cwd],
+      lastUserInput: "private-prompt",
+      transcriptPath: "private-transcript",
+      toolCall: call,
+      ...extra,
+    };
+    const result = Bun.spawnSync(["/bin/sh", "-c", command], {
+      env: { ...env, METRICS_DIR: metrics, AGENT_METRICS_ENABLED: enabled },
+      cwd,
+      stdin: Buffer.from(JSON.stringify(payload)),
+    });
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.deepEqual(JSON.parse(result.stdout.toString()), {});
+  }
+  fire("SessionStart", {}, "0");
+  fire("SessionStart", { conversationId: "" });
+  assert.equal(existsSync(metrics), false);
+  fire("SessionStart");
+  fire("PreToolUse");
+  fire("PostToolUse", { result: "Command exited with code 0.\nCommand exited with code 42." });
+  fire("PostToolUse", { result: "Command exited with code 7.\nprivate-output" });
+  fire("PreToolUse", { toolCall: { name: "read_file" } });
+  fire("PostToolUse", { toolCall: { name: "edit_file" }, error: "private-error" });
+  fire("Stop", { terminationReason: "NO_TOOL_CALL" });
+  assert.equal(existsSync(join(metrics, ".transcript_paths")), false);
+  const raw = readFileSync(join(metrics, "events.jsonl"), "utf8");
+  assert.doesNotMatch(raw, /private-/);
+  const rows = raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    rows.map((r) => r.event_type),
+    ["session_start", "tool_attempt", "tool_failure", "tool_failure", "session_stop"],
+  );
+  assert.ok(rows.every((r) => r.tool === "antigravity" && r.session_id === rows[0].session_id));
+  assert.equal(rows[0].metadata.cwd, cwd);
+  assert.equal(rows[1].metadata.tool_name, "Bash");
+  assert.equal(rows[2].metadata.exit_code, 7);
+  assert.equal(rows[2].metadata.tool_use_id, "call");
+  assert.equal(rows[3].metadata.tool_name, "Edit");
+  assert.equal(rows[4].metadata.stop_reason, "NO_TOOL_CALL");
+
+  // Discover the executable by its CLI name and keep the reporting host distinct.
+  write(join(home, ".config/agent-smith/schemas/antigravity-cli-settings.schema.json"), '{"properties":{}}');
+  write(
+    join(bin, "agy"),
+    `#!/bin/sh
+[ "$1 $2 $3 $4" = "--mode plan --disable-slash-commands -p" ] || exit 91
+[ "$AGENT_SMITH_TOOL" = antigravity ] && [ "$AGENT_METRICS_ENABLED" = 0 ] || exit 92
+echo '{"summary":"agy analysis","recommendations":[]}'
+`,
+  );
+  const analysisRun = Bun.spawnSync([cli, "improve", "--tool", "all", "--format", "json"], {
+    env: { ...env, METRICS_DIR: metrics },
+    cwd,
+  });
+  assert.equal(analysisRun.exitCode, 0, analysisRun.stderr.toString());
+  const { reports: allReports } = JSON.parse(analysisRun.stdout.toString());
+  assert.equal(allReports.find((r: { tool: string }) => r.tool === "antigravity").summary, "agy analysis");
+
+  const original = readFileSync(registry, "utf8");
+  write(registry, JSON.stringify({ other, "agent-smith": { ...hooks, Stop: [] } }));
+  const stale = Bun.spawnSync([cli, "doctor", "--json"], { env, cwd });
+  assert.equal(stale.exitCode, 1);
+  assert.equal(
+    JSON.parse(stale.stdout.toString()).hosts.find((h: { host: string }) => h.host === "antigravity").status,
+    "fail",
+  );
+  assert.equal(run("install-antigravity").changed.hooks, true);
+  assert.equal(readFileSync(registry, "utf8"), original);
+  for (const malformed of ["{", "[]"]) {
+    write(registry, malformed);
+    assert.equal(Bun.spawnSync([cli, "install-antigravity"], { env, cwd }).exitCode, 1);
+    assert.equal(readFileSync(registry, "utf8"), malformed);
+  }
+  rmSync(registry);
+  symlinkSync(join(home, ".claude/settings.json"), registry);
+  assert.equal(Bun.spawnSync([cli, "install-antigravity"], { env, cwd }).exitCode, 1);
+  rmSync(registry);
+  write(registry, original);
 
   // No bash, nohup, checkout, or real agent is available to the standalone CLI.
   write(join(temp, "scripts/run-agent-skill.sh"), "exit 99\n");
@@ -201,7 +298,7 @@ printf 'mock analysis\\n'
   const failure = Bun.spawnSync([cli, "install"], { env, cwd });
   assert.notEqual(failure.exitCode, 0);
   assert.equal(existsSync(join(cwd, "analyze-config/SKILL.md")), false);
-  console.log("✓ Standalone setup, six hosts, direct hooks, mock agent analysis and symlink refusal passed");
+  console.log("✓ Standalone setup, seven hosts, direct hooks, mock agent analysis and symlink refusal passed");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

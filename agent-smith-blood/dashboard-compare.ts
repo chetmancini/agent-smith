@@ -52,7 +52,7 @@ function fixture() {
     "permission_auto_denied",
     "session_stop",
   ];
-  for (const tool of ["claude", "codex", "custom", "opencode", "pi", "grok", "gemini"]) {
+  for (const tool of ["claude", "codex", "custom", "opencode", "pi", "grok", "gemini", "antigravity"]) {
     for (let i = 0; i < 4; i++) {
       for (const [hour, event_type] of events.entries()) {
         if (i === 3 && hour > 0) break;

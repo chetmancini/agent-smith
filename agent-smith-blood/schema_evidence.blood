@@ -72,14 +72,14 @@ test "agent evidence redacts sensitive keys nested inside arrays" {
     assert host_redacted(val) == r#"{"profiles":[{"api_key":"[REDACTED]","private:key":"[REDACTED]","x":true}]}"#
 }
 
-test "all six hosts keep settings opt-in and exclude diagnostic text and private values" {
+test "all hosts keep settings opt-in and exclude diagnostic text and private values" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Env.Test.set("HOME", "/home")
         std.sys.Env.Test.set("PATH", "/bin")
         std.sys.Fs.make_dir_all("/home/.config/agent-smith/schemas")?
         std.sys.write_text("/home/.config/agent-smith/schemas/models-dev-model.schema.json", "{}")?
         let configs: Vec<str> = [".claude/settings.json", ".gemini/settings.json", ".codex/config.toml",
-            ".config/opencode/opencode.json", ".pi/agent/settings.json", ".grok/config.toml"]
+            ".config/opencode/opencode.json", ".pi/agent/settings.json", ".grok/config.toml", ".gemini/antigravity-cli/settings.json"]
         let tools = host_tools()
         for i in 0..tools.len() {
             let tool = tools[i]

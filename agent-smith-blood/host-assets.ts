@@ -52,6 +52,7 @@ export async function hostAssets(version: string, literal: (text: string) => str
     ".codex/hooks.json",
     ".grok/hooks/hooks.json",
     ".pi/extensions/agent-smith/index.ts",
+    "antigravity/hooks.json",
     "assets/agent-smith.svg",
     "hooks/hooks.json",
     "gemini-extension/gemini-extension.json",

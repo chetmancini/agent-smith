@@ -308,7 +308,7 @@ pub fn automation(args: Vec<str>, dir: str) -> u8
     let errors: Vec<AutoFailure> = []
     let blocked = false
     for tool in host_tools() {
-        if blocked || (host_env("AGENT_CLI", "").is_empty() && std.sys.which(tool, .AllowScripts).is_none()) {
+        if blocked || (host_env("AGENT_CLI", "").is_empty() && std.sys.which(host_binary(tool), .AllowScripts).is_none()) {
             skipped.push(tool.clone())
             if !o.json { std.sys.Stdio.write_out("$tool skipped\n")? }
             continue

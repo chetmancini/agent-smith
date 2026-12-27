@@ -17,7 +17,12 @@ export interface SchemaMetadata {
 
 type FetchLike = (input: string) => Promise<Response>;
 
-export const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi", "grok"] as const;
+export const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi", "grok", "antigravity"] as const;
+
+export function toolBinary(tool: SupportedAgentTool): string {
+  return tool === "antigravity" ? "agy" : tool;
+}
+
 const PI_BUNDLED_SCHEMA_SOURCE = "bundled://schemas/pi-settings.schema.json";
 
 export function findAgentSmithRepoRoot(startDir: string): string | null {
@@ -105,6 +110,8 @@ export function toolConfigCandidates(
         join(cwd, ".claude", "settings.json"),
         join(cwd, ".claude", "settings.local.json"),
       ];
+    case "antigravity":
+      return [join(home, ".gemini", "antigravity-cli", "settings.json")];
     case "gemini":
       return [join(geminiHomeDir(env), "settings.json"), join(cwd, ".gemini", "settings.json")];
     case "codex":
@@ -159,13 +166,13 @@ export function detectTool(
     return configuredTools[0];
   }
 
-  const cliTools = SUPPORTED_AGENT_TOOLS.filter((tool) => findBinary(tool, env) !== null);
+  const cliTools = SUPPORTED_AGENT_TOOLS.filter((tool) => findBinary(toolBinary(tool), env) !== null);
   if (cliTools.length === 1) {
     return cliTools[0];
   }
 
   throw new Error(
-    "unable to infer which agent to inspect. Set AGENT_SMITH_TOOL=claude, AGENT_SMITH_TOOL=gemini, AGENT_SMITH_TOOL=codex, AGENT_SMITH_TOOL=opencode, AGENT_SMITH_TOOL=pi, or AGENT_SMITH_TOOL=grok.",
+    "unable to infer which agent to inspect. Set AGENT_SMITH_TOOL=claude, AGENT_SMITH_TOOL=gemini, AGENT_SMITH_TOOL=codex, AGENT_SMITH_TOOL=opencode, AGENT_SMITH_TOOL=pi, AGENT_SMITH_TOOL=grok, or AGENT_SMITH_TOOL=antigravity.",
   );
 }
 
@@ -173,6 +180,8 @@ export function schemaUrl(tool: SupportedAgentTool): string {
   switch (tool) {
     case "claude":
       return "https://json.schemastore.org/claude-code-settings.json";
+    case "antigravity":
+      return "https://antigravity.google/schemas/v1/settings.json";
     case "gemini":
       return "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json";
     case "codex":
@@ -192,6 +201,8 @@ export function toolLabel(tool: SupportedAgentTool): string {
   switch (tool) {
     case "claude":
       return "Claude Code";
+    case "antigravity":
+      return "Antigravity CLI";
     case "gemini":
       return "Gemini CLI";
     case "codex":
@@ -210,6 +221,8 @@ export function schemaCachePath(tool: SupportedAgentTool, env: NodeJS.ProcessEnv
   switch (tool) {
     case "claude":
       return join(base, "claude-code-settings.schema.json");
+    case "antigravity":
+      return join(base, "antigravity-cli-settings.schema.json");
     case "gemini":
       return join(base, "gemini-cli-settings.schema.json");
     case "codex":
@@ -232,6 +245,8 @@ export function schemaMetadataPath(tool: SupportedAgentTool, env: NodeJS.Process
   switch (tool) {
     case "claude":
       return join(base, "claude-code-settings.schema.metadata.json");
+    case "antigravity":
+      return join(base, "antigravity-cli-settings.schema.metadata.json");
     case "gemini":
       return join(base, "gemini-cli-settings.schema.metadata.json");
     case "codex":

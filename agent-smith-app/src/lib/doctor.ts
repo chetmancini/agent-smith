@@ -2,7 +2,9 @@ import { accessSync, existsSync, readFileSync, statSync } from "node:fs";
 import { constants } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
-import { geminiHomeDir, repoRootFromHere } from "./agent-hosts";
+import { isDeepStrictEqual } from "node:util";
+import antigravityHooks from "../../../antigravity/hooks.json";
+import { geminiHomeDir, repoRootFromHere, type SupportedAgentTool, toolBinary } from "./agent-hosts";
 import { codexPluginInstalledInCache, personalMarketplaceHasAgentSmith } from "./codex-install";
 import { inspectPiInstall } from "./pi-install";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
@@ -17,7 +19,7 @@ export interface DoctorCheck {
 }
 
 export interface DoctorHostResult {
-  host: "claude" | "gemini" | "codex" | "opencode" | "pi" | "grok";
+  host: SupportedAgentTool;
   binary: string;
   installed: boolean;
   binaryPath: string | null;
@@ -109,6 +111,15 @@ function expandHome(input: string, env: NodeJS.ProcessEnv): string {
   return input;
 }
 
+function isExecutable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function findBinary(binary: string, env: NodeJS.ProcessEnv): string | null {
   const pathValue = env.PATH ?? "";
   for (const entry of pathValue.split(":")) {
@@ -116,15 +127,7 @@ function findBinary(binary: string, env: NodeJS.ProcessEnv): string | null {
       continue;
     }
     const candidate = join(entry, binary);
-    try {
-      accessSync(candidate, constants.X_OK);
-      const stats = statSync(candidate);
-      if (stats.isFile()) {
-        return candidate;
-      }
-    } catch {
-      // keep scanning
-    }
+    if (isExecutable(candidate)) return candidate;
   }
   return null;
 }
@@ -496,6 +499,40 @@ function detectGemini(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResul
   };
 }
 
+function detectAntigravity(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
+  const host = "antigravity";
+  const binary = toolBinary(host);
+  const binaryPath = findBinary(binary, env);
+  if (!binaryPath) return makeSkipHost(host, binary);
+
+  const path = join(homeDir(env), ".gemini/config/hooks.json");
+  const hooks = readJson(path) as Record<string, unknown> | null;
+  const executable = join(repoRoot, "agent-smith-blood/agent-smith");
+  const quoted = `'${executable.replaceAll("'", "'\\''")}'`;
+  const expected = JSON.parse(
+    JSON.stringify(antigravityHooks).replaceAll("__SMITH_NATIVE_EXECUTABLE__", () =>
+      JSON.stringify(quoted).slice(1, -1),
+    ),
+  );
+  const ok = isExecutable(executable) && isDeepStrictEqual(hooks?.["agent-smith"], expected);
+  const check = makeCheck(
+    "antigravity_hooks",
+    "Antigravity CLI hooks",
+    ok,
+    `Native hooks registered in ${path}`,
+    `Missing or stale native hooks in ${path}. Run \`agent-smith install-antigravity\``,
+  );
+  return {
+    host,
+    binary,
+    installed: true,
+    binaryPath,
+    status: check.status,
+    summary: ok ? "Antigravity CLI hooks are ready" : "Run `agent-smith install-antigravity` to register native hooks",
+    checks: [check],
+  };
+}
+
 function detectGrok(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
   const binary = "grok";
   const binaryPath = findBinary(binary, env);
@@ -686,6 +723,7 @@ export function runDoctor(options?: { repoRoot?: string; env?: NodeJS.ProcessEnv
     detectOpenCode(repoRoot, env),
     detectPi(repoRoot, env),
     detectGrok(repoRoot, env),
+    detectAntigravity(repoRoot, env),
   ];
 
   const activeStatuses = hosts.filter((host) => host.installed).map((host) => host.status);

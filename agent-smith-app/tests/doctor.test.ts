@@ -3,7 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { findAgentSmithRepoRoot } from "../src/lib/agent-hosts";
+import antigravityHooks from "../../antigravity/hooks.json";
+import { findAgentSmithRepoRoot, SUPPORTED_AGENT_TOOLS } from "../src/lib/agent-hosts";
 import { runDoctor } from "../src/lib/doctor";
 import { runCli } from "../src/cli";
 
@@ -115,7 +116,8 @@ describe("doctor", () => {
   test("skips hosts with no installed binaries", () => {
     const report = runDoctor({ repoRoot, env });
     expect(report.overallStatus).toBe("skip");
-    expect(report.hosts.map((host) => host.status)).toEqual(["skip", "skip", "skip", "skip", "skip", "skip"]);
+    expect(report.hosts.map((host) => host.host)).toEqual([...SUPPORTED_AGENT_TOOLS]);
+    expect(report.hosts.every((host) => host.status === "skip")).toBe(true);
   });
 
   test("finds the repo root when invoked from a bundled dist directory", () => {
@@ -125,13 +127,24 @@ describe("doctor", () => {
     expect(findAgentSmithRepoRoot(distDir)).toBe(repoRoot);
   });
 
-  test("passes when Claude, Gemini, Codex, OpenCode, Pi, and Grok are configured", () => {
+  test("passes when all supported hosts are configured", () => {
     writeExecutable(join(binDir, "claude"));
     writeExecutable(join(binDir, "gemini"));
     writeExecutable(join(binDir, "codex"));
     writeExecutable(join(binDir, "opencode"));
     writeExecutable(join(binDir, "pi"));
     writeExecutable(join(binDir, "grok"));
+    writeExecutable(join(binDir, "agy"));
+
+    mkdirSync(join(repoRoot, "agent-smith-blood"), { recursive: true });
+    const executable = join(repoRoot, "agent-smith-blood", "agent-smith");
+    writeExecutable(executable);
+    mkdirSync(join(home, ".gemini/config"), { recursive: true });
+    writeJson(join(home, ".gemini/config/hooks.json"), {
+      "agent-smith": JSON.parse(
+        JSON.stringify(antigravityHooks).replaceAll("__SMITH_NATIVE_EXECUTABLE__", `'${executable}'`),
+      ),
+    });
 
     mkdirSync(join(home, ".claude", "plugins"), { recursive: true });
     writeJson(join(home, ".claude", "plugins", "installed_plugins.json"), {

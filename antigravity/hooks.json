@@ -1,0 +1,40 @@
+{
+  "SessionStart": [
+    {
+      "type": "command",
+      "command": "__SMITH_NATIVE_EXECUTABLE__ hook SessionStart --tool antigravity",
+      "timeout": 6
+    }
+  ],
+  "Stop": [
+    {
+      "type": "command",
+      "command": "__SMITH_NATIVE_EXECUTABLE__ hook Stop --tool antigravity",
+      "timeout": 6
+    }
+  ],
+  "PreToolUse": [
+    {
+      "matcher": ".*",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "__SMITH_NATIVE_EXECUTABLE__ hook PreToolUse --tool antigravity",
+          "timeout": 6
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": ".*",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "__SMITH_NATIVE_EXECUTABLE__ hook PostToolUse --tool antigravity",
+          "timeout": 6
+        }
+      ]
+    }
+  ]
+}

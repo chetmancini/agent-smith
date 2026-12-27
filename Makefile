@@ -21,7 +21,7 @@ DASHBOARD := agent-smith-app/src/lib/dashboard
 NATIVE_SOURCES := $(wildcard agent-smith-blood/*.blood agent-smith-blood/*.c) agent-smith-blood/package.lock
 HOST_ASSETS := .agents/plugins/marketplace.json .codex-plugin/plugin.json .codex/hooks.json .grok/hooks/hooks.json \
 	.pi/extensions/agent-smith/index.ts .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json \
-	gemini-extension/gemini-extension.json gemini-extension/hooks/hooks.json \
+	antigravity/hooks.json gemini-extension/gemini-extension.json gemini-extension/hooks/hooks.json \
 	grok-plugin/plugin.json grok-plugin/hooks/hooks.json assets/agent-smith.svg \
 	opencode-plugin/package.json $(wildcard opencode-plugin/src/*.ts opencode-plugin/src/lib/*.ts) \
 	$(wildcard schemas/*.schema.json commands/*.md skills/*/SKILL.md)
@@ -35,7 +35,7 @@ APP_ARGS ?=
 TOOL_ARG := $(if $(TOOL),--tool $(TOOL),)
 VERSION ?=
 
-.PHONY: blood-build blood-package blood-package-test blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
+.PHONY: blood-build blood-package blood-package-test blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install antigravity-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
 
 help:
 	@$(MAKE) --no-print-directory _help HELP_MODE=full
@@ -83,16 +83,17 @@ _help:
 		print_section "Core Commands"; \
 		print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
 		print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
+		print_row "make antigravity-install" "Register native Agent Smith hooks with Antigravity CLI"; \
 		print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
 		print_row "make build" "Build Blood and the host adapters"; \
 		print_row "make deps" "Install Bun dependencies for the local packages"; \
 		print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
 		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop demo"; \
-		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok"; \
+		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok|antigravity"; \
 		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
-		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
-		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
-		print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+		print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
 		print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
 		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
 		print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
@@ -105,16 +106,17 @@ _help:
 		print_section "Core Commands"; \
 		print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
 		print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
+		print_row "make antigravity-install" "Register native Agent Smith hooks with Antigravity CLI"; \
 		print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
 		print_row "make build" "Build Blood and the host adapters"; \
 		print_row "make deps" "Install Bun dependencies for the local packages"; \
 		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop sandbox demo"; \
 		print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
-		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok"; \
+		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok|antigravity"; \
 		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
-		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
-		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
-		print_row "make agent-analyze TOOL=codex" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, or Grok"; \
+		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+		print_row "make agent-analyze TOOL=codex" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
 		print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
 		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
 		print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
@@ -154,7 +156,7 @@ _help:
 		print_row "make opencode-install" "Install Bun dependencies for the OpenCode plugin"; \
 		print_row "make install-git-hooks" "Install the repo-managed pre-push hook dispatcher"; \
 		print_section "Variables"; \
-		print_var "TOOL" "$(if $(TOOL),$(TOOL),<auto>)" "(claude|gemini|codex|opencode|pi|grok)"; \
+		print_var "TOOL" "$(if $(TOOL),$(TOOL),<auto>)" "(claude|gemini|codex|opencode|pi|grok|antigravity)"; \
 		print_var "SESSIONS" "$(SESSIONS)" "(used by analyze and loop helpers)"; \
 		print_var "HELP_ASCII" "$(HELP_ASCII)" "(set to 0 to hide the full help header image)"; \
 		print_var "AGENT_CLI" "$(if $(AGENT_CLI),$(AGENT_CLI),<tool default>)" "(override the selected agent binary)"; \
@@ -195,7 +197,7 @@ agent-smith-blood/assets.blood: $(EMBEDDED_SOURCES)
 ifneq ($(AGENT_SMITH_RUNTIME),typescript)
 ifeq ($(AGENT_SMITH_BLOOD_BIN),)
 ifneq ($(shell command -v "$(BLOOD)" 2>/dev/null),)
-app-cli app-doctor demo codex-install pi-install grok-install dashboard review improve loop refresh-schemas validate-agent-config: blood-build
+app-cli app-doctor demo codex-install pi-install grok-install antigravity-install dashboard review improve loop refresh-schemas validate-agent-config: blood-build
 endif
 endif
 endif
@@ -339,6 +341,9 @@ codex-install:
 
 pi-install:
 	$(APP_CLI) install-pi
+
+antigravity-install:
+	$(APP_CLI) install-antigravity
 
 grok-install:
 	$(APP_CLI) install-grok

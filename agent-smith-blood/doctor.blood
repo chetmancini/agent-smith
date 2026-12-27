@@ -215,6 +215,8 @@ priv fn doctor_summary(tool: str, ok: bool) -> str {
     match tool {
         "claude" => if ok { "Claude binary found and Agent Smith is installed and enabled" }
             else { "Claude binary found, but Agent Smith is not fully installed or enabled" },
+        "antigravity" => if ok { "Antigravity CLI hooks are ready" }
+            else { "Run `agent-smith install-antigravity` to register native hooks" },
         "gemini" => if ok { "Gemini binary found and Agent Smith extension is linked to this checkout" }
             else { "Gemini binary found, but Agent Smith still needs the Gemini extension linked from this checkout" },
         "codex" => if ok { "Codex binary found and Agent Smith is installed and ready" }
@@ -231,12 +233,14 @@ priv fn doctor_summary(tool: str, ok: bool) -> str {
 priv fn doctor_run(root: str, home: str) -> DoctorResult needs { std.sys.Fs, std.sys.Env } {
     let report = DoctorResult { repoRoot: root.clone() }
     for tool in host_tools() {
-        let binary = std.sys.which(tool, .BinaryOnly)
-        let row = HostDiagnosis { host: tool.clone(), binary: tool.clone(), installed: binary.is_some(),
-            binaryPath: move binary, status: "skip", summary: "$tool is not installed; skipped host-specific validation", checks: [] }
+        let name = host_binary(tool)
+        let binary = std.sys.which(name, .BinaryOnly)
+        let row = HostDiagnosis { host: tool.clone(), binary: name.clone(), installed: binary.is_some(),
+            binaryPath: move binary, status: "skip", summary: "$name is not installed; skipped host-specific validation", checks: [] }
         if row.installed {
             row.checks = match tool {
                 "claude" => doctor_claude(home, root),
+                "antigravity" => doctor_antigravity(home, root),
                 "gemini" => doctor_gemini(home, root),
                 "codex" => doctor_codex(home, root),
                 "opencode" => doctor_opencode(home, root),

@@ -372,6 +372,7 @@ pub fn install_cli(args: Vec<str>) -> u8
     }
     if root.is_empty() { root = host_repo()? }
     match args[0] {
+        "install-antigravity" => install_antigravity(host_home()?, root, json)?,
         "install-grok" => return install_grok(root, json)?,
         "install-codex" => install_codex(host_home()?, root, json)?,
         "install-pi" => install_pi(host_home()?, root, json)?,

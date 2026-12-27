@@ -103,7 +103,7 @@ function exercise(system: "blood" | "typescript") {
   mkdirSync(home);
   mkdirSync(bin);
   assert.equal(compareJson(["doctor", "--json"]).overallStatus, "skip");
-  for (const tool of ["claude", "gemini", "codex", "opencode", "pi"]) stub(tool, "exit 9");
+  for (const tool of ["claude", "gemini", "codex", "opencode", "pi", "agy"]) stub(tool, "exit 9");
   stub(
     "grok",
     'test "$1 $2 $3 $4" = "plugin install $AGENT_SMITH_REPO_ROOT/grok-plugin --trust" || exit 1\necho Installed',
@@ -121,6 +121,8 @@ function exercise(system: "blood" | "typescript") {
     JSON.stringify({ type: "link", source: join(repo, "gemini-extension") }),
   );
   write(join(home, ".config/opencode/opencode.json"), '{"plugin":["agent-smith-opencode"]}');
+  const installed = Bun.spawnSync([executable, "install-antigravity", "--repo-root", repo, "--json"], { env, cwd });
+  assert.equal(installed.exitCode, 0, installed.stderr.toString());
   const pi = join(home, ".pi/agent/settings.json");
   write(pi, '{"theme":"dark","packages":["other",{"source":"unchanged"}]}');
   const codex = join(home, ".codex/config.toml");
@@ -149,19 +151,21 @@ function exercise(system: "blood" | "typescript") {
     },
   };
   write(join(cache, "codex-config.schema.json"), JSON.stringify(schema));
+  write(join(cache, "antigravity-cli-settings.schema.json"), JSON.stringify(schema));
+  write(join(home, ".gemini/antigravity-cli/settings.json"), '{"model":"sample"}');
   write(join(cache, "gemini-cli-settings.schema.json"), JSON.stringify(schema));
   write(join(env.GEMINI_CLI_HOME, "settings.json"), '{"model":"sample"}');
   // Group an unset key shared by two scopes and an issue specific to one.
   write(join(cwd, ".gemini/settings.json"), '{"model":"project","experimental":true}');
   write(join(home, ".grok/config.toml"), 'custom = "allowed"\n');
-  for (const tool of ["codex", "gemini", "grok", "pi"]) {
+  for (const tool of ["codex", "gemini", "grok", "pi", "antigravity"]) {
     compareJson(["validate-agent-config", "--tool", tool, "--json"]);
     outputs.push(run(["validate-schemas", "--tool", tool]));
     compareJson(["update-settings", "--tool", tool, "--no-refresh", "--format", "json"]);
     outputs.push(run(["upgrade-settings", "--tool", tool, "--no-refresh"]));
   }
   stub("ajv", 'test "$1" = "validate" && test -f "$5" && test "$6" = "--spec=draft2020" || exit 1');
-  for (const tool of ["codex", "gemini"]) {
+  for (const tool of ["codex", "gemini", "antigravity"]) {
     const data = compareJson(["validate-schemas", "--tool", tool, "--json"]);
     assert.equal(data.configs[0].schemaCheckStatus, "valid");
   }

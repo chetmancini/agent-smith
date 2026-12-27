@@ -98,7 +98,7 @@ priv fn schema_ajv(cache: HostCache, value: std.json.Value, mut cfg: HostValidat
     defer dir.close_quiet()
     let data = "${dir.path()}/config.json"
     std.sys.write_text(data, std.json.encode(value))?
-    let spec = if cache.tool == "gemini" || cache.tool == "codex" { "draft2020" } else { "draft7" }
+    let spec = if cache.tool == "antigravity" || cache.tool == "gemini" || cache.tool == "codex" { "draft2020" } else { "draft7" }
     let cmd = std.sys.command(ajv)
     cmd.args = ["validate", "-s", cache.schemaPath.clone(), "-d", data, "--spec=$spec"]
     if cache.tool == "opencode" {

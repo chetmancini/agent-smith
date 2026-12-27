@@ -63,6 +63,8 @@ priv fn host_definitions() -> Vec<HostDefinition> {
             remote: "https://opencode.ai/config.json" },
         HostDefinition { tool: "pi", label: "Pi", schema: "pi-settings" },
         HostDefinition { tool: "grok", label: "Grok", schema: "grok-config" },
+        HostDefinition { tool: "antigravity", label: "Antigravity CLI", schema: "antigravity-cli-settings",
+            remote: "https://antigravity.google/schemas/v1/settings.json" },
     ]
 }
 
@@ -79,6 +81,10 @@ pub fn host_tools() -> Vec<str> {
     names
 }
 
+priv fn host_binary(tool: str) -> str {
+    if tool == "antigravity" { "agy" } else { tool.clone() }
+}
+
 pub fn host_label(tool: str) -> str {
     let host = host_definition(tool) catch { Error { .. } => return tool.clone() }
     host.label
@@ -90,6 +96,7 @@ pub fn host_configs(tool: str, root: str) -> Vec<str> needs { std.sys.Env, std.s
     let codex = host_env("CODEX_HOME", "$home/.codex")
     let paths: Vec<str> = match tool {
         "claude" => ["$home/.claude/settings.json", "$home/.claude/settings.local.json", "$root/.claude/settings.json", "$root/.claude/settings.local.json"],
+        "antigravity" => ["$home/.gemini/antigravity-cli/settings.json"],
         "gemini" => ["$gemini/settings.json", "$root/.gemini/settings.json"],
         "codex" => ["$codex/config.toml", "$root/.codex/config.toml"],
         "opencode" => ["$home/.config/opencode/opencode.json", "$root/opencode.json"],
@@ -115,7 +122,7 @@ pub fn detect_tool(explicit: str, root: str) -> str needs { std.sys.Fs, std.sys.
     let installed: Vec<str> = []
     for tool in tools {
         if !host_configs(tool, root)?.is_empty() { configured.push(tool.clone()) }
-        if std.sys.which(tool, .BinaryOnly).is_some() { installed.push(tool.clone()) }
+        if std.sys.which(host_binary(tool), .BinaryOnly).is_some() { installed.push(tool.clone()) }
     }
     if configured.len() == 1 { return configured[0].clone() }
     if installed.len() == 1 { return installed[0].clone() }
@@ -165,7 +172,7 @@ pub fn hosts(args: Vec<str>, _dir: str) -> u8
     fails { std.sys.IoError, Error, std.Malformed, std.json.Bad } {
     match args[0] {
         "doctor" => doctor_cli(args)?,
-        "install-codex" | "install-pi" | "install-grok" => install_cli(args)?,
+        "install-codex" | "install-pi" | "install-grok" | "install-antigravity" => install_cli(args)?,
         "validate-agent-config" | "validate-schemas" | "refresh-schemas" | "update-settings" | "upgrade-settings" => schema_cli(args)?,
         _ => fail Error { message: "Unknown command: ${args[0]}" },
     }

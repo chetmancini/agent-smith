@@ -5,6 +5,7 @@ priv fn analysis_location(tool: str) -> str {
         "codex" => "~/.codex/config.toml",
         "opencode" => "~/.config/opencode/opencode.json",
         "grok" => "~/.grok/config.toml",
+        "antigravity" => "~/.gemini/antigravity-cli/settings.json",
         "gemini" => "~/.gemini/settings.json",
         "pi" => "~/.pi/agent/settings.json",
         _ => "~/.claude/settings.json"
@@ -81,12 +82,13 @@ priv fn analysis_llm(o: AnalysisOptions, scope: str, summary: str, date: str) ->
         counts and affected sessions. Only suggest changes supported by the data.
         """
     if o.automatic { prompt.push("\nThis is an automated analysis run. Produce the report only. Do not suggest interactive actions.") }
-    let cmd = std.sys.command(host_env("AGENT_CLI", o.tool))
+    let cmd = std.sys.command(host_env("AGENT_CLI", host_binary(o.tool)))
     cmd.args = match o.tool {
         // Only the private bundle we just verified is safe to use outside Git.
         "codex" => if checkout.is_none() {
             ["exec", "-C", root.clone(), "--skip-git-repo-check", "--sandbox", "read-only", prompt.clone()]
         } else { ["exec", "-C", root.clone(), prompt.clone()] },
+        "antigravity" => ["--mode", "plan", "--disable-slash-commands", "-p", prompt.clone()],
         "claude" => ["-p", "--output-format", "text", prompt.clone()],
         "opencode" => ["run", prompt.clone()],
         _ => ["-p", prompt.clone()]
@@ -118,7 +120,7 @@ priv fn analysis_dispatch(o: AnalysisOptions)
     let bin = std.sys.Process.self_path()?
     let root = host_checkout()? ?? ""
     let script = "$root/scripts/run-agent-skill.sh"
-    let skill = o.llm && o.tool != "gemini" && root.starts_with("/") && host_exists(script)
+    let skill = o.llm && o.tool != "gemini" && o.tool != "antigravity" && root.starts_with("/") && host_exists(script)
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", r#"trap '' HUP; "$@" </dev/null >/dev/null 2>&1 &"#, "agent-smith"]
     if skill {

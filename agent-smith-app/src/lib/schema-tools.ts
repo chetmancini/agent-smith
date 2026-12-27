@@ -105,6 +105,7 @@ export interface UpgradeSettingsReport {
 function ajvSchemaSpec(tool: SupportedAgentTool): "draft7" | "draft2020" {
   switch (tool) {
     case "codex":
+    case "antigravity":
     case "gemini":
       return "draft2020";
     case "claude":

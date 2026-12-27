@@ -85,6 +85,7 @@ priv fn analysis_notes(tool: str) -> str {
         "opencode" => "API Errors, Tool Success Rates and Subagent sections are not collected for OpenCode. OpenCode-specific session errors, permission grants and file edits are summarized when present.",
         "pi" => "Pi records session lifecycle, vague prompts, context compression and Bash/Edit/Write telemetry. Permission prompts, session errors and subagent signals are unavailable.",
         "grok" => "Grok records native hook events, including subagent activity and compaction.",
+        "antigravity" => "Antigravity records session starts and stops, selected tool attempts and reported failures without command text or tool output.",
         "gemini" => "Gemini CLI reports hook events including subagent activity.",
         _ => "This report may mix agents with different telemetry surfaces. Compare sections with that capability drift in mind."
     }
@@ -301,7 +302,7 @@ priv fn analysis_metrics(db: u64, o: AnalysisOptions) -> str needs { Sql } fails
             ORDER BY a.attempts DESC;
             """)?
     }))
-    out.push(analysis_section("$prefix Subagent Usage", if o.tool == "opencode" || o.tool == "pi" {
+    out.push(analysis_section("$prefix Subagent Usage", if o.tool == "opencode" || o.tool == "pi" || o.tool == "antigravity" {
         "Not collected for ${host_label(o.tool)} with the current Agent Smith integration."
     } else {
         analysis_table(db, """
@@ -315,7 +316,7 @@ priv fn analysis_metrics(db: u64, o: AnalysisOptions) -> str needs { Sql } fails
             ORDER BY spawns DESC;
             """)?
     }))
-    out.push(analysis_section("$prefix Subagent Durations", if o.tool == "opencode" || o.tool == "pi" {
+    out.push(analysis_section("$prefix Subagent Durations", if o.tool == "opencode" || o.tool == "pi" || o.tool == "antigravity" {
         "Not collected for ${host_label(o.tool)} with the current Agent Smith integration."
     } else {
         analysis_table(db, """

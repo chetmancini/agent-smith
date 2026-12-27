@@ -27,7 +27,7 @@ while [ $# -gt 0 ]; do
 		;;
 	-h | --help)
 		cat <<'EOF'
-Usage: validate-agent-config.sh [--tool claude|gemini|codex|opencode|pi|grok] [--refresh]
+Usage: validate-agent-config.sh [--tool claude|gemini|codex|opencode|pi|grok|antigravity] [--refresh]
 
 Validate the active agent's installed config files against the cached schema.
 EOF
@@ -125,7 +125,7 @@ while IFS= read -r config_path; do
 	tmp_json=""
 	parse_mode="json"
 	ajv_spec="draft7"
-	if [ "$TOOL" = "gemini" ] || [ "$TOOL" = "codex" ]; then
+	if [ "$TOOL" = "antigravity" ] || [ "$TOOL" = "gemini" ] || [ "$TOOL" = "codex" ]; then
 		ajv_spec="draft2020"
 	fi
 

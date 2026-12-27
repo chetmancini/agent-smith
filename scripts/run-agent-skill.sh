@@ -15,7 +15,7 @@ AUTO_MODE=0
 
 usage() {
 	cat <<'EOF'
-Usage: scripts/run-agent-skill.sh <analyze-config|validate-schemas|upgrade-settings|loop> [--tool claude|gemini|codex|opencode|pi|grok] [--sessions N] [--include-settings] [--auto]
+Usage: scripts/run-agent-skill.sh <analyze-config|validate-schemas|upgrade-settings|loop> [--tool claude|gemini|codex|opencode|pi|grok|antigravity] [--sessions N] [--include-settings] [--auto]
 EOF
 }
 
@@ -114,6 +114,10 @@ case "${TOOL}" in
 claude)
 	# Claude needs the plugin directory injected explicitly for one-shot runs.
 	AGENT_SMITH_TOOL="${TOOL}" exec "${AGENT_BIN}" --plugin-dir "${PLUGIN_ROOT}" -p "${COMMON_PROMPT}"
+	;;
+antigravity)
+	cd "${PLUGIN_ROOT}"
+	AGENT_SMITH_TOOL="${TOOL}" exec "${AGENT_BIN}" --mode plan --disable-slash-commands -p "${COMMON_PROMPT}"
 	;;
 gemini)
 	# Gemini uses prompt mode for one-shot runs and relies on the repo cwd for project context.

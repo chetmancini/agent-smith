@@ -21,7 +21,7 @@ while [ $# -gt 0 ]; do
 		;;
 	-h | --help)
 		cat <<'EOF'
-Usage: refresh-schemas.sh [--tool claude|gemini|codex|opencode|pi|grok]
+Usage: refresh-schemas.sh [--tool claude|gemini|codex|opencode|pi|grok|antigravity]
 
 Refresh cached JSON schemas for all supported agents by default.
 Use --tool to refresh only one schema.

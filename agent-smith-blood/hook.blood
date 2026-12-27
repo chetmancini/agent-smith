@@ -25,7 +25,7 @@ priv fn hook_name(payload: std.json.Value) -> str {
 }
 
 priv fn hook_kind(input: str, host: str) -> str {
-    if input == "PostToolUse" && host == "codex" { return "tool_failure" }
+    if input == "PostToolUse" && (host == "codex" || host == "antigravity") { return "tool_failure" }
     match input {
         "SessionStart" => "session_start",
         "Stop" => "session_stop",
@@ -178,6 +178,9 @@ priv fn hook_error(value: std.json.Value) -> str {
 
 priv fn hook_failure(mut meta: std.json.ObjectBuilder, payload: std.json.Value, host: str) -> bool {
     let error = hook_error(payload)
+    if host == "antigravity" && host_get(payload, "exit_code").is_number() {
+        meta.push("exit_code", host_get(payload, "exit_code"))
+    }
     if host == "codex" || host == "opencode" || host == "gemini" || host == "pi" {
         let response = hook_object(payload, ["tool_response","toolResponse","output"])
         let details = response.get("metadata") ?? std.json.Value.Null
@@ -391,6 +394,17 @@ priv fn run_hook(args: Vec<str>, dir: str) -> u8
     let kind = hook_kind(args[1], host)
     let setting = std.sys.Env.var("AGENT_METRICS_ENABLED") ?? ""
     let enabled = setting.is_empty() || setting == "1"
+    if host == "antigravity" {
+        // Passive hooks never affect tool permission decisions or model output.
+        if enabled {
+            let data = std.json.Value.parse_bytes(std.sys.Stdio.read_all_bytes(16777216)?)?
+            if antigravity_payload(kind, data) is .Some(payload) {
+                hook_dispatch(dir, host, kind, payload, .None)?
+            }
+        }
+        std.sys.Stdio.write_out("{}\n")?
+        return 0
+    }
     if !enabled && kind != "clarifying_question" && kind != "stop_failure" && kind != "test_result" && kind != "test_target" { return 0 }
     if !hook_filename_ok(host) { fail Error { message: "Invalid host name" } }
     let payload = std.json.Value.parse_bytes(std.sys.Stdio.read_all_bytes(16777216)?)?

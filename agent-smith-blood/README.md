@@ -36,10 +36,11 @@ The comparison reads JSONL only. Existing SQLite history, pending batches and tr
 Put the [release executable](../README.md#install-the-native-cli) in a stable location on your PATH. Run `agent-smith install` to prepare the host files and see the commands for connecting each host. Use `agent-smith install --json` to get the directory as `repoRoot`.
 
 - Run `agent-smith install --tool codex` to set up the personal marketplace, `--tool pi` to update the package list or `--tool grok` to invoke Grok's trusted plugin installer.
+- Run `agent-smith install --tool antigravity` to merge [native hooks](../antigravity/hooks.json) into `~/.gemini/config/hooks.json` for `agy`.
 - For Claude Code, add the local marketplace and install its plugin. Link the Gemini extension or add the local OpenCode plugin path using the instructions printed by `install`.
 - After upgrading, repeat setup for the hosts you use. Each bundle lives under `~/.local/share/agent-smith/<version>-<digest>/` and links to the executable. Keep old directories until their registrations have been replaced. Use `agent-smith doctor` to check the current configuration.
 
-The generated Claude, Codex, Gemini and Grok hook commands call the executable directly. Pi and OpenCode run small adapters in their hosts. The standalone installation can refresh Pi and Grok schemas offline. Other schema sources can require curl, validation can use ajv and agent-backed workflows require the selected host CLI.
+The generated Claude, Codex, Gemini, Antigravity and Grok hook commands call the executable directly. Pi and OpenCode run small adapters in their hosts. The standalone installation can refresh Pi and Grok schemas offline. Other schema sources can require curl, validation can use ajv and agent-backed workflows require the selected host CLI.
 
 Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
 
