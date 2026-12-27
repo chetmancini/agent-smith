@@ -37,6 +37,13 @@ smith install >instructions.txt
 grep -q 'agent-smith install --tool pi' instructions.txt
 assets="$(smith install --json | jq -er .repoRoot)"
 test -x "$assets/agent-smith-blood/agent-smith"
+for manifest in .claude-plugin/plugin.json .codex-plugin/plugin.json gemini-extension/gemini-extension.json \
+	grok-plugin/plugin.json opencode-plugin/package.json package.json; do
+	jq -e --arg version "$version" '.version == $version' "$assets/$manifest" >/dev/null || {
+		echo "Expected version $version in $manifest" >&2
+		exit 1
+	}
+done
 test ! -e "$tmp/home/.codex/config.toml"
 test ! -e "$tmp/home/.pi/agent/settings.json"
 smith doctor --json | jq -e --arg root "$assets" '.repoRoot == $root and (.hosts | length) == 6' >/dev/null

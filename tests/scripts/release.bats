@@ -216,7 +216,22 @@ EOF
 	[ ! -e "${set_version_log}" ]
 }
 
-@test "release runs release tests and stages the Codex marketplace manifest" {
+@test "set-version updates the Grok plugin when the release version changes" {
+	local repo="${TEST_TMPDIR}/repo" manifest
+	mkdir -p "$repo/scripts"
+	cp "$PROJECT_ROOT/scripts/set-version.sh" "$repo/scripts/"
+	for manifest in .claude-plugin/{plugin,marketplace}.json .agents/plugins/marketplace.json \
+		.codex-plugin/plugin.json gemini-extension/gemini-extension.json grok-plugin/plugin.json \
+		agent-smith-app/package.json opencode-plugin/package.json; do
+		mkdir -p "$repo/${manifest%/*}"
+		cp "$PROJECT_ROOT/$manifest" "$repo/$manifest"
+	done
+	run bash "$repo/scripts/set-version.sh" 1.2.3-rc.1
+	[ "$status" -eq 0 ]
+	[ "$(jq -r .version "$repo/grok-plugin/plugin.json")" = "1.2.3-rc.1" ]
+}
+
+@test "release runs release tests and stages the Codex marketplace and Grok plugin manifests" {
 	local repo fakebin
 	repo="${TEST_TMPDIR}/repo"
 	fakebin="${TEST_TMPDIR}/fakebin"
@@ -246,6 +261,7 @@ EOF
 	[[ "$(cat "${make_log}")" == *"release-test"* ]]
 	[[ "$(cat "${make_log}")" != *"pre-push"* ]]
 	[[ "$(cat "${git_log}")" == *".agents/plugins/marketplace.json"* ]]
+	[[ "$(cat "${git_log}")" == *"grok-plugin/plugin.json"* ]]
 	[[ "$(cat "${set_version_log}")" == *"1.2.3"* ]]
 	[[ "$(cat "${gh_log}")" == *"release create v1.2.3 --generate-notes"* ]]
 }

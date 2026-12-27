@@ -86,6 +86,7 @@ git add \
 	.agents/plugins/marketplace.json \
 	.codex-plugin/plugin.json \
 	gemini-extension/gemini-extension.json \
+	grok-plugin/plugin.json \
 	agent-smith-app/package.json \
 	opencode-plugin/package.json
 
