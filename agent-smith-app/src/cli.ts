@@ -1,12 +1,7 @@
 #!/usr/bin/env bun
 
-import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
 import process from "node:process";
-import { pathToFileURL } from "node:url";
 
 import {
   type SupportedAgentTool,
@@ -18,9 +13,8 @@ import {
 } from "./lib/agent-hosts";
 import { installCodexPlugin } from "./lib/codex-install";
 import { collectDashboard } from "./lib/dashboard/data";
-import { renderHtml } from "./lib/dashboard/html";
-import { summarize, type Scope } from "./lib/dashboard/model";
-import { renderTerminal } from "./lib/dashboard/terminal";
+import type { Scope } from "./lib/dashboard/model";
+import { type DashboardFormat, openDashboard, writeDashboard } from "./lib/dashboard/output";
 import { renderFullLoopDemo, runFullLoopDemo } from "./lib/demo";
 import { renderDoctorReport, runDoctor } from "./lib/doctor";
 import { createEvent } from "./lib/events";
@@ -71,7 +65,7 @@ function defaultIo(): CliIO {
   };
 }
 
-const openUsage = "agent-smith open [--tool TOOL] [--project NAME] [--days N] [--include-details]";
+const openUsage = "agent-smith open [--live] [--tool TOOL] [--project NAME] [--days N] [--include-details]";
 
 function usage(theme: TerminalTheme = createTerminalTheme()): string {
   return `${theme.bold(theme.accent("Usage:"))}
@@ -267,32 +261,16 @@ function handleRollup(args: string[], io: CliIO, theme: TerminalTheme): number {
   return 0;
 }
 
-function openDashboard(html: string, io: CliIO): number {
-  const file = resolve(tmpdir(), `agent-smith-${randomUUID()}.html`);
-  writeFileSync(file, html, { mode: 0o600, flag: "wx" });
-  const [launcher, ...args] =
-    process.platform === "win32"
-      ? ["rundll32.exe", "url.dll,FileProtocolHandler", pathToFileURL(file).href]
-      : [process.platform === "darwin" ? "open" : "xdg-open", file];
-  const result = spawnSync(launcher, args, { stdio: "ignore" });
-  if (result.status !== 0) {
-    const reason = result.error?.message ?? result.signal ?? `exit ${result.status}`;
-    io.stderr(`Could not open the dashboard with ${launcher} (${reason}). Open this file in your browser.\n${file}\n`);
-    return 1;
-  }
-  io.stdout(`Opened dashboard: ${file}\n`);
-  return 0;
-}
-
 function handleReport(
   command: "report" | "dashboard" | "open",
   args: string[],
   io: CliIO,
   theme: TerminalTheme,
-): number {
+): number | Promise<number> {
+  let live = false;
   const dashboard = command !== "report";
   const scope: Scope = {};
-  let format: string | undefined;
+  let format: DashboardFormat | undefined;
   let output: string | undefined;
   let details = false;
   let limit = 5;
@@ -303,7 +281,7 @@ function handleReport(
       case "-h":
         if (command !== "open") break;
         io.stdout(
-          `${openUsage}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory.\n`,
+          `${openUsage}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory. Use --live to monitor local events until Ctrl+C.\n`,
         );
         return 0;
       case "--tool":
@@ -312,12 +290,18 @@ function handleReport(
       case "--project":
         scope.project = shiftValue(args, flag);
         continue;
-      case "--format":
-        if (command === "open") break;
-        format = shiftValue(args, flag);
-        if (!["text", "html", "json"].includes(format))
-          throw new CliUsageError(`Unsupported ${command} format: ${format}`);
+      case "--live":
+        if (command !== "open") break;
+        live = true;
         continue;
+      case "--format": {
+        if (command === "open") break;
+        const value = shiftValue(args, flag);
+        if (value !== "text" && value !== "json" && value !== "html")
+          throw new CliUsageError(`Unsupported ${command} format: ${value}`);
+        format = value;
+        continue;
+      }
       case "--limit":
         if (dashboard) break;
         limit = parseInteger(shiftValue(args, flag), flag);
@@ -348,21 +332,8 @@ function handleReport(
   }
 
   const data = collectDashboard(resolvePaths(), scope, details);
-  if (command === "open") return openDashboard(renderHtml(data), io);
-  let content: string;
-  if (format === "html") content = renderHtml(data);
-  else {
-    const model = summarize(data);
-    content =
-      format === "json"
-        ? `${JSON.stringify({ generatedAt: data.generatedAt, scope, ...model }, null, 2)}\n`
-        : renderTerminal(data, model, output ? createTerminalTheme() : theme, output ? 88 : process.stdout.columns);
-  }
-  if (output) {
-    writeFileSync(output, content, { mode: 0o600, flag: "wx" });
-    io.stdout(`Dashboard saved to ${output}\n`);
-  } else io.stdout(content);
-  return 0;
+  if (command === "open") return openDashboard(data, live, io);
+  return writeDashboard(data, format, output, io, theme);
 }
 
 async function handleImprovement(

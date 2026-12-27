@@ -1,11 +1,12 @@
 namespace smith
 
 @derive(Copy, Eq)
-priv enum WatchMode { Json, Events, Sessions, Tui }
+priv enum WatchMode { Json, Events, Sessions, Tui, Monitor }
 
 priv struct WatchOptions {
     tool: str = "",
     project: str = "",
+    since: str = "",
     tail: u64 = 0,
     poll_ms: u64 = 1000,
     mode: WatchMode = .Sessions,
@@ -65,6 +66,7 @@ priv fn watch_pad(s: str, width: u64) -> str {
 priv fn watch_key(e: Event) -> str { "${e.tool.len()}:${e.tool}${e.session_id}" }
 
 priv struct WatchState {
+    monitor: Monitor = Monitor {},
     offset: u64 = 0,
     anchor: Vec<u8> = [],
     projects: Map<str, str> = Map.new(),
@@ -209,6 +211,7 @@ priv fn watch_show(mut state: WatchState, event: Event, mode: WatchMode)
         return
     }
     let project = watch_project(state, event)
+    if mode == .Monitor { monitor_record(mut state.monitor, event, move project); return }
     if project.is_empty() { project = "-" }
     let line = if mode == .Events { watch_event_line(event, project) }
         else { watch_update(mut state, event, project) }
@@ -300,6 +303,8 @@ priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchO
         let tail: Vec<Event> = []
         let oldest: u64 = 0
         cursor = watch_events(fd, size, start, opts.tool) { move event =>
+            // parse_event normalizes UTC timestamps. Apply the date before taking the tail.
+            if !opts.since.is_empty() && std.text.cmp(event.ts, opts.since) == .Less { return }
             if opts.project.is_empty() || watch_project(state, event) == opts.project {
                 if limit == 0 { watch_show(mut state, event, opts.mode)? }
                 else if tail.len() < limit { tail.push(move event) }

@@ -111,6 +111,83 @@ function snapshot(text: string, html: boolean) {
   return value;
 }
 
+async function checkLive(program: Program) {
+  const folder = join(root, `live-${program}`);
+  mkdirSync(folder);
+  const file = join(folder, "events.jsonl");
+  const event = (kind: string, tool = "codex", project = "site", ts = new Date().toISOString()) =>
+    JSON.stringify({
+      ts,
+      tool,
+      session_id: "private-session",
+      event_type: kind,
+      metadata: { cwd: `/private/${project}`, tool_name: "Edit", command: "private command", prompt: "private prompt" },
+    });
+  writeFileSync(
+    file,
+    `${[
+      event("session_start", "claude"),
+      event("session_start", "codex", "other"),
+      event("session_start"),
+      // Old events appended out of order must not evict recent matches from the bounded replay.
+      ...Array(2048).fill(event("session_start", "codex", "site", "2020-01-01T00:00:00Z")),
+    ].join("\n")}\n`,
+  );
+  const child = Bun.spawn(
+    [...programs[program], "open", "--live", "--tool", "codex", "--project", "site", "--days", "2"],
+    {
+      env: { HOME: root, PATH: folder, METRICS_DIR: folder },
+      cwd: root,
+      stdout: "pipe",
+      stderr: "inherit",
+    },
+  );
+  const kill = setTimeout(() => child.kill("SIGKILL"), 15000);
+  try {
+    const reader = child.stdout.getReader();
+    const { value } = await reader.read();
+    const url = new TextDecoder().decode(value).match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+\//)?.[0];
+    assert(url, "missing loopback URL");
+    const request = (path = "", headers: Record<string, string> = {}) =>
+      fetch(url + path, { headers, signal: AbortSignal.timeout(3000) });
+    const page = await request();
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    const html = await page.text();
+    assert(html.includes("Agent monitor") && html.includes("connect-src 'self'") && !html.includes("private-session"));
+    assert.equal((await request("../signals")).status, 404);
+    assert.equal((await request("signals", { Origin: "https://example.org" })).status, 403);
+    const read = async (after: number) => {
+      const res = await request("signals", { "X-Smith-After": String(after) });
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert(!text.includes("private"));
+      return JSON.parse(text);
+    };
+    const initial = await read(0);
+    assert.equal(initial.length, 1);
+    assert.equal(initial[0].agent, "codex");
+    assert.equal(initial[0].project, "site");
+    appendFileSync(file, event("tool_attempt"));
+    await Bun.sleep(650);
+    assert.deepEqual(await read(1), []);
+    appendFileSync(file, `\n${event("session_stop")}\n`);
+    for (let i = 0; i < 30 && (await read(1)).length < 2; i++) await Bun.sleep(100);
+    const changes = await read(1);
+    assert.deepEqual(
+      changes.map((e: { kind: string }) => e.kind),
+      ["tool_attempt", "session_stop"],
+    );
+    assert.equal(changes[0].id, initial[0].id);
+    assert.equal(changes[0].operation, "Edit");
+    assert.deepEqual(await read(3), []);
+  } finally {
+    child.kill("SIGTERM");
+    await child.exited;
+    clearTimeout(kill);
+  }
+  assert.equal(child.exitCode, 0, `${program} failed to shut down cleanly`);
+}
+
 function checkOpen() {
   const launcher = process.platform === "darwin" ? "open" : "xdg-open";
   const temp = join(root, "private & temporary");
@@ -209,6 +286,8 @@ try {
   setup("reference");
   setup("blood");
   checkOpen();
+  await Promise.all([checkLive("blood"), checkLive("reference")]);
+  console.log("✓ live dashboard filters, private fields, incremental updates and shutdown");
   for (const args of [
     ["report"],
     ["report", "--tool", "codex"],

@@ -1,0 +1,134 @@
+namespace smith
+
+// Only this projection crosses the loopback socket. Channel numbers are local
+// to the watch process. Session IDs and arbitrary metadata stay on the host.
+@derive(std.Json)
+priv struct MonitorEvent {
+    seq: u64,
+    id: u64,
+    at: i64,
+    agent: str,
+    project: str,
+    kind: str,
+    operation: str,
+}
+
+priv struct Monitor {
+    ids: Map<str, u64> = Map.new(),
+    sequence: u64 = 0,
+    ring: Vec<MonitorEvent> = [],
+}
+
+priv fn monitor_tool(event: Event) -> str {
+    let name = event_field(event, "tool_name") ?? ""
+    if name.len() > 64 { return "" }
+    // Allow only ASCII operation identifiers, including underscore, dash and dot.
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 && c != 46 { return "" }
+    }
+    name
+}
+
+priv fn monitor_record(mut m: Monitor, event: Event, move project: str) {
+    let instant = std.time.parse_rfc3339(event.ts) catch { std.Malformed { .. } => return }
+    let key = watch_key(event)
+    let id = m.ids.lookup(key) ?? 0
+    if id == 0 {
+        id = m.ids.len() + 1
+        m.ids.insert(move key, id)
+    }
+    let index = m.sequence % monitor_capacity()
+    m.sequence += 1
+    let hit = MonitorEvent { seq: m.sequence, id, at: instant.ns / 1000000,
+        agent: event.tool.clone(), project: move project, kind: event.event_type.clone(), operation: monitor_tool(event) }
+    if m.ring.len() < monitor_capacity() { m.ring.push(move hit) }
+    else { m.ring[index] = move hit }
+}
+
+priv fn monitor_events(m: Monitor, after: u64) -> str {
+    let out = "["
+    let start = std.num.max(after, m.sequence - m.ring.len())
+    if start >= m.sequence { return "[]" }
+    for i in start..m.sequence {
+        if i != start { out.push(", ") }
+        out.push(std.json.encode(m.ring[i % monitor_capacity()]))
+    }
+    out.push("]")
+    out
+}
+
+priv struct DashboardServer {
+    page: str,
+    host: str,
+    path: str,
+    file: str,
+    opts: WatchOptions,
+    state: WatchState = WatchState {},
+}
+
+priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response {
+    let origin = "http://${server.host}"
+    if req.head.method != .Get || http.header_str_opt(req, rx, "host") != .Some(server.host.clone()) ||
+        (http.header_str_opt(req, rx, "origin") ?? origin.clone()) != origin { return http.Response.status(403) }
+    let path = http.path(rx, req.head)
+    if path == server.path { return http.Response.ok(server.page.clone()).with_content_type("text/html; charset=utf-8") }
+    if path != "${server.path}signals" { return http.Response.status(404) }
+    let after = std.num.parse_u64(http.header_str_opt(req, rx, "x-smith-after") ?? "") ?? 0
+    http.Response.ok(monitor_events(server.state.monitor, after)).with_content_type("application/json")
+}
+
+impl http.Handler for DashboardServer {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let response = dashboard_reply(h, req, rx)
+            .with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("X-Frame-Options", "DENY")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        http.write_response(mut tx, move response, date, close, .Full)
+    }
+}
+
+priv fn dashboard_live(dir: str, move page: str, opts: ReportOptions) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, Error } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail Error { message: "Could not generate dashboard URL" } }
+    // IPv4 loopback only, with a fresh port and private URL per launch.
+    let listener = http.listen_on(2130706433, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let path = "/${id.text()}/"
+    let url = "http://$host$path"
+    let server = DashboardServer {
+        page: move page, host: move host, path: move path, file: std.path.join(dir, "events.jsonl"),
+        opts: WatchOptions { tool: opts.tool.clone(), project: opts.project.clone(), tail: monitor_capacity(), mode: .Monitor },
+    }
+    let held: Option<std.os.Fd> = .None
+    defer watch_close(move held)
+    if opts.days > 0 {
+        let first = std.sys.Clock.wall()
+        first.ns -= (opts.days.to_i64() - 1) * 86400000000000
+        server.opts.since = std.time.format_civil(std.time.utc(first), "%F")
+    }
+    watch_poll(mut server.state, mut held, server.file, server.opts, true)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    std.sys.Stdio.write_out("Live dashboard: $url\nPress Ctrl+C to stop.\n")?
+    let reason = dashboard_launch(if std.os.macos() { "open" } else { "xdg-open" }, url)
+    if !reason.is_empty() { std.sys.Stdio.eprintln("Browser launch failed ($reason). Open the URL above.") }
+    let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, http.ServeOptions {
+        max_conns: 16, tick_ms: .Some(500), drain_ms: 500, config: http.Config { max_body: 1, idle_ms: 5000 },
+    })?
+    defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+    while !reactor.is_drained() {
+        let now = cycle.begin(mut reactor, mut transport, signals)?
+        if cycle.due(reactor, now.ms).is_some() {
+            watch_poll(mut server.state, mut held, server.file, server.opts, false)?
+        }
+        http.Reactor.dispatch_with_sockets(mut reactor, transport, mut server, now)?
+        cycle.end(mut reactor, mut transport, now, .Continue)
+    }
+    0
+}
