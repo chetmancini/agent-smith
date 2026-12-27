@@ -3,6 +3,7 @@
 import { join } from "node:path";
 import { SUPPORTED_AGENT_TOOLS } from "../agent-smith-app/src/lib/agent-hosts";
 import { capabilitiesFor } from "../agent-smith-app/src/lib/dashboard/coverage";
+import { monitorCapacity } from "../agent-smith-app/src/lib/dashboard/feed";
 import { dashboardDocument } from "../agent-smith-app/src/lib/dashboard/html";
 import { storageSql } from "../agent-smith-app/src/lib/storage-sql";
 
@@ -31,7 +32,10 @@ ${await hostAssets(version.trim(), literal)}
 
 priv fn dashboard_config() -> str { ${literal(JSON.stringify(capabilities))} }
 
+priv fn monitor_capacity() -> u64 { ${monitorCapacity} }
+
 priv fn dashboard_template() -> str { ${literal(html)} }
+priv fn live_template() -> str { ${literal(dashboardDocument("__SMITH_SNAPSHOT__", true))} }
 `;
 const target = Bun.file(join(import.meta.dir, "assets.blood"));
 if (!(await target.exists()) || (await target.text()) !== source) await Bun.write(target, source);

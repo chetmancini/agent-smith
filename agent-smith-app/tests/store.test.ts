@@ -3,7 +3,7 @@ import fs, { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEvent } from "../src/lib/events";
-import { readEventsSince, seedWatchProjects } from "../src/lib/store";
+import { readEventsSince, readWatchTail, seedWatchProjects, watchProject } from "../src/lib/store";
 
 describe("incremental JSONL reads", () => {
   let dir: string;
@@ -56,5 +56,21 @@ describe("incremental JSONL reads", () => {
     expect(seedWatchProjects(file, new Map())).toBe(second.nextOffset);
     writeFileSync(file, "bad\n");
     expect(readEventsSince(file, second.nextOffset)).toEqual({ events: [], nextOffset: 4, skippedLines: 1 });
+  });
+  test("a bounded tail resolves later project names, wraps in order and resumes at a partial line", () => {
+    const line = (n: number, cwd?: string) =>
+      JSON.stringify(
+        createEvent({ sessionId: "same", tool: "codex", eventType: "tool_attempt", metadata: { n, cwd } }),
+      );
+    const complete = `${[line(1), line(2), line(3), line(4, "/work/demo"), line(5, "/work/other")].join("\n")}\n`;
+    writeFileSync(file, complete + line(6));
+    const recent = readWatchTail(file, 3, {}, new Map());
+    expect(recent.events.map(watchProject)).toEqual(["demo", "demo", "other"]);
+    const tail = readWatchTail(file, 2, { project: "demo" }, new Map());
+    expect(tail.nextOffset).toBe(Buffer.byteLength(complete));
+    expect(tail.events.map((event) => event.metadata.n)).toEqual([3, 4]);
+    expect(tail.events.map(watchProject)).toEqual(["demo", "demo"]);
+    appendFileSync(file, "\n");
+    expect(readEventsSince(file, tail.nextOffset).events[0].metadata.n).toBe(6);
   });
 });

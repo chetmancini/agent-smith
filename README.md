@@ -56,6 +56,8 @@ The launcher, checkout hooks and local OpenCode plugin prefer the built executab
 
 ## Activity dashboard
 
+Run `agent-smith open --live` to watch local agents in your browser. Select a session to isolate its event tape. The monitor listens on a private loopback URL until you press Ctrl+C in the terminal. Keep that URL private. The snapshot below the monitor shows totals at launch.
+
 Run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity. The native CLI writes a private HTML file and prints its path even if the browser launcher fails.
 
 From this checkout, run `make dashboard` for a terminal summary or save an interactive report for later.

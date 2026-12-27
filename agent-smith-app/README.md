@@ -74,6 +74,12 @@ Run `agent-smith watch` in a terminal. The trace shows events per minute for the
 
 ## Activity dashboard
 
+Run `agent-smith open --live` to watch local agents in your browser. Select a session to isolate its event tape. The monitor listens on a private loopback URL until you press Ctrl+C in the terminal. Keep that URL private. The snapshot below the monitor shows totals at launch.
+
+The monitor polls once per second and keeps the latest 2,048 matching events. A session appears active for two minutes after an event unless it stops or ends. A quiet agent may still be working. The header shows events per second over the last minute, scoped to the selected session when you choose one. Each row covers 15 minutes in ten-second intervals. Hover over a row or tape entry to trace its connections on wide screens. New events pulse along these paths unless your system requests reduced motion. Channel numbers belong to the current monitor, independently of snapshot session numbers. **CAM** toggles decorative artwork behind the event tape. **CRT** toggles screen texture and glow.
+
+Use `--tool` and `--project` to restrict both sections. With `--days N`, the monitor starts at midnight UTC N−1 days before launch. The historical report uses its existing window anchored to the latest recorded date. Browser filters apply to the historical report only.
+
 Run `agent-smith open` from any directory. Each run opens a fresh snapshot in your default browser and prints the path to the private HTML file in the system temporary directory. If the browser can't launch, open the printed path manually. Use `dashboard --output` to save a permanent copy.
 
 ```bash

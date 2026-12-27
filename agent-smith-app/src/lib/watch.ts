@@ -3,12 +3,18 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { AgentSmithPaths } from "./paths";
 import { eventSnippet, type AgentSmithEvent } from "./events";
 import { resolvePaths } from "./paths";
-import { filterEvents, readEventsSince, seedWatchProjects, sessionKey, watchProject } from "./store";
+import {
+  type EventFilters,
+  filterEvents,
+  readEventsSince,
+  readWatchTail,
+  seedWatchProjects,
+  sessionKey,
+  watchProject,
+} from "./store";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
 
-export interface WatchOptions {
-  tool?: string;
-  project?: string;
+export interface WatchOptions extends Pick<EventFilters, "tool" | "project" | "since"> {
   tail?: number;
   pollMs?: number;
   signal?: AbortSignal;
@@ -120,9 +126,8 @@ export async function* watchEvents(
   const projects = options.projects ?? new Map<string, string>();
   let offset = options.startOffset;
   if (offset === undefined && options.tail && options.tail > 0) {
-    const seed = readEventsSince(paths.eventsFile);
-    const recent = filterEvents(seed.events, options, projects);
-    yield* recent.slice(-options.tail);
+    const seed = readWatchTail(paths.eventsFile, options.tail, options, projects);
+    yield* seed.events;
     offset = seed.nextOffset;
   } else if (offset === undefined || (!options.projects && offset > 0)) {
     const nextOffset = seedWatchProjects(paths.eventsFile, projects);

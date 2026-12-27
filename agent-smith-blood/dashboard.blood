@@ -60,7 +60,8 @@ priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
     let html = opts.format == "html"
     let source = dashboard_snapshot(db, html, now_iso())?
     if html {
-        return dashboard_template().replace("__SMITH_SNAPSHOT__",source.replace("<","\\u003c"))
+        let template = if opts.live { live_template() } else { dashboard_template() }
+        return template.replace("__SMITH_SNAPSHOT__",source.replace("<","\\u003c"))
     }
     if opts.format == "json" { return "${std.json.format_pretty(source)?}\n" }
     dashboard_text(source, opts.width)?

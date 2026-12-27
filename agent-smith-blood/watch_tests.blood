@@ -136,3 +136,21 @@ test "watch resolves one view and handles controls before clipping labels" {
     assert plain.ends_with("abcdefg")
     assert !plain.contains("\x1b")
 }
+
+test "monitor bounds replay, drops command metadata and only returns new events" {
+    let m = Monitor {}
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "codex", session_id: "hidden-key",
+        event_type: "tool_attempt", metadata: std.json.Value.parse(r#"{"tool_name":"Edit","command":"private"}"#)? }
+    for _ in 0..2050 { monitor_record(mut m, event, "project") }
+    assert m.ring.len() == 2048
+    assert m.ring[0].seq == 2049
+    assert monitor_events(m, 2050) == "[]"
+    let latest = monitor_events(m, 2049)
+    assert latest.contains("Edit")
+    assert !latest.contains("private")
+    assert !latest.contains("hidden-key")
+    assert !latest.contains("2049")
+    event.tool = "claude"
+    monitor_record(mut m, event, "project")
+    assert m.ring[2].id == 2
+}

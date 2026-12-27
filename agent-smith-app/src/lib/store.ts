@@ -6,6 +6,7 @@ import { type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./
 export interface EventFilters {
   tool?: string;
   project?: string;
+  since?: string;
   limit?: number;
 }
 
@@ -55,32 +56,67 @@ export function scanEvents(eventsFile: string, offset: number, visit: (event: Ag
   const fd = openEvents(eventsFile);
   if (fd === null) return { nextOffset: 0, skippedLines: 0 };
   try {
-    // Read to a fixed end on the same descriptor, even if rollup renames the file mid-poll.
-    const size = fstatSync(fd).size;
-    let position = offset > size ? 0 : offset;
-    const result = { nextOffset: position, skippedLines: 0 };
-    const pending: Buffer[] = [];
-    while (position < size) {
-      const block = readBlock(fd, position, Math.min(size - position, blockSize));
-      if (!block.length) break;
-      const end = block.lastIndexOf(0x0a) + 1;
-      if (end > 0) {
-        // Decode complete lines only. A read boundary can bisect a UTF-8 character.
-        const complete = block.subarray(0, end);
-        const bytes = pending.length ? Buffer.concat([...pending, complete]) : complete;
-        pending.length = 0;
-        for (const line of bytes.toString("utf8").split("\n")) {
-          if (!line.trim()) continue;
-          const event = parseEventLine(line);
-          if (event) visit(event);
-          else result.skippedLines++;
-        }
-        result.nextOffset = position + end;
+    return scanSnapshot(fd, fstatSync(fd).size, offset, visit);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Keep the descriptor and end position fixed even if a rollup renames the log.
+function scanSnapshot(fd: number, size: number, offset: number, visit: (event: AgentSmithEvent) => void) {
+  let position = offset > size ? 0 : offset;
+  const result = { nextOffset: position, skippedLines: 0 };
+  const pending: Buffer[] = [];
+  while (position < size) {
+    const block = readBlock(fd, position, Math.min(size - position, blockSize));
+    if (!block.length) break;
+    const end = block.lastIndexOf(0x0a) + 1;
+    if (end > 0) {
+      // Decode complete lines only. A read boundary can bisect a UTF-8 character.
+      const complete = block.subarray(0, end);
+      const bytes = pending.length ? Buffer.concat([...pending, complete]) : complete;
+      pending.length = 0;
+      for (const line of bytes.toString("utf8").split("\n")) {
+        if (!line.trim()) continue;
+        const event = parseEventLine(line);
+        if (event) visit(event);
+        else result.skippedLines++;
       }
-      if (end < block.length) pending.push(block.subarray(end));
-      position += block.length;
+      result.nextOffset = position + end;
     }
-    return result;
+    if (end < block.length) pending.push(block.subarray(end));
+    position += block.length;
+  }
+  return result;
+}
+
+// Resolve project inheritance before selecting the last matching events. Only
+// the bounded tail retains full event metadata, even on a multi-GB log.
+export function readWatchTail(file: string, limit: number, filters: EventFilters, projects: Map<string, string>) {
+  const fd = openEvents(file);
+  const events: AgentSmithEvent[] = [];
+  if (fd === null) return { events, nextOffset: 0 };
+  try {
+    const size = fstatSync(fd).size;
+    // Only a project filter needs the index before selection. Otherwise
+    // discover projects as we go and decorate the retained events at the end.
+    if (filters.project) {
+      scanSnapshot(fd, size, 0, (event) => {
+        if (!filters.tool || event.tool === filters.tool) rememberProject(event, projects);
+      });
+    }
+    let oldest = 0;
+    const { nextOffset } = scanSnapshot(fd, size, 0, (event) => {
+      if (!filters.project) rememberProject(event, projects);
+      if (!matchesEvent(event, filters, projects)) return;
+      if (events.length < limit) events.push(event);
+      else {
+        events[oldest] = event;
+        oldest = (oldest + 1) % limit;
+      }
+    });
+    for (const event of events) inheritProject(event, projects);
+    return { events: oldest ? events.slice(oldest).concat(events.slice(0, oldest)) : events, nextOffset };
   } finally {
     closeSync(fd);
   }
@@ -129,10 +165,17 @@ export function filterEvents(
   // Match rollup: use the first known project per host/session when cwd is absent.
   // Discover it before filtering or taking the tail, even for out-of-order starts.
   for (const event of events) rememberProject(event, projects);
-  return events.filter((event) => {
-    if (filters.tool && event.tool !== filters.tool) return false;
-    const project = projects.get(sessionKey(event));
-    if (project && !projectFromEvent(event)) event[inheritedProject] = project;
-    return !filters.project || watchProject(event) === filters.project;
-  });
+  const filtered = events.filter((event) => matchesEvent(event, filters, projects));
+  for (const event of filtered) inheritProject(event, projects);
+  return filtered;
+}
+
+function matchesEvent(event: WatchedEvent, filters: EventFilters, projects: Map<string, string>) {
+  if (filters.since && event.ts < filters.since) return false;
+  if (filters.tool && event.tool !== filters.tool) return false;
+  return !filters.project || (projectFromEvent(event) ?? projects.get(sessionKey(event))) === filters.project;
+}
+
+function inheritProject(event: WatchedEvent, projects: Map<string, string>) {
+  if (!projectFromEvent(event)) event[inheritedProject] = projects.get(sessionKey(event));
 }

@@ -7,6 +7,7 @@ priv struct ReportOptions {
     output: str = "",
     details: bool = false,
     help: bool = false,
+    live: bool = false,
     days: u64 = 0,
     limit: u64 = 5,
     width: u64 = 88,
@@ -28,6 +29,7 @@ priv fn report_args(args: Vec<str>) -> ReportOptions fails { Error } {
             opts.details = true
             continue
         }
+        if opening && flag == "--live" { opts.live = true; continue }
         if opening && flag != "--tool" && flag != "--project" && flag != "--days" {
             fail Error { message: "Unknown open argument: $flag" }
         }
@@ -53,11 +55,11 @@ priv fn report_args(args: Vec<str>) -> ReportOptions fails { Error } {
 }
 
 pub fn reports(args: Vec<str>, dir: str) -> u8
-    needs { Sql, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Process, std.sys.Random }
+    needs { Sql, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals }
     fails { std.sys.IoError, Error, std.json.Bad } {
     let opts = report_args(args)?
     if opts.help {
-        std.sys.Stdio.write_out("${open_usage()}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory.\n")?
+        std.sys.Stdio.write_out("${open_usage()}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory. Use --live to monitor local events until Ctrl+C.\n")?
         return 0
     }
     let terminal = opts.output.is_empty() && opts.format == "text"
@@ -69,6 +71,7 @@ pub fn reports(args: Vec<str>, dir: str) -> u8
     } else {
         dashboard_render(dir, opts)?
     }
+    if opts.live { return dashboard_live(dir, move content, opts)? }
     if args[0] == "open" { return dashboard_open(content)? }
     if terminal && report_colors() { std.sys.Stdio.write_out(report_style(content))? }
     else if opts.output.is_empty() { std.sys.Stdio.write_out(content)? }

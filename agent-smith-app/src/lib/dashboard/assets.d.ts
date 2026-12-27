@@ -6,7 +6,7 @@ declare module "*.svg" {
   const text: string;
   export default text;
 }
-declare module "*.woff2.base64" {
+declare module "*.base64" {
   const encoded: string;
   export default encoded;
 }

@@ -372,6 +372,8 @@ exit "$LAUNCH_STATUS"
     expect(html).not.toContain(malicious);
     expect(html).not.toMatch(/sensitive-session|private command|sensitive error|private prompt|private\/root/);
     expect(html).not.toContain("<script src=");
+    expect(html).not.toContain("connect-src");
+    expect(html).not.toContain("fetch(");
     const fonts = [...html.matchAll(/data:font\/woff2;base64,([A-Za-z0-9+/=]+)/g)];
     expect(fonts).toHaveLength(2);
     for (const [, encoded] of fonts) {

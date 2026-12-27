@@ -1,7 +1,7 @@
 namespace smith
 
 priv fn open_usage() -> str {
-    "agent-smith open [--tool TOOL] [--project NAME] [--days N] [--include-details]"
+    "agent-smith open [--live] [--tool TOOL] [--project NAME] [--days N] [--include-details]"
 }
 
 // Exclusive creation protects both explicit exports and temporary browser snapshots.
