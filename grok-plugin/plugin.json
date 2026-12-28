@@ -1,6 +1,6 @@
 {
   "name": "agent-smith",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Self-tuning feedback loop for Grok Build. Collects hook telemetry, rolls up metrics, and drives agent-led analysis + config tuning for Grok's TOML config and workflows.",
   "author": {
     "name": "Chet Mancini",
