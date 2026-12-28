@@ -32,16 +32,15 @@ function launchBrowser(file: string) {
   };
 }
 
-export async function openDashboard(data: Snapshot, live: boolean, io: Output): Promise<number> {
-  const html = renderHtml(data, live);
+export async function openDashboard(data: Snapshot, live: boolean, io: Output, details = false): Promise<number> {
   if (live)
-    return serveDashboard(html, data.scope, (url) => {
+    return serveDashboard(data, details, (url) => {
       io.stdout(`Live dashboard: ${url}\nPress Ctrl+C to stop.\n`);
       const { reason } = launchBrowser(url);
       if (reason) io.stderr(`Browser launch failed (${reason}). Open the URL above.\n`);
     });
   const file = resolve(tmpdir(), `agent-smith-${randomUUID()}.html`);
-  save(file, html);
+  save(file, renderHtml(data));
   const { launcher, reason } = launchBrowser(file);
   if (reason) {
     io.stderr(`Could not open the dashboard with ${launcher} (${reason}). Open this file in your browser.\n${file}\n`);

@@ -42,6 +42,16 @@ Put the [release executable](../README.md#install-the-native-cli) in a stable lo
 
 The generated Claude, Codex, Gemini, Antigravity and Grok hook commands call the executable directly. Pi and OpenCode run small adapters in their hosts. The standalone installation can refresh Pi and Grok schemas offline. Other schema sources can require curl, validation can use ajv and agent-backed workflows require the selected host CLI.
 
+## Dashboard startup
+
+Run `agent-smith up` to start the dashboard in the background and open it in your browser. Repeating the command opens the same dashboard. Use `--no-open` to print the link without launching a browser. Run `agent-smith down` to stop it. From a checkout, use `./agent-smith` after `make blood-build`.
+
+Each `METRICS_DIR` has one listener on 127.0.0.1. The port and random private path are saved in `.dashboard-address` with owner-only permissions. Anyone with access to the URL on this machine can read the dashboard. To invalidate a bookmark or recover from a port conflict, stop the service and move that file aside before starting it again.
+
+On macOS, `agent-smith up --login` also writes a per-user LaunchAgent for the current binary and telemetry directory. It starts the dashboard without opening the browser on subsequent logins. Plain `down` stops it for this session. Run `agent-smith down --login` before relocating the binary or switching the login job to a different directory. For other service managers, use `agent-smith up --foreground` to run the same listener without detaching or opening the browser.
+
+Use `agent-smith open --live` for a temporary URL with optional tool, project and date filters. Both live modes refresh the historical report when matching events arrive. The browser polls once a second. The server groups report updates during bursts and skips database refreshes when no browser is polling.
+
 Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
 
 ## Select a checkout runtime

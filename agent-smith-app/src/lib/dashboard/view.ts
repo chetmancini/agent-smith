@@ -45,9 +45,9 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
   const empty = (name: string, title: string, note: string) =>
     `<div class="empty">${icon(name, 27)}<h3>${title}</h3><p>${note}</p></div>`;
   const tabs = ["Overview", "Issues", "Fixes", "Sessions", "Coverage"];
-  const entries = [...data.activity, ...data.fixes];
-  const agents = [...new Set(entries.map((item) => item.tool))].sort();
-  const projects = [...new Set(entries.flatMap((item) => (item.project ? [item.project] : [])))].sort();
+  let agents: string[] = [];
+  let projects: string[] = [];
+  let pending: Snapshot | undefined = data;
   const color = (name: string) => colors[agents.indexOf(name) % colors.length];
   const dot = (tone: string) => `<i class="dot" style="--tone:${tone}"></i>`;
   const label = (key: string) => `<span class="key">${dot(color(key))}<span class="trunc">${agent(key)}</span></span>`;
@@ -462,6 +462,16 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
   let lastMetric: Metric = metric;
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
   function render() {
+    // Session numbers are local to a snapshot. Keep a drill-down pinned
+    // until the user leaves it, even if older events arrive out of order.
+    if (pending && !session && !printing) {
+      data = pending;
+      pending = undefined;
+      const entries = [...data.activity, ...data.fixes];
+      agents = [...new Set(entries.map((item) => item.tool))].sort();
+      projects = [...new Set(entries.flatMap((item) => (item.project ? [item.project] : [])))].sort();
+      get("stamp").textContent = `Generated ${date(data.generatedAt, true)} · ${data.generatedAt.slice(11, 16)} UTC`;
+    }
     inspectors.clear();
     const m = calculate(data, { tool, project: repo, days });
     get("nav").innerHTML = tabs
@@ -503,7 +513,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
         ? tab === "Overview"
           ? overview()
           : stats(m) + details(m)
-        : `<section class="card">${empty("activity", "No matching activity", entries.length ? "Try a different project or agent." : "Check the report filters or run <code>agent-smith doctor</code> to verify collection.")}</section>`);
+        : `<section class="card">${empty("activity", "No matching activity", agents.length ? "Try a different project or agent." : "Check the report filters or run <code>agent-smith doctor</code> to verify collection.")}</section>`);
     if (monitor) monitor.hidden = tab !== "Overview";
     bindSliders();
     if (!printing && motion.matches) {
@@ -530,7 +540,18 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
       printing = event === "beforeprint";
       render();
     });
-  get("stamp").textContent = `Generated ${date(data.generatedAt, true)} · ${data.generatedAt.slice(11, 16)} UTC`;
+  monitor?.addEventListener("snapshot", (event) => {
+    const next = (event as CustomEvent<Snapshot>).detail;
+    if (next.generatedAt === data.generatedAt) return;
+    pending = next;
+    if (session || printing) return;
+    const focus = document.activeElement;
+    const id = focus && content.contains(focus) ? focus.id : "";
+    const nav = get("nav").contains(focus);
+    render();
+    if (id) get(id)?.focus({ preventScroll: true });
+    if (nav) document.querySelector<HTMLButtonElement>("nav [aria-current]")?.focus({ preventScroll: true });
+  });
   function reset() {
     category = "";
     state = "";

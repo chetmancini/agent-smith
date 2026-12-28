@@ -78,6 +78,13 @@ test("only consecutive, current arrivals pulse and the cursor survives a disconn
   const gap = feed.receive([hit(20, 42000)], 42000);
   expect(gap.fresh.size).toBe(0);
   expect(gap.data.tape.map((e) => e.seq)).toEqual([20]);
+  feed.select(20, 42000);
+  feed.reset();
+  expect(feed.cursor()).toBe(0);
+  const restart = feed.receive([hit(1, 42000)], 43000);
+  expect(restart.data.selected).toBeUndefined();
+  expect(restart.data.tape.map((e) => e.seq)).toEqual([1]);
+  expect(restart.fresh.size).toBe(0);
 });
 test("selection scopes the tape until its last retained event is evicted", () => {
   const feed = createFeed(channels, 3);

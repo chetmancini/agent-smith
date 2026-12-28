@@ -8,6 +8,8 @@ priv fn usage() -> str {
                 [--metadata JSON | --metadata-file FILE | --metadata-stdin]
       rollup [--json] [--drain]
       report [--tool HOST] [--project NAME] [--limit N] [--format text|json|html]
+      up [--no-open] [--login] | up --foreground  Start or reopen the live dashboard
+      down [--login]  Stop the live dashboard
       ${open_usage()}  Open the dashboard in your browser
       dashboard [--tool HOST] [--project NAME] [--days N] [--include-details] [--format text|json|html] [--output FILE]
       watch [--tool HOST] [--project NAME] [--tail N] [--poll-ms N] [--view tui|sessions|events] [--json]
@@ -112,6 +114,7 @@ priv fn run_cli(args: Vec<str>) -> u8
     let dir = if std.sys.Env.var("METRICS_DIR") is .Some(override_dir) { override_dir }
         else { std.path.join(host_home()?, ".config/agent-smith") }
     if dir.is_empty() { fail Error { message: "empty METRICS_DIR" } }
+    if command == "up" || command == "down" { return dashboard_service(args, dir)? }
     if command == "emit" { return emit_cli(args, dir)? }
     if command == "paths" || command == "rollup" {
         for i in 1..args.len() {

@@ -1,12 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { sessionKey, watchProject } from "../store";
 import { watchEvents } from "../watch";
-import type { Scope } from "./model";
+import type { Snapshot } from "./model";
+import { collectDashboard } from "./data";
+import { renderHtml } from "./html";
 import { monitorCapacity, type MonitorEvent } from "./feed";
 
 // The browser gets only projected events and a process-local channel number.
 // Scope the server before sending any data, even when the browser clears its filters.
-export async function serveDashboard(html: string, scope: Scope, launch: (url: string) => void) {
+export async function serveDashboard(snapshot: Snapshot, details: boolean, launch: (url: string) => void) {
+  const { scope } = snapshot;
+  const instance = randomUUID();
+  let revision = 0;
+  let retryAt = 0;
   const path = `/${randomUUID()}/`;
   const events: MonitorEvent[] = [];
   const ids = new Map<string, number>();
@@ -29,11 +35,25 @@ export async function serveDashboard(html: string, scope: Scope, launch: (url: s
         (req.headers.has("origin") && req.headers.get("origin") !== listener.url.origin)
       )
         return new Response(null, { status: 403 });
+      if (url.pathname === `${path}snapshot`) return Response.json(snapshot, { headers });
       if (url.pathname === path)
-        return new Response(html, { headers: { ...headers, "Content-Type": "text/html; charset=utf-8" } });
+        return new Response(renderHtml(snapshot, true), {
+          headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
+        });
       if (url.pathname !== `${path}signals`) return new Response(null, { status: 404 });
+      if (seq !== revision && Date.now() >= retryAt) {
+        retryAt = Date.now() + 5000;
+        try {
+          snapshot = collectDashboard(undefined, scope, details);
+          revision = seq;
+        } catch {
+          // Keep the previous snapshot while SQLite is busy.
+        }
+      }
       const after = Number(req.headers.get("x-smith-after")) || 0;
-      return Response.json(events.slice(Math.max(0, events.length + after - seq)), { headers });
+      return Response.json(events.slice(Math.max(0, events.length + after - seq)), {
+        headers: { ...headers, "X-Smith-Revision": String(revision), "X-Smith-Instance": instance },
+      });
     },
   });
   const controller = new AbortController();

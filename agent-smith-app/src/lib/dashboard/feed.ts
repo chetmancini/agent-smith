@@ -68,6 +68,11 @@ export function createFeed(read: typeof channels, capacity: number) {
   }
   return {
     cursor,
+    reset() {
+      history = [];
+      selected = undefined;
+      lastPoll = undefined;
+    },
     disconnect() {
       lastPoll = undefined;
     },

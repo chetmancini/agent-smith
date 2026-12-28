@@ -48,7 +48,7 @@ priv fn dashboard_snapshot(db: u64, html: bool, generated: str) -> str
     out.finish()
 }
 
-priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
+priv fn dashboard_source(dir: str, opts: ReportOptions) -> str
     needs { Sql, std.sys.Clock }
     fails { Error, std.json.Bad } {
     let db = db_open(std.path.join(dir, "rollup.db"))?
@@ -58,9 +58,16 @@ priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
     dashboard_activity(db)?
     dashboard_coverage(db)?
     let html = opts.format == "html"
-    let source = dashboard_snapshot(db, html, now_iso())?
+    dashboard_snapshot(db, html, now_iso())?
+}
+
+priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
+    needs { Sql, std.sys.Clock }
+    fails { Error, std.json.Bad } {
+    let source = dashboard_source(dir, opts)?
+    let html = opts.format == "html"
     if html {
-        let template = if opts.live { live_template() } else { dashboard_template() }
+        let template = dashboard_template()
         return template.replace("__SMITH_SNAPSHOT__",source.replace("<","\\u003c"))
     }
     if opts.format == "json" { return "${std.json.format_pretty(source)?}\n" }
