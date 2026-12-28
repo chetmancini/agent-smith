@@ -385,9 +385,14 @@ exit "$LAUNCH_STATUS"
     expect(html).toContain("SIL OPEN FONT LICENSE");
     const payload = JSON.parse(html.match(/id="snapshot" type="application\/json">(.+?)<\/script>/)?.[1] ?? "");
     expect(payload.issues[0].operation).toBe(malicious);
+    expect(payload.replay["1"].map((row: string[]) => row.slice(2))).toEqual([
+      ["tool_failure", ""],
+      ["clarifying_question", ""],
+    ]);
     await expect(cli("dashboard", "--output", path)).rejects.toThrow("EEXIST");
     const json = JSON.parse(await cli("dashboard", "--include-details", "--format", "json"));
     expect(json.issues[0].detail).toBe("sensitive error");
+    expect(json.replay).toBeUndefined();
     expect(await cli("report", "--format", "html")).toContain("<!doctype html>");
   });
   test("supports empty stores, rejects invalid options and emits plain terminal text when piped", async () => {

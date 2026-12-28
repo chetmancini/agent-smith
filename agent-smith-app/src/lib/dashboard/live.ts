@@ -16,6 +16,7 @@ export async function serveDashboard(snapshot: Snapshot, details: boolean, launc
   const path = `/${randomUUID()}/`;
   const events: MonitorEvent[] = [];
   const ids = new Map<string, number>();
+  let sessions = new Map<number, number>();
   let seq = 0;
   const headers = {
     "Cache-Control": "no-store",
@@ -35,16 +36,30 @@ export async function serveDashboard(snapshot: Snapshot, details: boolean, launc
         (req.headers.has("origin") && req.headers.get("origin") !== listener.url.origin)
       )
         return new Response(null, { status: 403 });
-      if (url.pathname === `${path}snapshot`) return Response.json(snapshot, { headers });
+      if (url.pathname === `${path}replay`) {
+        const channel = req.headers.has("x-smith-channel");
+        const stale = channel
+          ? req.headers.get("x-smith-instance") !== instance
+          : req.headers.get("x-smith-snapshot") !== snapshot.generatedAt;
+        if (stale) return new Response(null, { status: 409 });
+        const key = req.headers.get(channel ? "x-smith-channel" : "x-smith-session") ?? "";
+        const id = channel ? sessions.get(Number(key)) : Number(key);
+        const steps = /^[1-9]\d*$/.test(key) && id ? snapshot.replay?.[id] : undefined;
+        return steps ? Response.json(steps, { headers }) : new Response(null, { status: 404 });
+      }
+      const report = { ...snapshot, replay: undefined };
+      if (url.pathname === `${path}snapshot`) return Response.json(report, { headers });
       if (url.pathname === path)
-        return new Response(renderHtml(snapshot, true), {
+        return new Response(renderHtml(report, true), {
           headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
         });
       if (url.pathname !== `${path}signals`) return new Response(null, { status: 404 });
       if (seq !== revision && Date.now() >= retryAt) {
         retryAt = Date.now() + 5000;
         try {
-          snapshot = collectDashboard(undefined, scope, details);
+          const links = new Map<number, number>();
+          snapshot = collectDashboard(undefined, scope, details, true, { ids, sessions: links });
+          sessions = links;
           revision = seq;
         } catch {
           // Keep the previous snapshot while SQLite is busy.

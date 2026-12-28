@@ -3,10 +3,14 @@ import { capabilitiesFor, isMetric, signalByEvent } from "./coverage";
 import { projectFromPath } from "../events";
 import { resolvePaths } from "../paths";
 import { buildWhere } from "../report";
+import { sessionKey } from "../store";
 import { rollupEvents } from "../rollup";
 import { type Activity, type Entry, type Fix, type Issue, type Scope, type Snapshot, summarize } from "./model";
 
+type Channels = { ids: Map<string, number>; sessions: Map<number, number> };
+
 interface EventRow extends Entry {
+  session_id: string;
   id: number;
   kind: string;
   operation: string | null;
@@ -44,11 +48,17 @@ function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
   });
 }
 
-function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
+function readSnapshot(
+  db: Database,
+  scope: Scope,
+  details: boolean,
+  includeReplay: boolean,
+  channels?: Channels,
+): Snapshot {
   const { where, params } = buildWhere(scope, "e.");
   const rows = db
     .query(`
-    SELECT s.id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
+    SELECT s.id, s.session_id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
       CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_name') END AS operation,
       CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_use_id') END AS invocation,
       CASE WHEN ? AND json_valid(e.metadata) THEN COALESCE(json_extract(e.metadata,'$.error'),
@@ -61,6 +71,8 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
   const activity = new Map<string, Activity>();
   const issues: Issue[] = [];
   const failures = new Set<string>();
+  const replay: Snapshot["replay"] = includeReplay ? {} : undefined;
+  const safeLabel = (value: string) => (/^[\w.-]{1,64}$/.test(value) ? value : "");
   for (const row of rows) {
     const { tool, project, at, kind } = row;
     if (kind === "demo_note" || kind === "analysis_run") continue;
@@ -85,7 +97,11 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
         tools: Object.create(null),
       };
       activity.set(key, item);
-      if (!first.has(row.id)) first.set(row.id, item);
+      if (!first.has(row.id)) {
+        first.set(row.id, item);
+        const channel = channels?.ids.get(sessionKey(row));
+        if (channel) channels?.sessions.set(channel, id);
+      }
     }
     item.at = at;
     item.events++;
@@ -105,13 +121,17 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
     if (kind === "context_compression") item.compressions++;
     if (kind === "clarifying_question") item.clarifications++;
     const category = categories.get(kind);
-    if (!category) continue;
     // A failed shell call can produce both command_failure and tool_failure.
     if (row.invocation && (kind === "tool_failure" || kind === "command_failure")) {
       const failure = JSON.stringify([id, project, row.invocation]);
       if (failures.has(failure)) continue;
       failures.add(failure);
     }
+    if (replay) {
+      replay[id] ??= [];
+      replay[id].push([at, project, safeLabel(kind) || "event", safeLabel(operation)]);
+    }
+    if (!category) continue;
     item.issues++;
     issues.push({
       tool,
@@ -146,6 +166,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
   const snapshot: Snapshot = {
     scope,
     generatedAt: new Date().toISOString(),
+    replay,
     activity: rowsByDay,
     issues: issues.reverse(),
     fixes,
@@ -154,6 +175,12 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
   // CLI restrictions remove excluded data from the exported file, including its embedded JSON.
   if (!scope.days) return snapshot;
   const window = summarize(snapshot, scope);
+  if (replay) {
+    for (const id of Object.keys(replay).map(Number)) {
+      replay[id] = replay[id].filter(([at]) => at >= window.from);
+      if (!replay[id].length) delete replay[id];
+    }
+  }
   return {
     ...snapshot,
     capabilities: hosts(window.activity, window.fixes),
@@ -163,11 +190,17 @@ function readSnapshot(db: Database, scope: Scope, details: boolean): Snapshot {
   };
 }
 
-export function collectDashboard(paths = resolvePaths(), scope: Scope = {}, details = false): Snapshot {
+export function collectDashboard(
+  paths = resolvePaths(),
+  scope: Scope = {},
+  details = false,
+  includeReplay = true,
+  channels?: Channels,
+): Snapshot {
   rollupEvents(paths);
   const db = new Database(paths.dbFile, { readonly: true });
   try {
-    return db.transaction(() => readSnapshot(db, scope, details))();
+    return db.transaction(() => readSnapshot(db, scope, details, includeReplay, channels))();
   } finally {
     db.close();
   }

@@ -63,6 +63,8 @@ Run `agent-smith up` to open the live dashboard. The native CLI starts it in the
 - On macOS, `agent-smith up --login` also enables startup at login. Use `agent-smith down --login` to stop it and disable login startup.
 - For a temporary, filtered dashboard, use `agent-smith open --live --tool codex` and press Ctrl+C to stop it.
 
+Select an agent in the live monitor and choose **Replay**, or click a session number under **Sessions** in a live or saved dashboard. Scrub through recorded events, jump to the next issue or play at up to eight events per second. See [session replay](agent-smith-app/README.md#session-replay) for what the timeline can tell you.
+
 Keep the URL private. Each telemetry directory gets its own address. See [dashboard startup](agent-smith-blood/README.md#dashboard-startup) for service managers and troubleshooting.
 
 Run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity. The native CLI writes a private HTML file and prints its path even if the browser launcher fails.

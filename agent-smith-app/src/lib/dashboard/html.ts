@@ -11,6 +11,8 @@ import { type Snapshot, summarize } from "./model";
 import { channels, createFeed, monitorCapacity } from "./feed";
 import { monitor } from "./monitor";
 import monitorCss from "./monitor.css" with { type: "text" };
+import replayCss from "./replay.css" with { type: "text" };
+import { createReplay, loadReplay, replayFrames } from "./replay";
 import { mountDashboard } from "./view";
 
 function face(name: string, weight: number, base64: string, license: string) {
@@ -40,6 +42,7 @@ ${face("IBM Plex Mono", 500, mono, monoLicense)}
 ${reportCss}
 ${crtCss}
 ${css}
+${replayCss}
 ${live ? monitorCss.replace("PORTRAIT", portrait.trim()) : ""}</style></head>
 <body class="intercept"><div class="glass" aria-hidden="true"></div>
 <header><div class="wrap">
@@ -51,6 +54,6 @@ ${live ? monitorCss.replace("PORTRAIT", portrait.trim()) : ""}</style></head>
 <footer class="wrap"><div class="row"><span>Agent Smith / Local snapshot</span><span id="stamp"></span></div></footer>
 <script id="snapshot" type="application/json">${payload}</script>
 <script>${setup}
-(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), ${summarize.toString()}${live ? ", panel" : ""});</script>
+(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), ${summarize.toString()}, (${createReplay.toString()})(${replayFrames.toString()}${live ? `, ${loadReplay.toString()}` : ""})${live ? ", panel" : ""});</script>
 </body></html>\n`;
 }

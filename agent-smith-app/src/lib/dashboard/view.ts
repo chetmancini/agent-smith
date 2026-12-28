@@ -1,7 +1,13 @@
+import type { createReplay } from "./replay";
 import type { Snapshot, Summary, summarize } from "./model";
 
 // This function runs in the browser, inside the generated file. No external resources or imports.
-export function mountDashboard(data: Snapshot, calculate: typeof summarize, monitor?: HTMLElement) {
+export function mountDashboard(
+  data: Snapshot,
+  calculate: typeof summarize,
+  replay: ReturnType<typeof createReplay>,
+  monitor?: HTMLElement,
+) {
   const get = (id: string) => document.getElementById(id) as HTMLElement;
   const esc = (value: unknown) =>
     String(value)
@@ -351,6 +357,8 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
       ${m.coverage.find((row) => row.key === "usage")?.hosts.some((h) => h.note) ? "<p>Usage requires a compatible transcript and shell rollup.</p>" : ""}
     </section>`;
   }
+  const replayLink = (id: number, at?: string) =>
+    `<button class="replay-link" data-replay="${id}" ${at ? `data-at="${esc(at)}"` : ""} aria-label="Replay session ${id}${at ? " at this issue" : ""}">▶ #${id}</button>`;
   function details(m: Summary) {
     if (tab === "Coverage") return coverageTable(m);
     const first = printing ? 0 : page * size;
@@ -380,14 +388,14 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
                   .slice(first, last)
                   .map(
                     (i) =>
-                      `<tr><td class="wraptext">${esc(i.kind)}${i.detail ? `<small class="detail">${esc(i.detail)}</small>` : ""}</td><td>${esc(i.operation)}</td><td>#${i.id}</td><td>${agent(i.tool)}</td><td>${project(i.project)}</td><td>${time(i.at)}</td></tr>`,
+                      `<tr><td class="wraptext">${esc(i.kind)}${i.detail ? `<small class="detail">${esc(i.detail)}</small>` : ""}</td><td>${esc(i.operation)}</td><td>${replayLink(i.id, i.at)}</td><td>${agent(i.tool)}</td><td>${project(i.project)}</td><td>${time(i.at)}</td></tr>`,
                   )
                   .join(""),
               )
             : empty("Issues", "No matching issues", "Try a broader filter or a different session.")
         }${pager(issues.length)}</section>`;
     }
-    return `<section class="card"><h2>Session log · ${num(m.sessions.length)}</h2><p>Most recent activity first. Session numbers are specific to this report.</p>
+    return `<section class="card"><h2>Session log · ${num(m.sessions.length)}</h2><p>Select a session number to replay its events. Numbers are specific to this report.</p>
       ${
         m.sessions.length
           ? table(
@@ -397,7 +405,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
                 .map(
                   (
                     s,
-                  ) => `<tr><td>${label(s.tool)}</td><td>#${s.name}</td><td>${s.projects.map(project).join(", ")}</td><td>${num(s.events)}</td><td>${s.callsAvailable ? num(s.calls) : "—"}</td>
+                  ) => `<tr><td>${label(s.tool)}</td><td>${replayLink(s.name)}</td><td>${s.projects.map(project).join(", ")}</td><td>${num(s.events)}</td><td>${s.callsAvailable ? num(s.calls) : "—"}</td>
         <td>${s.issues ? `<button class="link" style="margin-left:auto;color:var(--amber)" data-session="${s.name}">${num(s.issues)} ${icon("right", 13)}</button>` : "0"}</td><td>${time(s.at)}</td></tr>`,
                 )
                 .join(""),
@@ -457,7 +465,10 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
   }
 
   const content = get("content");
-  if (monitor) content.before(monitor);
+  if (monitor) {
+    content.before(monitor);
+    monitor.addEventListener("replay", (event) => void replay((event as CustomEvent).detail));
+  }
   let lastTab = tab;
   let lastMetric: Metric = metric;
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
@@ -566,6 +577,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
     render();
   }
   document.addEventListener("keydown", (event) => {
+    if (document.querySelector("dialog[open]")) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape" && get("clear")) return clearScope();
     if (event.target instanceof HTMLSelectElement) return;
@@ -591,7 +603,7 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
   });
   document.addEventListener("click", (event) => {
     const button = event.target instanceof Element ? event.target.closest("button") : null;
-    if (!button || button.id === "print" || monitor?.contains(button)) return;
+    if (!button || button.closest("dialog") || button.id === "print" || monitor?.contains(button)) return;
     if (button.hasAttribute("data-crt")) {
       const clean = document.documentElement.classList.toggle("clean");
       button.setAttribute("aria-pressed", String(!clean));
@@ -599,6 +611,22 @@ export function mountDashboard(data: Snapshot, calculate: typeof summarize, moni
     }
     if (button.id === "clear") return clearScope();
     const attrs = button.dataset;
+    if (attrs.replay) {
+      const id = Number(attrs.replay);
+      const report = calculate(data, { tool, project: repo, days });
+      const row = report.sessions.find((s) => s.name === id);
+      if (row)
+        void replay({
+          title: `${row.tool} / Session #${id}`,
+          steps: data.replay?.[id],
+          session: id,
+          generated: data.generatedAt,
+          project: repo,
+          from: report.from,
+          issueAt: attrs.at,
+        });
+      return;
+    }
     if (attrs.metric) metric = attrs.metric as Metric;
     else if (attrs.page) page += Number(attrs.page);
     else {

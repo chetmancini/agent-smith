@@ -12,7 +12,41 @@ priv fn dashboard_array(db: u64, mut out: std.json.Writer, key: str, sql: str)
     out.end_array()
 }
 
-priv fn dashboard_snapshot(db: u64, html: bool, generated: str) -> str
+// The public session numbers are valid only within one snapshot. Keep the
+// replay index and its snapshot together through each refresh.
+priv struct DashboardReport {
+    snapshot: str = "",
+    generated: str = "",
+    tapes: Map<str, str> = Map.new(),
+    channels: Map<str, str> = Map.new(),
+}
+
+priv fn dashboard_replay(db: u64, live: bool, mut report: DashboardReport, mut out: std.json.Writer)
+    needs { Sql } fails { Error, std.json.Bad } {
+    // Use the scoped rows after date clipping and failure deduplication.
+    // Never include raw session/call IDs, arguments, output or error text.
+    let stmt = db_prepare(db, """
+        SELECT id, json_group_array(json_array(at,project,kind,operation)) FROM (
+          SELECT i.id,r.at,r.project,
+            CASE WHEN length(r.kind) BETWEEN 1 AND 64 AND r.kind NOT GLOB '*[^a-zA-Z0-9_.-]*' THEN r.kind ELSE 'event' END AS kind,
+            CASE WHEN length(r.operation) BETWEEN 1 AND 64 AND r.operation NOT GLOB '*[^a-zA-Z0-9_.-]*' THEN r.operation ELSE '' END AS operation
+          FROM raw r JOIN ids i USING(sid)
+          WHERE r.issue IS NOT NULL OR r.kind NOT IN ('tool_failure','command_failure')
+          ORDER BY i.id,r.seq
+        ) GROUP BY id
+        """)?
+    defer Sql.finish(stmt)
+    if !live { out.key("replay"); out.begin_object() }
+    while db_next(db, stmt)? {
+        let key = db_column(stmt, 0)
+        let rows = db_column(stmt, 1)
+        if live { report.tapes.insert(move key, move rows) }
+        else { out.key(key); out.raw(rows)? }
+    }
+    if !live { out.end_object() }
+}
+
+priv fn dashboard_snapshot(db: u64, html: bool, live: bool, generated: str) -> DashboardReport
     needs { Sql } fails { Error, std.json.Bad } {
     let out = std.json.Writer.new()
     out.begin_object()
@@ -43,12 +77,15 @@ priv fn dashboard_snapshot(db: u64, html: bool, generated: str) -> str
         """)?
     dashboard_fix_rows(db, mut out, html)?
     dashboard_capabilities(db, mut out, html)?
-    if !html { dashboard_summary(db, mut out)? }
+    let report = DashboardReport { generated: generated.clone() }
+    if html { dashboard_replay(db, live, mut report, mut out)? }
+    else { dashboard_summary(db, mut out)? }
     out.end_object()
-    out.finish()
+    report.snapshot = out.finish()
+    report
 }
 
-priv fn dashboard_source(dir: str, opts: ReportOptions) -> str
+priv fn dashboard_source(dir: str, opts: ReportOptions, channels: Map<str, u64>) -> DashboardReport
     needs { Sql, std.sys.Clock }
     fails { Error, std.json.Bad } {
     let db = db_open(std.path.join(dir, "rollup.db"))?
@@ -58,13 +95,23 @@ priv fn dashboard_source(dir: str, opts: ReportOptions) -> str
     dashboard_activity(db)?
     dashboard_coverage(db)?
     let html = opts.format == "html"
-    dashboard_snapshot(db, html, now_iso())?
+    let report = dashboard_snapshot(db, html, opts.live, now_iso())?
+    if opts.live {
+        // Translate watch channels to snapshot-local numbers only on the host.
+        let stmt = db_prepare(db, "SELECT i.id,s.tool,s.session_id FROM ids i JOIN sessions s ON s.id=i.sid")?
+        defer Sql.finish(stmt)
+        while db_next(db, stmt)? {
+            let key = watch_session_key(db_column(stmt, 1), db_column(stmt, 2))
+            if channels.lookup(key) is .Some(channel) { report.channels.insert("$channel",db_column(stmt, 0)) }
+        }
+    }
+    report
 }
 
 priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
     needs { Sql, std.sys.Clock }
     fails { Error, std.json.Bad } {
-    let source = dashboard_source(dir, opts)?
+    let source = dashboard_source(dir, opts, Map.new())?.snapshot
     let html = opts.format == "html"
     if html {
         let template = dashboard_template()

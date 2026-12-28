@@ -68,6 +68,9 @@ export function createFeed(read: typeof channels, capacity: number) {
   }
   return {
     cursor,
+    selectedEvents() {
+      return history.filter((hit) => hit.id === selected).sort((a, b) => a.at - b.at || a.seq - b.seq);
+    },
     reset() {
       history = [];
       selected = undefined;

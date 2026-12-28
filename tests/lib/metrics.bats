@@ -359,6 +359,15 @@ teardown() {
     [ ! -f "$METRICS_FILE" ]
 }
 
+@test "a pass after a session test loop emits one recovery without command details" {
+    export METRICS_SESSION_ID="recovery"
+    printf '3' > "$(metrics_test_fail_counter_file)"
+    metrics_on_test_result 1 "private-command" "private-file"
+    metrics_on_test_result 1 "private-command" "private-file"
+    run jq -sc 'map([.event_type,.metadata])' "$METRICS_FILE"
+    assert_output '[["test_recovered",{"failure_count":3}]]'
+}
+
 @test "metrics_on_test_result increments counter on failure" {
     metrics_on_test_result 0 "npm test" "src/foo.ts"
     local count

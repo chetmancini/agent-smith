@@ -34,7 +34,7 @@ export function monitor(feed: ReturnType<typeof createFeed>) {
   <div class="stations">Connecting to watch…</div></div>
   <div class="routes" aria-hidden="true"><svg preserveAspectRatio="none"></svg></div>
   <section class="tape"><div class="rain" aria-hidden="true">${rain}</div><div class="feed" aria-hidden="true"><div class="brackets"></div></div>
-  <div class="tape-head"><button class="source"></button><button class="camera" aria-pressed="false" title="Toggle camera artwork">CAM</button></div>
+  <div class="tape-head"><button class="source"></button><button class="replay-link" hidden>▶ Replay</button><button class="camera" aria-pressed="false" title="Toggle camera artwork">CAM</button></div>
   <div class="stream"></div></section></div>`;
   function get<T extends Element = HTMLElement>(selector: string, root: Element = panel): T {
     const element = root.querySelector<T>(selector);
@@ -45,6 +45,21 @@ export function monitor(feed: ReturnType<typeof createFeed>) {
   const camera = get(".camera");
   const source = get<HTMLButtonElement>(".source");
   const stream = get(".stream");
+  const replay = get<HTMLButtonElement>(".replay-link");
+  replay.onclick = () => {
+    const events = feed.selectedEvents();
+    if (!events.length) return;
+    panel.dispatchEvent(
+      new CustomEvent("replay", {
+        detail: {
+          title: `${name(events[0].agent)} / CH ${events[0].id}`,
+          channel: events[0].id,
+          instance,
+          buffer: events.map((hit) => [new Date(hit.at).toISOString(), hit.project, hit.kind, hit.operation]),
+        },
+      }),
+    );
+  };
   const setCam = (on: boolean) => {
     camera.setAttribute("aria-pressed", String(on));
     get(".tape").classList.toggle("portrait", on);
@@ -200,6 +215,7 @@ export function monitor(feed: ReturnType<typeof createFeed>) {
     rate.hidden = !data;
     panel.classList.toggle("receiving", !!data?.count);
     if (!data) {
+      replay.hidden = true;
       source.disabled = true;
       setText(stations, "Watcher unavailable. Retrying…");
       stream.replaceChildren();
@@ -225,6 +241,7 @@ export function monitor(feed: ReturnType<typeof createFeed>) {
         ? `Events per second for ${id(selected)} over the last minute`
         : "Events per second over the last minute";
     showRate(data, moving && Math.floor(now / 1000) - Math.floor(previous.now / 1000) === 1);
+    replay.hidden = selected === undefined;
     source.disabled = selected === undefined;
     setText(source, selected === undefined ? "Event tape" : `← Tape / ${id(selected)}`);
     showStations(data, moving, fresh);

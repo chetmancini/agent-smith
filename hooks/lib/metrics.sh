@@ -331,7 +331,14 @@ metrics_on_test_result() {
 	counter=$(metrics_test_fail_counter_file)
 
 	if [ "$passed" = "1" ]; then
-		rm -f "$counter" 2>/dev/null || true
+		local prior=0
+		if [ -f "$counter" ]; then
+			prior=$(cat "$counter" 2>/dev/null || echo "0")
+		fi
+		rm -f "$counter" 2>/dev/null || return 0
+		if [[ -n "${METRICS_SESSION_ID:-}" && $prior =~ ^[1-9][0-9]*$ ]] && [ "$prior" -ge 3 ]; then
+			emit_metric "$(metrics_tool_name)" "test_recovered" "{\"failure_count\":${prior}}"
+		fi
 		return 0
 	fi
 

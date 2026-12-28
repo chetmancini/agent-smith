@@ -333,20 +333,23 @@ priv fn hook_dispatch(dir: str, host: str, kind: str, payload: std.json.Value, t
             let .Some(result) = test_run else { return }
             let name = if saved.is_empty() { ".test_fail_count" } else { ".test_fail_count_$sid" }
             let counter = std.path.join(dir, name)
+            let count = if std.sys.Fs.exists(counter)? { std.num.parse_u64(std.sys.Fs.read_text(counter)?.trim()) ?? 0 } else { 0 }
             if result.passed {
                 if std.sys.Fs.exists(counter)? { std.sys.Fs.remove(counter)? }
-                return
+                // Record the end of an observed loop, never every passing test.
+                if count < 3 || saved.is_empty() { return }
+                event_type = "test_recovered"
+            } else {
+                ensure_layout(dir)?
+                count = std.num.min(count, 4294967295) + 1
+                std.sys.write_text(counter, "$count")?
+                protect(counter, 384)?
+                if count < 3 { return }
+                event_type = "test_failure_loop"
+                hook_add(mut meta, "test_command", result.command, 300)
+                hook_add(mut meta, "file_path", result.file, 300)
             }
-            ensure_layout(dir)?
-            let count = if std.sys.Fs.exists(counter)? { std.num.parse_u64(std.sys.Fs.read_text(counter)?.trim()) ?? 0 } else { 0 }
-            count = std.num.min(count, 4294967295) + 1
-            std.sys.write_text(counter, "$count")?
-            protect(counter, 384)?
-            if count < 3 { return }
-            event_type = "test_failure_loop"
             meta.push("failure_count", std.json.Value.from_u64(count))
-            hook_add(mut meta, "test_command", result.command, 300)
-            hook_add(mut meta, "file_path", result.file, 300)
         },
         _ => fail Error { message: "Unsupported hook: $kind" },
     }
