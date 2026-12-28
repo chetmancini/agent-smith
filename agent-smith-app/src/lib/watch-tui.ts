@@ -1,9 +1,10 @@
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import process from "node:process";
-
-import type * as Blessed from "blessed";
+import { emitKeypressEvents, type Key } from "node:readline";
 
 import { resolvePaths, type AgentSmithPaths } from "./paths";
+import { createTerminalTheme, shouldUseColor } from "./terminal-theme";
 import { fit, pad, sparkline } from "./terminal-layout";
 import {
   applyEventToWatchDashboardState,
@@ -20,8 +21,6 @@ export interface WatchExtraPaneOptions {
   filePath: string;
   label?: string;
 }
-
-type BlessedRuntimeModule = typeof Blessed & { default?: typeof Blessed };
 
 function compactTimestamp(timestamp: string | null): string {
   if (!timestamp) {
@@ -59,20 +58,16 @@ function formatElapsed(lastUpdatedAt: string | null): string {
   return ` (${mins}m${secs}s ago)`;
 }
 
-function escapeBlessedTagText(value: string): string {
-  return value.replace(/[{}]/g, (char) => (char === "{" ? "{open}" : "{close}"));
-}
+type Style = "accent" | "bold" | "danger" | "inverse" | "muted" | "success" | "warning";
 
-export function colorizeRecentEvent(line: string): string {
-  const escapedLine = escapeBlessedTagText(line);
-
+function recentEventStyle(line: string): Style | undefined {
   if (
     line.includes("tool_failure") ||
     line.includes("command_failure") ||
     line.includes("session_error") ||
     line.includes("stop_failure")
   ) {
-    return `{red-fg}${escapedLine}{/red-fg}`;
+    return "danger";
   }
 
   if (
@@ -81,22 +76,23 @@ export function colorizeRecentEvent(line: string): string {
     line.includes("test_failure_loop") ||
     line.includes("context_compression")
   ) {
-    return `{yellow-fg}${escapedLine}{/yellow-fg}`;
+    return "warning";
   }
 
   if (line.includes("session_stop") || line.includes("session_end")) {
-    return `{cyan-fg}${escapedLine}{/cyan-fg}`;
+    return "accent";
   }
 
   if (line.includes("session_start")) {
-    return `{green-fg}${escapedLine}{/green-fg}`;
+    return "success";
   }
 
-  return `{white-fg}${escapedLine}{/white-fg}`;
+  return undefined;
 }
 
 interface WatchFrameOptions {
   seed?: string;
+  color?: boolean;
   extra?: { label: string; lines: string[] };
 }
 
@@ -111,23 +107,23 @@ export function renderWatchFrame(
   const wide = width >= 72;
   const tall = rows >= 18;
   const lines: string[] = [];
-  type Cell = string | [string, string];
+  const theme = createTerminalTheme({ color: options.color });
+  type Cell = string | [string, Style?];
   function line(...cells: Cell[]) {
     let remaining = width;
     let output = "";
     for (const cell of cells) {
       if (!remaining) break;
-      const [text, tag] = typeof cell === "string" ? [cell, ""] : cell;
+      const [text, style] = typeof cell === "string" ? [cell] : cell;
       const raw = fit(text, remaining);
-      const escaped = escapeBlessedTagText(raw);
-      output += tag ? `{${tag}}${escaped}{/${tag}}` : escaped;
+      output += style ? theme[style](raw) : raw;
       remaining -= Bun.stringWidth(raw);
     }
     return output;
   }
-  const green = (text: string): Cell => [text, "green-fg"];
-  const muted = (text: string): Cell => [text, "gray-fg"];
-  const warn = (n: number): Cell => [String(n), n ? "yellow-fg" : "gray-fg"];
+  const green = (text: string): Cell => [text, "success"];
+  const muted = (text: string): Cell => [text, "muted"];
+  const warn = (n: number): Cell => [String(n), n ? "warning" : "muted"];
   const key = (text: string): Cell => [text, "inverse"];
   const rail = (n: string, title: string, right = "") => {
     const label = fit(title, width - 6);
@@ -182,8 +178,8 @@ export function renderWatchFrame(
       ? [
           muted("    MIX  "),
           green("▰".repeat(active)),
-          ["▰".repeat(Math.max(0, slots - active - done)), "yellow-fg"],
-          ["▰".repeat(Math.min(done, slots - active)), "cyan-fg"],
+          ["▰".repeat(Math.max(0, slots - active - done)), "warning"],
+          ["▰".repeat(Math.min(done, slots - active)), "accent"],
         ]
       : [];
   lines.push(line(muted("EV/MIN  "), green(sparkline(rate)), `  ${rate.at(-1) ?? 0} now`, muted("  /  15m"), ...bar));
@@ -213,12 +209,12 @@ export function renderWatchFrame(
       const time = live ? compactTimestamp(session.startedAt) : formatWatchDuration(session.durationSeconds);
       lines.push(
         line(
-          [status, needsAttention ? "yellow-fg" : live ? "green-fg" : "cyan-fg"],
+          [status, needsAttention ? "warning" : live ? "success" : "accent"],
           pad(fit(session.tool, 9), 10),
           pad(fit(session.project ?? "-", projectWidth), projectWidth + 2),
           muted(wide ? pad(fit(session.sessionId, 9), 11) : ""),
           wide ? pad(time, 10) : "",
-          needsAttention ? [`${compactSessionLabel(session)}  `, "yellow-fg"] : "",
+          needsAttention ? [`${compactSessionLabel(session)}  `, "warning"] : "",
           detail,
         ),
       );
@@ -233,14 +229,14 @@ export function renderWatchFrame(
       if (!row) return [" ".repeat(half)];
       const counts = `${String(row.sessions).padStart(4)} ${String(row.events).padStart(6)} ${String(row.activeSessions).padStart(4)} !${row.attentionSessions}`;
       const nameWidth = Math.max(1, half - counts.length);
-      return [pad(fit(row.name, nameWidth - 1), nameWidth), [counts, row.attentionSessions ? "yellow-fg" : "cyan-fg"]];
+      return [pad(fit(row.name, nameWidth - 1), nameWidth), [counts, row.attentionSessions ? "warning" : "accent"]];
     };
     for (let i = 0; i < groupRows; i++)
       lines.push(line(...group(s.toolSummary[i]), muted(" ┃ "), ...group(s.projectSummary[i])));
   }
   rail(groupRows ? "04" : "03", "RECENT EVENTS", "NEWEST FIRST");
   if (!s.recentEvents.length) lines.push(line(muted("   Waiting for telemetry…")));
-  for (const event of s.recentEvents.slice(0, feedRows)) lines.push(colorizeRecentEvent(fit(event, width)));
+  for (const event of s.recentEvents.slice(0, feedRows)) lines.push(line([event, recentEventStyle(event)]));
   if (options.extra) {
     rail(groupRows ? "05" : "04", options.extra.label);
     for (const text of options.extra.lines.slice(-extraRows)) lines.push(line(text));
@@ -253,8 +249,8 @@ export function renderWatchFrame(
     muted("Esc exit"),
     wide ? "     " : "",
     wide ? green("● active  ") : "",
-    wide ? ["! attention  ", "yellow-fg"] : "",
-    wide ? ["✓ finished", "cyan-fg"] : "",
+    wide ? ["! attention  ", "warning"] : "",
+    wide ? ["✓ finished", "accent"] : "",
   );
   const height = Math.max(0, rows - 1);
   return [...lines.slice(0, height), ...Array(Math.max(0, height - lines.length)).fill(""), footer].join("\n");
@@ -279,115 +275,95 @@ export async function runWatchTui(
     throw new Error("watch --view tui requires an interactive terminal");
   }
 
-  const blessedModule = import.meta.require("blessed") as BlessedRuntimeModule;
-  const blessed = blessedModule.default ?? blessedModule;
-  const screen = blessed.screen({
-    smartCSR: true,
-    fullUnicode: true,
-    // Blessed delays title writes for up to five seconds under tmux, even after quit.
-    title: process.env.TMUX ? undefined : "Agent Smith Watch",
-  });
-
-  const frame = blessed.box({
-    parent: screen,
-    width: "100%",
-    height: "100%",
-    tags: true,
-    wrap: false,
-    style: { bg: "black", fg: "white" },
-  });
-  const dashboard = buildWatchDashboardSeed(paths, options);
-  const seedNote = options.tail && options.tail > 0 ? `seed: last ${options.tail} events` : "seed: full history";
-  let closed = false;
-  let errored = false;
+  if (options.signal?.aborted) return 0;
+  const { stdin, stdout } = process;
+  const wasRaw = stdin.isRaw;
+  const wasFlowing = stdin.readableFlowing;
+  const color = shouldUseColor({ isTTY: stdout.isTTY });
   const controller = new AbortController();
-  const externalAbort = () => {
-    close();
-  };
-
+  const { signal } = controller;
+  const close = () => controller.abort();
+  const dashboard = buildWatchDashboardSeed(paths, options);
+  const seed = options.tail && options.tail > 0 ? `seed: last ${options.tail} events` : "seed: full history";
+  let watchError = "";
   const render = () => {
-    const snapshot = snapshotWatchDashboard(dashboard.state, {
-      activeLimit: 8,
-      historyLimit: 10,
-      groupLimit: 6,
-    });
-
-    frame.setContent(
-      renderWatchFrame(snapshot, screen.cols, screen.rows, {
-        seed: seedNote,
-        extra: options.extraPane && readExtraPane(options.extraPane),
-      }),
-    );
-    screen.render();
+    if (signal.aborted) return;
+    const { columns, rows } = stdout;
+    const frame = watchError
+      ? `Watch error
+${fit(watchError, columns - 1)}
+Q to quit`
+      : renderWatchFrame(
+          snapshotWatchDashboard(dashboard.state, { activeLimit: 8, historyLimit: 10, groupLimit: 6 }),
+          columns,
+          rows,
+          {
+            color,
+            seed,
+            extra: options.extraPane && readExtraPane(options.extraPane),
+          },
+        );
+    stdout.write(`\x1b[H${frame.replaceAll("\n", "\x1b[K\r\n")}\x1b[J`);
   };
-
-  const tickInterval = setInterval(() => {
-    if (!closed && !errored) {
+  const onKey = (_text: string, key: Key) => {
+    if (key.name === "q" || key.name === "escape" || (key.ctrl && key.name === "c")) close();
+    if (key.name === "r" && !watchError && !signal.aborted) {
+      try {
+        Object.assign(dashboard, buildWatchDashboardSeed(paths, options));
+      } catch (error) {
+        watchError = String(error);
+      }
       render();
     }
-  }, 2000);
-
-  const close = () => {
-    if (closed) {
-      return;
-    }
-
-    closed = true;
-    clearInterval(tickInterval);
-    controller.abort();
-    screen.destroy();
   };
 
-  if (options.signal) {
-    if (options.signal.aborted) {
-      close();
-      return 0;
-    } else {
-      options.signal.addEventListener("abort", externalAbort, { once: true });
-    }
-  }
-
-  screen.key(["q", "escape", "C-c"], () => {
-    close();
-  });
-
-  screen.key(["r"], () => {
-    Object.assign(dashboard, buildWatchDashboardSeed(paths, options));
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const timer = setInterval(render, 2000);
+  let pendingFrame: ReturnType<typeof setImmediate> | undefined;
+  try {
+    options.signal?.addEventListener("abort", close);
+    for (const name of signals) process.on(name, close);
+    emitKeypressEvents(stdin);
+    stdin.setRawMode(true);
+    stdin.on("keypress", onKey);
+    stdin.resume();
+    stdout.on("resize", render);
+    stdout.write("\x1b[?1049h\x1b[?25l");
+    if (!process.env.TMUX) stdout.write("\x1b[22;0t\x1b]0;Agent Smith Watch\x07");
     render();
-  });
-
-  screen.on("resize", () => {
-    if (!errored && !closed) render();
-  });
-
-  render();
-
-  const watchTask = (async () => {
-    for await (const event of watchEvents(paths, {
-      tool: options.tool,
-      project: options.project,
-      pollMs: options.pollMs,
-      signal: controller.signal,
-      resume: dashboard,
-    })) {
-      applyEventToWatchDashboardState(dashboard.state, event);
-      render();
+    try {
+      for await (const event of watchEvents(paths, {
+        tool: options.tool,
+        project: options.project,
+        pollMs: options.pollMs,
+        signal,
+        resume: dashboard,
+      })) {
+        applyEventToWatchDashboardState(dashboard.state, event);
+        // A single poll can yield hundreds of events. Paint the batch once.
+        pendingFrame ??= setImmediate(() => {
+          pendingFrame = undefined;
+          render();
+        });
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        watchError = String(error);
+        render();
+        await once(signal, "abort");
+      }
     }
-  })().catch((error: unknown) => {
-    if (!closed) {
-      errored = true;
-      frame.setContent(
-        `{bold}Watch error{/bold}\n${escapeBlessedTagText(fit(String(error), screen.cols - 1))}\nQ to quit`,
-      );
-      screen.render();
-    }
-  });
-
-  await new Promise<void>((resolve) => {
-    screen.once("destroy", () => resolve());
-  });
-
-  options.signal?.removeEventListener("abort", externalAbort);
-  await watchTask;
+  } finally {
+    clearInterval(timer);
+    if (pendingFrame) clearImmediate(pendingFrame);
+    options.signal?.removeEventListener("abort", close);
+    for (const name of signals) process.off(name, close);
+    stdout.off("resize", render);
+    stdin.off("keypress", onKey);
+    if (!wasFlowing) stdin.pause();
+    stdin.setRawMode(wasRaw);
+    if (!process.env.TMUX) stdout.write("\x1b[23;0t");
+    stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l");
+  }
   return 0;
 }

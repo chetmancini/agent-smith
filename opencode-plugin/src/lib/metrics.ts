@@ -74,20 +74,6 @@ export function deriveSessionId(input: string): string {
   return createHash("sha256").update(input).digest("hex").slice(0, 12)
 }
 
-/**
- * Escape a string for safe JSON embedding
- * Handles backslash, double-quote, and ASCII control characters
- */
-export function jsonEscape(str: string): string {
-  return str
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, "\\n")
-    .replace(/\r/g, "\\r")
-    .replace(/\t/g, "\\t")
-    .replace(/[\x00-\x1f\x7f]/g, "") // Strip remaining control chars
-}
-
 function sanitizeMetricString(str: string): string {
   return str.replace(/[\x00-\x07\x0b\x0e-\x1f\x7f]/g, "")
 }
@@ -187,33 +173,6 @@ export function setSessionId(sessionId: string): void {
 
     const tsFile = join(dir, `.session_start_ts_${metricsSessionId}`)
     writeFileSync(tsFile, String(Math.floor(sessionStartTs / 1000)), { mode: 0o600 })
-  } catch {
-    // Silently ignore
-  }
-}
-
-/**
- * Get the current session ID
- */
-export function getSessionId(): string | null {
-  return metricsSessionId
-}
-
-/**
- * Restore session ID from a hint or persisted state
- */
-export function restoreSessionId(hint?: string): void {
-  if (hint) {
-    metricsSessionId = deriveSessionId(hint)
-    return
-  }
-
-  // Try to load from persisted state
-  try {
-    const stateFile = join(getMetricsDir(), `.current_session_${TOOL_NAME}`)
-    if (existsSync(stateFile)) {
-      metricsSessionId = readFileSync(stateFile, "utf-8").trim()
-    }
   } catch {
     // Silently ignore
   }

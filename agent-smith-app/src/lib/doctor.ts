@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { isDeepStrictEqual } from "node:util";
 import antigravityHooks from "../../../antigravity/hooks.json";
-import { geminiHomeDir, repoRootFromHere, type SupportedAgentTool, toolBinary } from "./agent-hosts";
+import { findBinary, geminiHomeDir, repoRootFromHere, type SupportedAgentTool, toolBinary } from "./agent-hosts";
 import { codexPluginInstalledInCache, personalMarketplaceHasAgentSmith } from "./codex-install";
 import { inspectPiInstall } from "./pi-install";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
@@ -120,48 +120,16 @@ function isExecutable(path: string): boolean {
   }
 }
 
-function findBinary(binary: string, env: NodeJS.ProcessEnv): string | null {
-  const pathValue = env.PATH ?? "";
-  for (const entry of pathValue.split(":")) {
-    if (!entry) {
-      continue;
-    }
-    const candidate = join(entry, binary);
-    if (isExecutable(candidate)) return candidate;
-  }
-  return null;
-}
-
-function codexHooksEnabled(configText: string): boolean {
+function parseCodexConfig(text: string) {
+  if (!text) return null;
   try {
-    const { features } = Bun.TOML.parse(configText) as { features?: { hooks?: boolean; codex_hooks?: boolean } };
-    return features?.hooks ?? features?.codex_hooks ?? true;
+    return Bun.TOML.parse(text) as {
+      features?: { hooks?: boolean; codex_hooks?: boolean };
+      projects?: Record<string, { trust_level?: string }>;
+    };
   } catch {
-    return false;
-  }
-}
-
-function codexRepoTrusted(configText: string, repoRoot: string): boolean {
-  const escaped = repoRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`^\\[projects\\."${escaped}"\\]$`, "m");
-  const section = extractTomlSection(configText, pattern);
-  return section ? /\btrust_level\s*=\s*"trusted"/.test(section) : false;
-}
-
-function extractTomlSection(text: string, headerPattern: RegExp): string | null {
-  const match = headerPattern.exec(text);
-  if (!match || match.index < 0) {
     return null;
   }
-
-  const start = match.index;
-  const remainder = text.slice(start);
-  const nextHeaderOffset = remainder.slice(match[0].length).search(/\n\[[^\n]+\]/);
-  if (nextHeaderOffset < 0) {
-    return remainder;
-  }
-
-  return remainder.slice(0, match[0].length + nextHeaderOffset + 1);
 }
 
 function opencodePluginConfigured(
@@ -331,6 +299,7 @@ function detectCodex(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult
   const home = homeDir(env);
   const configPath = join(home, ".codex", "config.toml");
   const configText = readText(configPath) ?? "";
+  const config = parseCodexConfig(configText);
   const repoManifest = join(repoRoot, ".codex-plugin", "plugin.json");
   const repoHooks = join(repoRoot, ".codex", "hooks.json");
   const repoMarketplace = join(repoRoot, ".agents", "plugins", "marketplace.json");
@@ -381,14 +350,14 @@ function detectCodex(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult
     makeCheck(
       "codex_hooks_enabled",
       "Codex hooks feature",
-      configText.length > 0 && codexHooksEnabled(configText),
+      config !== null && (config.features?.hooks ?? config.features?.codex_hooks ?? true),
       "Hooks enabled by configuration or default. Check /hooks for trust status.",
       "Check [features].hooks and TOML syntax in ~/.codex/config.toml",
     ),
     makeCheck(
       "codex_repo_trusted",
       "Trusted repo checkout",
-      configText.length > 0 && codexRepoTrusted(configText, repoRoot),
+      config?.projects?.[repoRoot]?.trust_level === "trusted",
       `${repoRoot} is trusted in ~/.codex/config.toml`,
       `${repoRoot} is not marked trusted in ~/.codex/config.toml`,
     ),

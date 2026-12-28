@@ -207,55 +207,11 @@ redact_settings_toml() {
 }
 
 read_redacted_settings_snapshot() {
-	local tool="$1"
-	local settings_path
-
+	local tool="${1:-claude}" settings_path
+	settings_path=$(agent_smith_first_existing_tool_config "$tool") || return 1
 	case "$tool" in
-	codex)
-		if settings_path=$(agent_smith_first_existing_tool_config codex); then
-			redact_settings_toml "$settings_path"
-			return $?
-		fi
-		return 1
-		;;
-	opencode)
-		if settings_path=$(agent_smith_first_existing_tool_config opencode); then
-			redact_settings_json "$settings_path"
-			return $?
-		fi
-		return 1
-		;;
-	gemini | antigravity)
-		if settings_path=$(agent_smith_first_existing_tool_config "$tool"); then
-			redact_settings_json "$settings_path"
-			return $?
-		fi
-		return 1
-		;;
-	pi)
-		if settings_path=$(agent_smith_first_existing_tool_config pi); then
-			redact_settings_json "$settings_path"
-			return $?
-		fi
-		return 1
-		;;
-	grok)
-		if settings_path=$(agent_smith_first_existing_tool_config grok); then
-			redact_settings_toml "$settings_path"
-			return $?
-		fi
-		return 1
-		;;
-	claude | "")
-		if settings_path=$(agent_smith_first_existing_tool_config claude); then
-			redact_settings_json "$settings_path"
-			return $?
-		fi
-		return 1
-		;;
-	*)
-		return 1
-		;;
+	codex | grok) redact_settings_toml "$settings_path" ;;
+	*) redact_settings_json "$settings_path" ;;
 	esac
 }
 
@@ -272,7 +228,7 @@ fi
 
 agent_smith_metrics_apply_reporting_views "$DB_FILE"
 
-escaped_tool_filter() {
+sql_escape() {
 	printf '%s' "$1" | sed "s/'/''/g"
 }
 
@@ -351,23 +307,15 @@ tool_supports_subagent_metrics() {
 	esac
 }
 
-# Build the session-filter subquery used by all metric queries.
-# When --project is set, restrict to sessions whose cwd basename matches.
-session_filter_subquery() {
-	local sql="SELECT tool, session_id FROM reporting_sessions WHERE started_at IS NOT NULL"
-	if [ -n "$TOOL_FILTER" ]; then
-		local escaped_tool
-		escaped_tool=$(escaped_tool_filter "$TOOL_FILTER")
-		sql="$sql AND tool = '${escaped_tool}'"
-	fi
-	if [ -n "$PROJECT_FILTER" ]; then
-		local escaped
-		escaped=$(printf '%s' "$PROJECT_FILTER" | sed "s/'/''/g")
-		sql="$sql AND project = '${escaped}'"
-	fi
-	sql="$sql ORDER BY started_at DESC LIMIT $SESSIONS"
-	printf '%s' "$sql"
-}
+session_query="SELECT tool, session_id FROM reporting_sessions WHERE started_at IS NOT NULL"
+if [ -n "$TOOL_FILTER" ]; then
+	session_query="$session_query AND tool = '$(sql_escape "$TOOL_FILTER")'"
+fi
+if [ -n "$PROJECT_FILTER" ]; then
+	session_query="$session_query AND project = '$(sql_escape "$PROJECT_FILTER")'"
+fi
+session_query="$session_query ORDER BY started_at DESC LIMIT $SESSIONS"
+session_scope="(tool, session_id) IN ($session_query)"
 
 # --- SQL Queries ---
 
@@ -379,10 +327,7 @@ query_tool_failures() {
             COUNT(DISTINCT session_id) as sessions_affected
         FROM reporting_events
         WHERE event_type = 'tool_failure'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY tool_name
         ORDER BY total_failures DESC
         LIMIT 15;
@@ -402,10 +347,7 @@ query_recent_failure_examples() {
             COALESCE(stdout_snippet, '') as stdout_snippet
         FROM reporting_events
         WHERE event_type = 'tool_failure'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         ORDER BY ts DESC
         LIMIT 12;
     " 2>/dev/null || echo "(no data)"
@@ -419,10 +361,7 @@ query_permission_denials() {
             COUNT(DISTINCT session_id) as sessions_affected
         FROM reporting_events
         WHERE event_type = 'permission_denied'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY tool_name
         ORDER BY denial_count DESC;
     " 2>/dev/null || echo "(no data)"
@@ -437,10 +376,7 @@ query_auto_permission_denials() {
             COUNT(DISTINCT session_id) as sessions_affected
         FROM events
         WHERE event_type = 'permission_auto_denied'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY tool_name, reason
         ORDER BY denial_count DESC;
     " 2>/dev/null || echo "(no data)"
@@ -454,10 +390,7 @@ query_permission_grants() {
             COUNT(DISTINCT session_id) as sessions_affected
         FROM reporting_events
         WHERE event_type = 'permission_granted'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY tool_name
         ORDER BY grant_count DESC;
     " 2>/dev/null || echo "(no data)"
@@ -472,10 +405,7 @@ query_test_loops() {
             test_command
         FROM reporting_events
         WHERE event_type = 'test_failure_loop'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY session_id
         ORDER BY max_failures DESC
         LIMIT 10;
@@ -487,13 +417,10 @@ query_clarifying_questions() {
         SELECT
             COUNT(*) as total_clarifications,
             COUNT(DISTINCT session_id) as sessions_with_clarification,
-            (SELECT COUNT(*) FROM ($(session_filter_subquery))) as total_sessions
+            (SELECT COUNT(*) FROM ($session_query)) as total_sessions
         FROM reporting_events
         WHERE event_type = 'clarifying_question'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          );
+          AND $session_scope;
     " 2>/dev/null || echo "(no data)"
 }
 
@@ -505,9 +432,7 @@ query_session_outcomes() {
             ROUND(AVG(duration_seconds), 0) as avg_duration_s,
             ROUND(MAX(duration_seconds), 0) as max_duration_s
         FROM reporting_sessions
-        WHERE (tool, session_id) IN (
-            $(session_filter_subquery)
-        )
+        WHERE $session_scope
         AND reason IS NOT NULL
         GROUP BY reason
         ORDER BY count DESC;
@@ -522,10 +447,7 @@ query_session_errors() {
             COUNT(DISTINCT session_id) as sessions_affected
         FROM reporting_events
         WHERE event_type = 'session_error'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY error
         ORDER BY total_errors DESC;
     " 2>/dev/null || echo "(no data)"
@@ -543,9 +465,7 @@ query_overview() {
             SUM(denial_count) as denials,
             SUM(auto_denial_count) as auto_denials
         FROM reporting_sessions
-        WHERE (tool, session_id) IN (
-            $(session_filter_subquery)
-        )
+        WHERE $session_scope
         GROUP BY tool
         ORDER BY sessions DESC;
     " 2>/dev/null || echo "(no data)"
@@ -564,9 +484,7 @@ query_project_breakdown() {
             ROUND(AVG(duration_seconds), 0) as avg_duration_s
         FROM reporting_sessions
         WHERE project IS NOT NULL
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY project
         ORDER BY sessions DESC
         LIMIT 20;
@@ -582,9 +500,7 @@ query_session_costs() {
             ROUND(MAX(estimated_cost_usd), 4) as max_cost_usd,
             ROUND(SUM(input_tokens + output_tokens + cache_read_tokens + cache_create_tokens), 0) as total_tokens
         FROM reporting_sessions
-        WHERE (tool, session_id) IN (
-            $(session_filter_subquery)
-        )
+        WHERE $session_scope
         AND estimated_cost_usd > 0;
     " 2>/dev/null || echo "(no data)"
 }
@@ -599,10 +515,7 @@ query_compressions() {
             ROUND(AVG(transcript_lines), 0) as avg_transcript_lines
         FROM reporting_events
         WHERE event_type = 'context_compression'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          );
+          AND $session_scope;
     " 2>/dev/null || echo "(no data)"
 }
 
@@ -615,10 +528,7 @@ query_file_edits() {
             SUM(COALESCE(CAST(json_extract(metadata, '$.lines_changed') AS INTEGER), 0)) as total_lines_changed
         FROM reporting_events
         WHERE event_type = 'file_edited'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY file_path
         ORDER BY edit_events DESC, total_lines_changed DESC
         LIMIT 15;
@@ -633,10 +543,7 @@ query_stop_failures() {
             COUNT(DISTINCT session_id) as sessions_affected
         FROM reporting_events
         WHERE event_type = 'stop_failure'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY error_type
         ORDER BY total DESC;
     " 2>/dev/null || echo "(no data)"
@@ -655,8 +562,7 @@ query_tool_success_rates() {
                 COUNT(*) as attempts
             FROM reporting_events
             WHERE event_type = 'tool_attempt'
-              $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-              AND (tool, session_id) IN ($(session_filter_subquery))
+              AND $session_scope
             GROUP BY tool_name
         ) a
         LEFT JOIN (
@@ -665,8 +571,7 @@ query_tool_success_rates() {
                 COUNT(*) as failures
             FROM reporting_events
             WHERE event_type = 'tool_failure'
-              $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-              AND (tool, session_id) IN ($(session_filter_subquery))
+              AND $session_scope
             GROUP BY tool_name
         ) f ON a.tool_name = f.tool_name
         ORDER BY a.attempts DESC;
@@ -681,10 +586,7 @@ query_subagent_usage() {
             COUNT(DISTINCT session_id) as sessions
         FROM reporting_events
         WHERE event_type = 'subagent_start'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY agent_type
         ORDER BY spawns DESC;
     " 2>/dev/null || echo "(no data)"
@@ -699,10 +601,7 @@ query_subagent_durations() {
             ROUND(MAX(duration_seconds), 0) as max_duration_s
         FROM reporting_events
         WHERE event_type = 'subagent_stop'
-          $(if [ -n "$TOOL_FILTER" ]; then printf "AND tool = '%s'" "$(escaped_tool_filter "$TOOL_FILTER")"; fi)
-          AND (tool, session_id) IN (
-              $(session_filter_subquery)
-          )
+          AND $session_scope
         GROUP BY agent_type
         ORDER BY completed DESC;
     " 2>/dev/null || echo "(no data)"

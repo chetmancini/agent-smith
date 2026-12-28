@@ -8,7 +8,6 @@ export interface EventFilters {
   tool?: string;
   project?: string;
   since?: string;
-  limit?: number;
 }
 
 export interface EventChunk {
@@ -155,17 +154,6 @@ export function readWatchTail(file: string, limit: number, filters: EventFilters
   } finally {
     closeSync(fd);
   }
-}
-
-export function readAllEvents(paths: AgentSmithPaths, filters: EventFilters = {}): AgentSmithEvent[] {
-  const { events } = readEventsSince(paths.eventsFile, 0);
-  const filtered = filterEvents(events, filters);
-
-  if (!filters.limit || filtered.length <= filters.limit) {
-    return filtered;
-  }
-
-  return filtered.slice(-filters.limit);
 }
 
 export function sessionKey(event: Pick<AgentSmithEvent, "tool" | "session_id">): string {

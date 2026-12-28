@@ -5,7 +5,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test"
 import { realpathSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 
 import { findTestForFile } from "../src/lib/test-runner.js"
@@ -30,64 +30,20 @@ describe("test-runner", () => {
   // ============================================================================
 
   describe("test file detection", () => {
-    test("returns null for .test.ts files", () => {
-      const testFile = join(tempDir, "foo.test.ts")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for .spec.ts files", () => {
-      const testFile = join(tempDir, "foo.spec.ts")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for .test.js files", () => {
-      const testFile = join(tempDir, "foo.test.js")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for .spec.js files", () => {
-      const testFile = join(tempDir, "foo.spec.js")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for files in __tests__ directory", () => {
-      const testsDir = join(tempDir, "__tests__")
-      mkdirSync(testsDir, { recursive: true })
-      const testFile = join(testsDir, "foo.ts")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for test_*.py files", () => {
-      const testFile = join(tempDir, "test_foo.py")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for *_test.py files", () => {
-      const testFile = join(tempDir, "foo_test.py")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for *_test.go files", () => {
-      const testFile = join(tempDir, "foo_test.go")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for *_spec.rb files", () => {
-      const testFile = join(tempDir, "foo_spec.rb")
-      writeFileSync(testFile, "test code")
-      expect(findTestForFile(testFile)).toBeNull()
-    })
-
-    test("returns null for *_test.rb files", () => {
-      const testFile = join(tempDir, "foo_test.rb")
+    test.each([
+      "foo.test.ts",
+      "foo.spec.ts",
+      "foo.test.js",
+      "foo.spec.js",
+      "__tests__/foo.ts",
+      "test_foo.py",
+      "foo_test.py",
+      "foo_test.go",
+      "foo_spec.rb",
+      "foo_test.rb",
+    ])("skips %s", (filename) => {
+      const testFile = join(tempDir, filename)
+      mkdirSync(dirname(testFile), { recursive: true })
       writeFileSync(testFile, "test code")
       expect(findTestForFile(testFile)).toBeNull()
     })

@@ -314,6 +314,30 @@ trust_level = "trusted"
     expect(codex?.checks.find((check) => check.id === "codex_plugin_installed")?.status).toBe("pass");
   });
 
+  test("reads Codex project trust from TOML values, ignoring comments and other projects", () => {
+    writeExecutable(join(binDir, "codex"));
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    const configPath = join(home, ".codex", "config.toml");
+    const project = `projects."${resolve(repoRoot)}"`;
+    const trustStatus = (toml: string) => {
+      writeFileSync(configPath, toml);
+      const codex = runDoctor({ repoRoot: resolve(repoRoot), env }).hosts.find((host) => host.host === "codex");
+      return codex?.checks.find((check) => check.id === "codex_repo_trusted")?.status;
+    };
+    expect(trustStatus(`${project}.trust_level = 'trusted'`)).toBe("pass");
+    expect(
+      trustStatus(`[${project}]
+# trust_level = "trusted"
+[projects.other]
+trust_level = "trusted"`),
+    ).toBe("fail");
+    expect(
+      trustStatus(`[${project}]
+trust_level = "trusted"
+[broken`),
+    ).toBe("fail");
+  });
+
   test("fails Codex when hooks are not enabled", () => {
     writeExecutable(join(binDir, "codex"));
     mkdirSync(join(home, ".codex"), { recursive: true });

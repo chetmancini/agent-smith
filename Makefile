@@ -35,7 +35,7 @@ APP_ARGS ?=
 TOOL_ARG := $(if $(TOOL),--tool $(TOOL),)
 VERSION ?=
 
-.PHONY: blood-build blood-package blood-package-test blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install antigravity-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
+.PHONY: blood-build blood-package blood-package-test blood-test blood-bench help quick-help _help deps app-install opencode-install shell-test test release-test app-test opencode-test app-format app-lint format-check typecheck app-typecheck opencode-typecheck build app-build opencode-build app-compile app-pack-check actionlint lint lint-files pre-push install-git-hooks version sync-version set-version release app-cli app-doctor demo refresh-schemas validate-agent-config codex-install pi-install grok-install antigravity-install agent-analyze agent-validate-schemas agent-upgrade-settings agent-loop improve loop dashboard review
 
 help:
 	@$(MAKE) --no-print-directory _help HELP_MODE=full
@@ -262,7 +262,9 @@ app-pack-check:
 format-check:
 	@$(MAKE) app-format
 
-lint:
+lint: lint-files actionlint
+
+lint-files:
 	find . -name '*.json' -not -path './.git/*' -print0 | xargs -0 -n1 jq empty
 	for file in skills/*/SKILL.md; do \
 		echo "Checking $$file"; \
@@ -280,7 +282,6 @@ lint:
 	$(SHELLCHECK) -x -P SCRIPTDIR agent-smith hooks/*.sh hooks/lib/*.sh scripts/*.sh scripts/lib/*.sh tests/setup_suite.bash
 	$(SHFMT) -d agent-smith hooks/*.sh hooks/lib/*.sh scripts/*.sh scripts/lib/*.sh tests/setup_suite.bash
 	$(MARKDOWNLINT) README.md agent-smith-blood/README.md commands/**/*.md skills/**/*.md
-	@$(MAKE) actionlint
 
 actionlint:
 	$(ACTIONLINT)

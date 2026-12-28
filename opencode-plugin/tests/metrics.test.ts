@@ -13,11 +13,9 @@ import { fileURLToPath } from "node:url"
 // Import the functions to test
 import {
   deriveSessionId,
-  jsonEscape,
   truncateStr,
   emitMetric,
   setSessionId,
-  getSessionId,
   metricsOnSessionStart,
   metricsOnSessionStop,
   metricsOnSessionError,
@@ -83,49 +81,6 @@ describe("metrics", () => {
     } catch {
       // Ignore cleanup errors
     }
-  })
-
-  // ============================================================================
-  // jsonEscape
-  // ============================================================================
-
-  describe("jsonEscape", () => {
-    test("handles plain strings", () => {
-      expect(jsonEscape("hello world")).toBe("hello world")
-    })
-
-    test("escapes double quotes", () => {
-      expect(jsonEscape('say "hello"')).toBe('say \\"hello\\"')
-    })
-
-    test("escapes backslashes", () => {
-      expect(jsonEscape("path\\to\\file")).toBe("path\\\\to\\\\file")
-    })
-
-    test("escapes newlines", () => {
-      expect(jsonEscape("line1\nline2")).toBe("line1\\nline2")
-    })
-
-    test("escapes tabs", () => {
-      expect(jsonEscape("col1\tcol2")).toBe("col1\\tcol2")
-    })
-
-    test("escapes carriage returns", () => {
-      expect(jsonEscape("before\rafter")).toBe("before\\rafter")
-    })
-
-    test("strips other control characters", () => {
-      // BEL (0x07), VT (0x0B), ESC (0x1B), DEL (0x7F)
-      expect(jsonEscape("a\x07b\x0Bc\x1Bd\x7Fe")).toBe("abcde")
-    })
-
-    test("produces valid JSON with all control chars", () => {
-      const nasty = 'quo"te back\\slash\nnew\rret\ttab\x07bel\x1Besc\x01soh'
-      const escaped = jsonEscape(nasty)
-      // Wrap in a JSON object and verify it parses
-      const json = `{"v":"${escaped}"}`
-      expect(() => JSON.parse(json)).not.toThrow()
-    })
   })
 
   // ============================================================================

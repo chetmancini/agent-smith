@@ -4,6 +4,7 @@ type Tone = "accent" | "info" | "success" | "warning" | "danger" | "muted";
 
 export interface TerminalTheme {
   enabled: boolean;
+  inverse: (text: string) => string;
   bold: (text: string) => string;
   dim: (text: string) => string;
   accent: (text: string) => string;
@@ -18,6 +19,7 @@ export interface TerminalTheme {
 const ansi = {
   reset: "\u001B[0m",
   bold: "\u001B[1m",
+  inverse: "\u001B[7m",
   dim: "\u001B[2m",
   cyan: "\u001B[36m",
   blue: "\u001B[34m",
@@ -75,6 +77,7 @@ export function createTerminalTheme(options: { color?: boolean } = {}): Terminal
 
   return {
     enabled,
+    inverse: (text) => wrap(enabled, ansi.inverse, text),
     bold: (text) => wrap(enabled, ansi.bold, text),
     dim: (text) => wrap(enabled, ansi.dim, text),
     accent: (text) => tone(text, "accent"),

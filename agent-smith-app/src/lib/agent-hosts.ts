@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -23,7 +23,27 @@ export function toolBinary(tool: SupportedAgentTool): string {
   return tool === "antigravity" ? "agy" : tool;
 }
 
-const PI_BUNDLED_SCHEMA_SOURCE = "bundled://schemas/pi-settings.schema.json";
+const hosts = {
+  claude: {
+    label: "Claude Code",
+    schema: "claude-code-settings",
+    url: "https://json.schemastore.org/claude-code-settings.json",
+  },
+  gemini: {
+    label: "Gemini CLI",
+    schema: "gemini-cli-settings",
+    url: "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json",
+  },
+  codex: { label: "Codex", schema: "codex-config", url: "https://developers.openai.com/codex/config-schema.json" },
+  opencode: { label: "OpenCode", schema: "opencode-config", url: "https://opencode.ai/config.json" },
+  pi: { label: "Pi", schema: "pi-settings", url: "bundled://schemas/pi-settings.schema.json" },
+  grok: { label: "Grok", schema: "grok-config", url: "bundled://schemas/grok-config.schema.json" },
+  antigravity: {
+    label: "Antigravity CLI",
+    schema: "antigravity-cli-settings",
+    url: "https://antigravity.google/schemas/v1/settings.json",
+  },
+} satisfies Record<SupportedAgentTool, { label: string; schema: string; url: string }>;
 
 export function findAgentSmithRepoRoot(startDir: string): string | null {
   let current = resolve(startDir);
@@ -71,24 +91,7 @@ export function geminiHomeDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export function findBinary(binary: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const pathValue = env.PATH ?? "";
-  for (const entry of pathValue.split(":")) {
-    if (!entry) {
-      continue;
-    }
-
-    const candidate = join(entry, binary);
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // keep scanning
-    }
-  }
-
-  return null;
+  return Bun.which(binary, { PATH: env.PATH ?? "" });
 }
 
 export function validateToolName(tool: string): tool is SupportedAgentTool {
@@ -133,14 +136,6 @@ export function existingToolConfigs(
   return toolConfigCandidates(tool, env, cwd).filter((candidate) => existsSync(candidate));
 }
 
-export function firstExistingToolConfig(
-  tool: SupportedAgentTool,
-  env: NodeJS.ProcessEnv = process.env,
-  cwd = process.cwd(),
-): string | null {
-  return existingToolConfigs(tool, env, cwd)[0] ?? null;
-}
-
 export function detectTool(
   explicitTool?: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -177,87 +172,27 @@ export function detectTool(
 }
 
 export function schemaUrl(tool: SupportedAgentTool): string {
-  switch (tool) {
-    case "claude":
-      return "https://json.schemastore.org/claude-code-settings.json";
-    case "antigravity":
-      return "https://antigravity.google/schemas/v1/settings.json";
-    case "gemini":
-      return "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json";
-    case "codex":
-      return "https://developers.openai.com/codex/config-schema.json";
-    case "opencode":
-      return "https://opencode.ai/config.json";
-    case "pi":
-      return PI_BUNDLED_SCHEMA_SOURCE;
-    case "grok":
-      // Grok uses TOML config; no public JSON schema published at time of integration.
-      // Schema-backed validation/upgrade can be added later if a schema becomes available.
-      return "bundled://schemas/grok-config.schema.json";
-  }
+  return hosts[tool].url;
 }
 
 export function toolLabel(tool: SupportedAgentTool): string {
-  switch (tool) {
-    case "claude":
-      return "Claude Code";
-    case "antigravity":
-      return "Antigravity CLI";
-    case "gemini":
-      return "Gemini CLI";
-    case "codex":
-      return "Codex";
-    case "opencode":
-      return "OpenCode";
-    case "pi":
-      return "Pi";
-    case "grok":
-      return "Grok";
-  }
+  return hosts[tool].label;
+}
+
+function schemaDir(env: NodeJS.ProcessEnv): string {
+  return join(homeDir(env), ".config", "agent-smith", "schemas");
 }
 
 export function schemaCachePath(tool: SupportedAgentTool, env: NodeJS.ProcessEnv = process.env): string {
-  const base = join(homeDir(env), ".config", "agent-smith", "schemas");
-  switch (tool) {
-    case "claude":
-      return join(base, "claude-code-settings.schema.json");
-    case "antigravity":
-      return join(base, "antigravity-cli-settings.schema.json");
-    case "gemini":
-      return join(base, "gemini-cli-settings.schema.json");
-    case "codex":
-      return join(base, "codex-config.schema.json");
-    case "opencode":
-      return join(base, "opencode-config.schema.json");
-    case "pi":
-      return join(base, "pi-settings.schema.json");
-    case "grok":
-      return join(base, "grok-config.schema.json");
-  }
+  return join(schemaDir(env), `${hosts[tool].schema}.schema.json`);
 }
 
 export function modelsDevSchemaCachePath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(homeDir(env), ".config", "agent-smith", "schemas", "models-dev-model.schema.json");
+  return join(schemaDir(env), "models-dev-model.schema.json");
 }
 
 export function schemaMetadataPath(tool: SupportedAgentTool, env: NodeJS.ProcessEnv = process.env): string {
-  const base = join(homeDir(env), ".config", "agent-smith", "schemas");
-  switch (tool) {
-    case "claude":
-      return join(base, "claude-code-settings.schema.metadata.json");
-    case "antigravity":
-      return join(base, "antigravity-cli-settings.schema.metadata.json");
-    case "gemini":
-      return join(base, "gemini-cli-settings.schema.metadata.json");
-    case "codex":
-      return join(base, "codex-config.schema.metadata.json");
-    case "opencode":
-      return join(base, "opencode-config.schema.metadata.json");
-    case "pi":
-      return join(base, "pi-settings.schema.metadata.json");
-    case "grok":
-      return join(base, "grok-config.schema.metadata.json");
-  }
+  return join(schemaDir(env), `${hosts[tool].schema}.schema.metadata.json`);
 }
 
 export function readJsonFile(path: string): unknown | null {

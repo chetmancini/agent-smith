@@ -9,14 +9,6 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { nativeBinary } from "./native.js"
 
-export interface TestResult {
-  found: boolean
-  testFile?: string
-  testCommand?: string
-  passed?: boolean
-  output?: string
-}
-
 interface SharedTestTarget {
   found?: boolean
   test_file?: string
@@ -59,43 +51,5 @@ export function findTestForFile(filePath: string, directory = dirname(resolve(fi
     }
   } catch {
     return null
-  }
-}
-
-/**
- * Run tests for a file and return the result
- */
-export async function runTestsForFile(
-  filePath: string,
-  $: (cmd: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
-): Promise<TestResult> {
-  const testInfo = findTestForFile(filePath)
-
-  if (!testInfo) {
-    return { found: false }
-  }
-
-  const { testFile, testCommand } = testInfo
-  const cmdString = testCommand.join(" ")
-
-  try {
-    const result = await $(cmdString)
-    const passed = result.exitCode === 0
-
-    return {
-      found: true,
-      testFile,
-      testCommand: cmdString,
-      passed,
-      output: passed ? result.stdout : result.stderr || result.stdout,
-    }
-  } catch (error) {
-    return {
-      found: true,
-      testFile,
-      testCommand: cmdString,
-      passed: false,
-      output: error instanceof Error ? error.message : String(error),
-    }
   }
 }

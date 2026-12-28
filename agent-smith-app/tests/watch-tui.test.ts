@@ -2,22 +2,19 @@ import { describe, expect, test } from "bun:test";
 
 import { createEvent } from "../src/lib/events";
 import { createWatchDashboardState, applyEventToWatchDashboardState, snapshotWatchDashboard } from "../src/lib/watch";
-import { colorizeRecentEvent, renderWatchFrame } from "../src/lib/watch-tui";
-
-describe("watch tui", () => {
-  test("marks automatic denials and session ends like their corresponding manual events", () => {
-    expect(colorizeRecentEvent("permission_auto_denied")).toBe("{yellow-fg}permission_auto_denied{/yellow-fg}");
-    expect(colorizeRecentEvent("session_end")).toBe("{cyan-fg}session_end{/cyan-fg}");
-  });
-
-  test("colorizes stop failures as failures", () => {
-    expect(colorizeRecentEvent("2026-04-21T12:00:00Z stop_failure command={foo}")).toBe(
-      "{red-fg}2026-04-21T12:00:00Z stop_failure command={open}foo{close}{/red-fg}",
-    );
-  });
-});
+import { renderWatchFrame } from "../src/lib/watch-tui";
 
 describe("watch frame", () => {
+  test("colors denials, session ends and failures while keeping literal braces", () => {
+    const snapshot = snapshotWatchDashboard(createWatchDashboardState());
+    snapshot.recentEvents = ["permission_auto_denied", "session_end", "stop_failure command={foo}"];
+    const frame = renderWatchFrame(snapshot, 80, 24, { color: true });
+    expect(frame).toContain("\x1b[33mpermission_auto_denied\x1b[0m");
+    expect(frame).toContain("\x1b[36msession_end\x1b[0m");
+    expect(frame).toContain("\x1b[31mstop_failure command={foo}\x1b[0m");
+    expect(Bun.stripANSI(frame)).toBe(renderWatchFrame(snapshot, 80, 24));
+  });
+
   test("keeps active sessions, history, recent events and shortcut keys visible after a resize", () => {
     const state = createWatchDashboardState();
     for (let i = 0; i < 24; i++) {
@@ -34,8 +31,8 @@ describe("watch frame", () => {
       [80, 24],
       [120, 40],
     ]) {
-      const frame = renderWatchFrame(snapshot, cols, rows);
-      const text = frame.replace(/\{[^}]+\}/g, "");
+      const frame = renderWatchFrame(snapshot, cols, rows, { color: true });
+      const text = Bun.stripANSI(frame);
       const lines = text.split("\n");
       expect(lines).toHaveLength(rows);
       expect(lines.every((line) => Bun.stringWidth(line) < cols)).toBe(true);
@@ -53,9 +50,9 @@ describe("watch frame", () => {
     const frame = renderWatchFrame(snapshot, 80, 24, {
       extra: { label: "{bold}Demo", lines: ["\x1b[2J{inverse}demo"] },
     });
-    expect(frame).toContain("{open}red-bg{close}tool_failure extra");
-    expect(frame).toContain("{open}bold{close}Demo");
-    expect(frame).toContain("{open}inverse{close}demo");
+    expect(frame).toContain("{red-bg}tool_failure extra");
+    expect(frame).toContain("{bold}Demo");
+    expect(frame).toContain("{inverse}demo");
     expect(frame).not.toContain("\x1b");
     expect(frame.split("\n")).toHaveLength(24);
   });
