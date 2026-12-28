@@ -1,18 +1,25 @@
 import { expect, test } from "bun:test";
-import { replayFrames } from "../src/lib/dashboard/replay";
+import { issueCategories } from "../src/lib/dashboard/coverage";
+import type { ReplayStep } from "../src/lib/dashboard/model";
+import { loadReplay, replayFrames } from "../src/lib/dashboard/replay";
 import { channels, createFeed } from "../src/lib/dashboard/feed";
 
+const kinds = new Set(issueCategories.keys());
+
 test("mark only the next matching attempt as a possible retry and require an explicit recovery", () => {
-  const frames = replayFrames([
-    ["01", "site", "tool_failure", "Edit"],
-    ["02", "other", "tool_attempt", "Edit"],
-    ["03", "site", "tool_attempt", "Read"],
-    ["04", "site", "tool_attempt", "Edit"],
-    ["05", "site", "tool_attempt", "Edit"],
-    ["06", "site", "test_failure_loop", ""],
-    ["07", "site", "test_recovered", ""],
-    ["08", "site", "session_stop", ""],
-  ]);
+  const { frames } = replayFrames(
+    [
+      ["01", "site", "tool_failure", "Edit"],
+      ["02", "other", "tool_attempt", "Edit"],
+      ["03", "site", "tool_attempt", "Read"],
+      ["04", "site", "tool_attempt", "Edit"],
+      ["05", "site", "tool_attempt", "Edit"],
+      ["06", "site", "test_failure_loop", ""],
+      ["07", "site", "test_recovered", ""],
+      ["08", "site", "session_stop", ""],
+    ],
+    kinds,
+  );
   expect(frames.map((row) => row.tone)).toEqual([
     "fault",
     "normal",
@@ -36,4 +43,48 @@ test("freeze a live channel in time order, using arrival order to break ties", (
   feed.receive([{ ...hit, seq: 5 }], 11);
   expect(steps.map((row) => row.seq)).toEqual([2, 1, 4]);
   expect(feed.cursor()).toBe(5);
+});
+
+test("issue links distinguish simultaneous failures within the selected date and project", () => {
+  const steps: ReplayStep[] = [
+    ["01", "site", "tool_failure", "Read"],
+    ["02", "site", "tool_attempt", "Read"],
+    ["02", "site", "tool_failure", "Edit"],
+    ["02", "site", "permission_denied", "Write"],
+    ["02", "other", "tool_failure", "Read"],
+  ];
+  const view = { from: "02", project: "site" };
+  const latest = replayFrames(steps, kinds, { ...view, issueFromEnd: 0 });
+  expect(latest.frames[0].tone).toBe("normal");
+  expect(latest.count).toBe(2);
+  expect(latest.frames[latest.start].operation).toBe("Write");
+  const prior = replayFrames(steps, kinds, { ...view, issueFromEnd: 1 });
+  expect(prior.frames[prior.start].operation).toBe("Edit");
+});
+
+test("live replay chooses one source by arrival sequence, even for late or tied events", async () => {
+  const signal = new AbortController().signal;
+  const buffer: ReplayStep[] = [
+    ["01", "site", "tool_attempt", "Edit"],
+    ["02", "site", "session_stop", ""],
+  ];
+  const source = { kind: "channel", channel: 2, instance: "boot", sequence: 9, buffer } as const;
+  const steps: ReplayStep[] = [["02", "site", "session_stop", ""]];
+  const get = (revision: string) =>
+    loadReplay(source, signal, async () => Response.json(steps, { headers: { "X-Smith-Revision": revision } }));
+  expect(await get("8")).toEqual({ steps: buffer, buffered: true });
+  expect(await get("9")).toEqual({ steps });
+  expect(await loadReplay(source, signal, async () => new Response(null, { status: 409 }))).toEqual({
+    steps: buffer,
+    buffered: true,
+  });
+});
+
+test("historical replay rejects stale and malformed responses without displaying a different session", async () => {
+  const source = { kind: "session", session: 2, generated: "date" } as const;
+  const signal = new AbortController().signal;
+  const stale = await loadReplay(source, signal, async () => new Response(null, { status: 409 }));
+  expect(stale).toEqual({ error: expect.stringContaining("report changed") });
+  const invalid = await loadReplay(source, signal, async () => Response.json([["01", null, "tool_failure", {}]]));
+  expect(invalid).toEqual({ error: expect.stringContaining("unavailable") });
 });

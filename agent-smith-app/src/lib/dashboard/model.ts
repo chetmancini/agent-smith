@@ -3,6 +3,8 @@
 import type { MetricKey, capabilitiesFor } from "./coverage";
 import type { Signal } from "../recommendations";
 
+export type DashboardFormat = "text" | "json" | "html";
+
 export interface Scope {
   tool?: string;
   project?: string;

@@ -327,26 +327,34 @@ metrics_on_test_result() {
 	local test_command="${2:-}"
 	local file_path="${3:-}"
 
-	local counter
+	local counter prior=0
 	counter=$(metrics_test_fail_counter_file)
+	if [ "$passed" = "1" ]; then
+		# Claim the streak before reading it. Only one concurrent pass can
+		# rename the counter, and later failures start a new streak.
+		[ -f "$counter" ] || return 0
+		local claimed
+		claimed=$(mktemp "$METRICS_DIR/.test-result.XXXXXXXX") || return 0
+		if ! mv -f "$counter" "$claimed" 2>/dev/null; then
+			rm -f "$claimed"
+			return 0
+		fi
+		counter=$claimed
+	fi
+	if [ -f "$counter" ]; then
+		prior=$(cat "$counter" 2>/dev/null || echo "0")
+		[[ $prior =~ ^[1-9][0-9]{0,9}$ ]] || prior=0
+	fi
 
 	if [ "$passed" = "1" ]; then
-		local prior=0
-		if [ -f "$counter" ]; then
-			prior=$(cat "$counter" 2>/dev/null || echo "0")
-		fi
-		rm -f "$counter" 2>/dev/null || return 0
-		if [[ -n "${METRICS_SESSION_ID:-}" && $prior =~ ^[1-9][0-9]*$ ]] && [ "$prior" -ge 3 ]; then
+		rm -f "$counter"
+		if [ -n "${METRICS_SESSION_ID:-}" ] && [ "$prior" -ge 3 ]; then
 			emit_metric "$(metrics_tool_name)" "test_recovered" "{\"failure_count\":${prior}}"
 		fi
 		return 0
 	fi
 
-	# Increment failure counter
-	local fail_count=1
-	if [ -f "$counter" ]; then
-		fail_count=$(($(cat "$counter" 2>/dev/null || echo "0") + 1))
-	fi
+	local fail_count=$((prior + 1))
 	printf '%s' "$fail_count" >"$counter" 2>/dev/null || true
 	_harden_path "$counter" 600
 

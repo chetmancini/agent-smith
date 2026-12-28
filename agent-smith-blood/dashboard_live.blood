@@ -58,10 +58,19 @@ priv fn monitor_events(m: Monitor, after: u64) -> str {
     out
 }
 
+// The public session numbers are valid only within one snapshot. Keep the
+// replay index and its snapshot together through each refresh.
+priv struct DashboardReport {
+    snapshot: str = "",
+    generated: str = "",
+    revision: u64 = 0,
+    tapes: Map<str, str> = Map.new(),
+    channels: Map<str, str> = Map.new(),
+}
+
 priv struct DashboardServer {
     report: DashboardReport = DashboardReport {},
     boot: str,
-    revision: u64 = 0,
     requested: bool = false,
     host: str,
     path: str,
@@ -95,13 +104,14 @@ priv fn dashboard_reply(mut server: DashboardServer, req: http.WireRequest, rx: 
         }
         let .Some(rows) = server.report.tapes.lookup(key) else { return http.Response.status(404) }
         return http.Response.ok(move rows).with_content_type("application/json")
+            .with_header("X-Smith-Revision", "${server.report.revision}")
     }
     if path != "${server.path}signals" { return http.Response.status(404) }
     server.requested = true
     let after = std.num.parse_u64(http.header_str_opt(req, rx, "x-smith-after") ?? "") ?? 0
     http.Response.ok(monitor_events(server.state.monitor, after)).with_content_type("application/json")
         .with_header("X-Smith-Instance", server.boot)
-        .with_header("X-Smith-Revision", "${server.revision}")
+        .with_header("X-Smith-Revision", "${server.report.revision}")
 }
 
 impl http.Handler for DashboardServer {
@@ -125,7 +135,21 @@ priv fn dashboard_browse(url: str) needs { std.sys.Process, std.sys.Stdio } {
 priv fn dashboard_refresh(dir: str, opts: ReportOptions, monitor: Monitor) -> DashboardReport
     needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, Error, std.json.Bad } {
     let _ = rollup(dir, false)?
-    dashboard_source(dir, opts, monitor.ids)?
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    dashboard_prepare(db, opts)?
+    let generated = now_iso()
+    let snapshot = dashboard_snapshot(db, opts, generated)?
+    let report = DashboardReport { generated: move generated, snapshot: move snapshot, revision: monitor.sequence }
+    let stmt = dashboard_tapes(db)?
+    defer Sql.finish(stmt)
+    while db_next(db, stmt)? {
+        let id = db_column(stmt, 0)
+        let key = watch_session_key(db_column(stmt, 2), db_column(stmt, 3))
+        if monitor.ids.lookup(key) is .Some(channel) { report.channels.insert("$channel", id.clone()) }
+        report.tapes.insert(move id, db_column(stmt, 1))
+    }
+    report
 }
 
 priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
@@ -159,7 +183,6 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
     }
     watch_poll(mut server.state, mut held, server.file, server.opts, true)?
     server.report = dashboard_refresh(dir, opts, server.state.monitor)?
-    server.revision = server.state.monitor.sequence
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, http.ServeOptions {
@@ -183,13 +206,10 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
             if cooldown > 0 { cooldown -= 1 }
             if server.requested && cooldown == 0 {
                 server.requested = false
-                if server.revision != server.state.monitor.sequence {
+                if server.report.revision != server.state.monitor.sequence {
                     cooldown = 10
                     let fresh: Option<DashboardReport> = try dashboard_refresh(dir, opts, server.state.monitor)
-                    if fresh is .Some(report) {
-                        server.report = move report
-                        server.revision = server.state.monitor.sequence
-                    }
+                    if fresh is .Some(report) { server.report = move report }
                 }
             }
         }

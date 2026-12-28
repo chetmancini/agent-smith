@@ -357,8 +357,8 @@ export function mountDashboard(
       ${m.coverage.find((row) => row.key === "usage")?.hosts.some((h) => h.note) ? "<p>Usage requires a compatible transcript and shell rollup.</p>" : ""}
     </section>`;
   }
-  const replayLink = (id: number, at?: string) =>
-    `<button class="replay-link" data-replay="${id}" ${at ? `data-at="${esc(at)}"` : ""} aria-label="Replay session ${id}${at ? " at this issue" : ""}">▶ #${id}</button>`;
+  const replayLink = (id: number, issue?: number) =>
+    `<button class="replay-link" data-replay="${id}" ${issue !== undefined ? `data-issue="${issue}"` : ""} aria-label="Replay session ${id}${issue !== undefined ? " at this issue" : ""}">▶ #${id}</button>`;
   function details(m: Summary) {
     if (tab === "Coverage") return coverageTable(m);
     const first = printing ? 0 : page * size;
@@ -371,7 +371,14 @@ export function mountDashboard(
         ${fixRows(fixes.slice(first, last))}${pager(fixes.length)}</section>`;
     }
     if (tab === "Issues") {
-      const issues = m.issues.filter((i) => (!category || i.kind === category) && (!session || i.id === session));
+      // Number before filtering or paging so each link targets the same issue on the tape.
+      const counts = new Map<number, number>();
+      const issues = [];
+      for (const item of m.issues) {
+        const position = counts.get(item.id) ?? 0;
+        counts.set(item.id, position + 1);
+        if ((!category || item.kind === category) && (!session || item.id === session)) issues.push({ item, position });
+      }
       return `<div class="grid even">${ranks("Issues by type", m.kinds, colors[3], true)}${ranks("Affected tools and operations", m.hotspots, colors[1])}</div>
         <section class="card"><div class="row"><h2>Issue log · ${num(issues.length)}</h2><div class="tools">${session ? `<button class="link" data-session="0">Session #${session} ×</button>` : ""}${select(
           "Type",
@@ -387,8 +394,8 @@ export function mountDashboard(
                 issues
                   .slice(first, last)
                   .map(
-                    (i) =>
-                      `<tr><td class="wraptext">${esc(i.kind)}${i.detail ? `<small class="detail">${esc(i.detail)}</small>` : ""}</td><td>${esc(i.operation)}</td><td>${replayLink(i.id, i.at)}</td><td>${agent(i.tool)}</td><td>${project(i.project)}</td><td>${time(i.at)}</td></tr>`,
+                    ({ item: i, position }) =>
+                      `<tr><td class="wraptext">${esc(i.kind)}${i.detail ? `<small class="detail">${esc(i.detail)}</small>` : ""}</td><td>${esc(i.operation)}</td><td>${replayLink(i.id, position)}</td><td>${agent(i.tool)}</td><td>${project(i.project)}</td><td>${time(i.at)}</td></tr>`,
                   )
                   .join(""),
               )
@@ -465,10 +472,8 @@ export function mountDashboard(
   }
 
   const content = get("content");
-  if (monitor) {
-    content.before(monitor);
-    monitor.addEventListener("replay", (event) => void replay((event as CustomEvent).detail));
-  }
+  if (monitor) content.before(monitor);
+  let report: Summary;
   let lastTab = tab;
   let lastMetric: Metric = metric;
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
@@ -485,6 +490,7 @@ export function mountDashboard(
     }
     inspectors.clear();
     const m = calculate(data, { tool, project: repo, days });
+    report = m;
     get("nav").innerHTML = tabs
       .map(
         (name, i) =>
@@ -613,17 +619,16 @@ export function mountDashboard(
     const attrs = button.dataset;
     if (attrs.replay) {
       const id = Number(attrs.replay);
-      const report = calculate(data, { tool, project: repo, days });
       const row = report.sessions.find((s) => s.name === id);
       if (row)
         void replay({
           title: `${row.tool} / Session #${id}`,
-          steps: data.replay?.[id],
-          session: id,
-          generated: data.generatedAt,
+          source: monitor
+            ? { kind: "session", session: id, generated: data.generatedAt }
+            : { kind: "offline", steps: data.replay?.[id] ?? [] },
           project: repo,
           from: report.from,
-          issueAt: attrs.at,
+          issueFromEnd: attrs.issue === undefined ? undefined : Number(attrs.issue),
         });
       return;
     }

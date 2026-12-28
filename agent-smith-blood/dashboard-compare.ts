@@ -215,7 +215,9 @@ async function checkLive(program: Program) {
       "X-Smith-Channel": String(initial[0].id),
       "X-Smith-Instance": (await request("signals")).headers.get("X-Smith-Instance") ?? "",
     };
-    assert.deepEqual(await (await request("replay", channel)).json(), steps);
+    const recording = await request("replay", channel);
+    assert.equal(recording.headers.get("X-Smith-Revision"), "3");
+    assert.deepEqual(await recording.json(), steps);
     assert.equal((await request("replay", { ...channel, "X-Smith-Instance": "stale" })).status, 409);
   } finally {
     child.kill("SIGTERM");

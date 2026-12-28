@@ -372,6 +372,7 @@ When `--include-settings` is enabled for agent-backed analysis, Agent Smith reda
 | `file_edited` | OpenCode edit telemetry fires |
 | `clarifying_question` | Prompt is vague or ambiguous |
 | `test_failure_loop` | Repeated test failures after edits |
+| `test_recovered` | First passing post-edit test after a session reaches three consecutive failures |
 | `context_compression` | Host compacts or compresses context |
 
 Older Claude Code and Gemini CLI hooks recorded permission prompts as `permission_denied`. Those historical entries remain unchanged because the prompt alone does not reveal the decision.

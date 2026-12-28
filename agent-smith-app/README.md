@@ -109,7 +109,7 @@ Reports include project names, tools, timestamps and recommendation titles. Sess
 
 ### Session replay
 
-Select an agent in the monitor and choose **Replay**. For older sessions, open **Sessions** and choose a numbered ▶ button. Choose the session number beside an issue in **Issues** to start at its timestamp. Drag the timeline or use the arrow keys to step through the frozen recording. **Play** advances by event, skipping idle time. The speed selector sets events per second. **Next issue** cycles through failures and denials. Press **Esc** to return to the dashboard.
+Select an agent in the monitor and choose **Replay**. For older sessions, open **Sessions** and choose a numbered ▶ button. Choose the session number beside an issue in **Issues** to start at that exact event. Drag the timeline or use the arrow keys to step through the frozen recording. **Play** advances by event, skipping idle time. The speed selector sets events per second. **Next issue** cycles through failures and denials. Press **Esc** to return to the dashboard.
 
 - **Possible retry** marks the next recorded attempt with the same tool and project after a failure. The command may differ. A subsequent attempt alone cannot establish success.
 - **Tests passed after loop** marks the first passing post-edit test run after three or more consecutive failures in a session. The hook records the previous failure count. The passing run may cover a different file or test. Older logs have no recovery markers.

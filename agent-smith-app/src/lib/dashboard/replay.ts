@@ -1,58 +1,84 @@
 import type { ReplayStep } from "./model";
 
-// Embedded in HTML. Never infer success from silence, a stop, or a later call.
-export function replayFrames(steps: ReplayStep[]) {
-  const failed = new Set<string>();
-  const issues = new Set([
-    "tool_failure",
-    "command_failure",
-    "permission_denied",
-    "permission_auto_denied",
-    "test_failure_loop",
-    "session_error",
-    "stop_failure",
-  ]);
-  return steps.map(([at, project, kind, operation]) => {
-    const key = JSON.stringify([project, operation]);
-    const issue = issues.has(kind);
-    const retry = kind === "tool_attempt" && !!operation && failed.delete(key);
-    if (operation && (kind === "tool_failure" || kind === "command_failure")) failed.add(key);
-    if (kind === "tool_success") failed.delete(key);
-    const tone = issue ? "fault" : retry ? "retry" : kind === "test_recovered" ? "recovery" : "normal";
-    const label = retry
-      ? "Possible retry"
-      : kind === "test_recovered"
-        ? "Tests passed after loop"
-        : kind.replaceAll("_", " ");
-    return { at, project, label, operation, tone, issue };
-  });
-}
-
-export interface ReplayRequest {
-  title: string;
-  steps?: ReplayStep[];
-  buffer?: ReplayStep[];
-  channel?: number;
-  instance?: string;
-  session?: number;
-  generated?: string;
-  from?: string;
-  issueAt?: string;
+interface ReplayWindow {
   project?: string;
+  from?: string;
+  // Issues are displayed newest first. Event timestamps need not be unique.
+  issueFromEnd?: number;
 }
 
-// Only live dashboards embed this transport.
-export function loadReplay(source: ReplayRequest, controller: AbortController) {
-  return fetch("replay", {
-    headers: source.channel
-      ? { "X-Smith-Channel": String(source.channel), "X-Smith-Instance": source.instance ?? "" }
-      : { "X-Smith-Session": String(source.session), "X-Smith-Snapshot": source.generated ?? "" },
-    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
-  });
+// Embedded in HTML. Never infer success from silence, a stop, or a later call.
+export function replayFrames(steps: ReplayStep[], issues: ReadonlySet<string>, view: ReplayWindow = {}) {
+  const failed = new Set<string>();
+  const positions: number[] = [];
+  const frames = steps
+    .filter(([at, project]) => (!view.project || project === view.project) && (!view.from || at >= view.from))
+    .map(([at, project, kind, operation], index) => {
+      const key = JSON.stringify([project, operation]);
+      const issue = issues.has(kind);
+      if (issue) positions.push(index);
+      const retry = kind === "tool_attempt" && !!operation && failed.delete(key);
+      if (operation && (kind === "tool_failure" || kind === "command_failure")) failed.add(key);
+      if (kind === "tool_success") failed.delete(key);
+      const tone = issue ? "fault" : retry ? "retry" : kind === "test_recovered" ? "recovery" : "normal";
+      const label = retry
+        ? "Possible retry"
+        : kind === "test_recovered"
+          ? "Tests passed after loop"
+          : kind.replaceAll("_", " ");
+      return { at, project, label, operation, tone, issue };
+    });
+  const start = view.issueFromEnd === undefined ? 0 : (positions.at(-1 - view.issueFromEnd) ?? 0);
+  return { frames, start, count: positions.length };
+}
+
+type LiveSource =
+  | { kind: "channel"; channel: number; instance: string; sequence: number; buffer: ReplayStep[] }
+  | { kind: "session"; session: number; generated: string };
+type ReplayRequest = ReplayWindow & {
+  title: string;
+  source: LiveSource | { kind: "offline"; steps: ReplayStep[] };
+};
+type Tape = { steps: ReplayStep[]; buffered?: boolean } | { error: string };
+
+// Only live dashboards embed this transport. Use a single frozen source when
+// the report trails the monitor, even if the latest arrival has an older date.
+export async function loadReplay(
+  source: LiveSource,
+  signal: AbortSignal,
+  request: (url: string, init: RequestInit) => Promise<Response> = fetch,
+): Promise<Tape> {
+  try {
+    const response = await request("replay", {
+      headers:
+        source.kind === "channel"
+          ? { "X-Smith-Channel": String(source.channel), "X-Smith-Instance": source.instance }
+          : { "X-Smith-Session": String(source.session), "X-Smith-Snapshot": source.generated },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    });
+    if (source.kind === "session" && response.status === 409)
+      return { error: "The report changed. Close replay and select the session again." };
+    if (!response.ok) throw Error("Replay unavailable");
+    if (source.kind === "channel") {
+      const revision = Number(response.headers.get("X-Smith-Revision"));
+      if (!Number.isSafeInteger(revision) || revision < source.sequence)
+        return { steps: source.buffer, buffered: true };
+    }
+    const steps: unknown = await response.json();
+    const valid = (step: unknown): step is ReplayStep =>
+      Array.isArray(step) &&
+      step.length === 4 &&
+      step.every((v, i) => typeof v === "string" || (i === 1 && v === null));
+    if (!Array.isArray(steps) || !steps.length || !steps.every(valid)) throw Error("Invalid replay");
+    return { steps };
+  } catch {
+    if (source.kind === "channel") return { steps: source.buffer, buffered: true };
+    return { error: "Replay unavailable. Check the dashboard connection and try again." };
+  }
 }
 
 // One frozen tape per open dialog. A fresh live snapshot can renumber sessions.
-export function createReplay(prepare: typeof replayFrames, load?: typeof loadReplay) {
+export function createReplay(prepare: typeof replayFrames, issues: ReadonlySet<string>, load?: typeof loadReplay) {
   const dialog = document.createElement("dialog");
   dialog.className = "replay";
   dialog.setAttribute("aria-labelledby", "replay-title");
@@ -86,7 +112,7 @@ export function createReplay(prepare: typeof replayFrames, load?: typeof loadRep
   const jump = get<HTMLButtonElement>(".jump");
   const rows = get(".frames");
   const status = get(".deck-status");
-  let frames: ReturnType<typeof prepare> = [];
+  let frames: ReturnType<typeof prepare>["frames"] = [];
   let index = 0;
   let timer: number | undefined;
   let request: AbortController | undefined;
@@ -163,58 +189,41 @@ export function createReplay(prepare: typeof replayFrames, load?: typeof loadRep
     }
   };
   get(".eject").onclick = () => dialog.close();
-  dialog.onclose = () => {
+  function reset() {
     request?.abort();
     pause();
     frames = [];
     rows.replaceChildren();
+  }
+  dialog.onclose = () => {
+    if (!dialog.open) reset();
   };
-  return async (source: ReplayRequest) => {
+  return async ({ title, source, ...view }: ReplayRequest) => {
     if (dialog.open) return;
-    get("#replay-title").textContent = source.title;
+    reset();
+    get("#replay-title").textContent = title;
     get(".deck").hidden = true;
     status.hidden = false;
     status.textContent = "Loading recorded events…";
     dialog.showModal();
     const controller = new AbortController();
     request = controller;
-    let steps = source.steps;
-    if (!steps && load) {
-      try {
-        const response = await load(source, controller);
-        if (response.status === 409 && !source.buffer) {
-          status.textContent = "The report changed. Close replay and select the session again.";
-          return;
-        }
-        if (!response.ok) throw Error();
-        steps = (await response.json()) as ReplayStep[];
-      } catch {
-        if (controller.signal.aborted) return;
-        if (!source.buffer) {
-          status.textContent = "Replay unavailable. Check the dashboard connection and try again.";
-          return;
-        }
-      }
+    const tape = source.kind === "offline" ? source : await load?.(source, controller.signal);
+    if (controller.signal.aborted || !dialog.open) return;
+    if (!tape || "error" in tape) {
+      status.textContent = tape?.error ?? "Replay unavailable.";
+      return;
     }
-    if (controller.signal.aborted) return;
-    // The monitor may have received newer events than the last completed
-    // rollup. Use one consistent source rather than guessing event identity.
-    if (source.buffer && (!steps?.length || (source.buffer.at(-1)?.[0] ?? "") > steps[steps.length - 1][0])) {
-      steps = source.buffer;
-      get("#replay-title").textContent = `${source.title} · Live buffer`;
-    }
-    frames = prepare(
-      (steps ?? []).filter(
-        ([at, project]) => (!source.project || project === source.project) && (!source.from || at >= source.from),
-      ),
-    );
+    if ("buffered" in tape && tape.buffered) get("#replay-title").textContent = `${title} · Live buffer`;
+    const prepared = prepare(tape.steps, issues, view);
+    frames = prepared.frames;
     if (!frames.length) {
       status.textContent = "No events recorded in this view.";
       return;
     }
     status.hidden = true;
     get(".deck").hidden = false;
-    const count = frames.filter((f) => f.issue).length;
+    const { count } = prepared;
     jump.disabled = !count;
     jump.textContent = count ? `Next issue ↓ (${count})` : "No issues";
     play.disabled = range.disabled = frames.length === 1;
@@ -229,6 +238,6 @@ export function createReplay(prepare: typeof replayFrames, load?: typeof loadRep
       return mark;
     });
     get(".marks").replaceChildren(...marks);
-    seek(source.issueAt ? frames.findIndex((frame) => frame.issue && frame.at === source.issueAt) : 0);
+    seek(prepared.start);
   };
 }

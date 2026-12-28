@@ -1,9 +1,10 @@
+import type { createReplay } from "./replay";
 import type { channels, createFeed, MonitorEvent } from "./feed";
 
 type Reading = ReturnType<typeof channels>;
 
 // Embedded in the live page. Monitor events and report revisions share one poll.
-export function monitor(feed: ReturnType<typeof createFeed>) {
+export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnType<typeof createReplay>) {
   const panel = document.createElement("section");
   panel.className = "monitor";
   const esc = (s: string) =>
@@ -48,17 +49,17 @@ export function monitor(feed: ReturnType<typeof createFeed>) {
   const replay = get<HTMLButtonElement>(".replay-link");
   replay.onclick = () => {
     const events = feed.selectedEvents();
-    if (!events.length) return;
-    panel.dispatchEvent(
-      new CustomEvent("replay", {
-        detail: {
-          title: `${name(events[0].agent)} / CH ${events[0].id}`,
-          channel: events[0].id,
-          instance,
-          buffer: events.map((hit) => [new Date(hit.at).toISOString(), hit.project, hit.kind, hit.operation]),
-        },
-      }),
-    );
+    if (!events.length || !instance) return;
+    void openReplay({
+      title: `${name(events[0].agent)} / CH ${events[0].id}`,
+      source: {
+        kind: "channel",
+        channel: events[0].id,
+        instance,
+        sequence: Math.max(...events.map((hit) => hit.seq)),
+        buffer: events.map((hit) => [new Date(hit.at).toISOString(), hit.project, hit.kind, hit.operation]),
+      },
+    });
   };
   const setCam = (on: boolean) => {
     camera.setAttribute("aria-pressed", String(on));

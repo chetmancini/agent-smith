@@ -1,23 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { sessionKey, watchProject } from "../store";
 import { watchEvents } from "../watch";
-import type { Snapshot } from "./model";
-import { collectDashboard } from "./data";
+import type { Scope } from "./model";
+import { collectLiveDashboard, safeLabel } from "./data";
 import { renderHtml } from "./html";
 import { monitorCapacity, type MonitorEvent } from "./feed";
 
 // The browser gets only projected events and a process-local channel number.
 // Scope the server before sending any data, even when the browser clears its filters.
-export async function serveDashboard(snapshot: Snapshot, details: boolean, launch: (url: string) => void) {
-  const { scope } = snapshot;
+export async function serveDashboard(scope: Scope, details: boolean, launch: (url: string) => void) {
   const instance = randomUUID();
-  let revision = 0;
   let retryAt = 0;
   const path = `/${randomUUID()}/`;
   const events: MonitorEvent[] = [];
   const ids = new Map<string, number>();
-  let sessions = new Map<number, number>();
   let seq = 0;
+  const refresh = () => ({ ...collectLiveDashboard(scope, details, ids), revision: seq });
+  let report = refresh();
   const headers = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -40,34 +39,32 @@ export async function serveDashboard(snapshot: Snapshot, details: boolean, launc
         const channel = req.headers.has("x-smith-channel");
         const stale = channel
           ? req.headers.get("x-smith-instance") !== instance
-          : req.headers.get("x-smith-snapshot") !== snapshot.generatedAt;
+          : req.headers.get("x-smith-snapshot") !== report.snapshot.generatedAt;
         if (stale) return new Response(null, { status: 409 });
         const key = req.headers.get(channel ? "x-smith-channel" : "x-smith-session") ?? "";
-        const id = channel ? sessions.get(Number(key)) : Number(key);
-        const steps = /^[1-9]\d*$/.test(key) && id ? snapshot.replay?.[id] : undefined;
-        return steps ? Response.json(steps, { headers }) : new Response(null, { status: 404 });
+        const id = channel ? report.sessions.get(Number(key)) : Number(key);
+        const steps = /^[1-9]\d*$/.test(key) && id ? report.replay[id] : undefined;
+        return steps
+          ? Response.json(steps, { headers: { ...headers, "X-Smith-Revision": String(report.revision) } })
+          : new Response(null, { status: 404 });
       }
-      const report = { ...snapshot, replay: undefined };
-      if (url.pathname === `${path}snapshot`) return Response.json(report, { headers });
+      if (url.pathname === `${path}snapshot`) return Response.json(report.snapshot, { headers });
       if (url.pathname === path)
-        return new Response(renderHtml(report, true), {
+        return new Response(renderHtml(report.snapshot, true), {
           headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
         });
       if (url.pathname !== `${path}signals`) return new Response(null, { status: 404 });
-      if (seq !== revision && Date.now() >= retryAt) {
+      if (seq !== report.revision && Date.now() >= retryAt) {
         retryAt = Date.now() + 5000;
         try {
-          const links = new Map<number, number>();
-          snapshot = collectDashboard(undefined, scope, details, true, { ids, sessions: links });
-          sessions = links;
-          revision = seq;
+          report = refresh();
         } catch {
           // Keep the previous snapshot while SQLite is busy.
         }
       }
       const after = Number(req.headers.get("x-smith-after")) || 0;
       return Response.json(events.slice(Math.max(0, events.length + after - seq)), {
-        headers: { ...headers, "X-Smith-Revision": String(revision), "X-Smith-Instance": instance },
+        headers: { ...headers, "X-Smith-Revision": String(report.revision), "X-Smith-Instance": instance },
       });
     },
   });
@@ -91,7 +88,6 @@ export async function serveDashboard(snapshot: Snapshot, details: boolean, launc
       const key = sessionKey(event);
       const id = ids.get(key) ?? ids.size + 1;
       ids.set(key, id);
-      const op = event.metadata.tool_name;
       events.push({
         seq: ++seq,
         id,
@@ -99,7 +95,7 @@ export async function serveDashboard(snapshot: Snapshot, details: boolean, launc
         agent: event.tool,
         project: watchProject(event) ?? "",
         kind: event.event_type,
-        operation: typeof op === "string" && /^[\w.-]{1,64}$/.test(op) ? op : "",
+        operation: safeLabel(event.metadata.tool_name),
       });
       if (events.length > monitorCapacity) events.shift();
     }

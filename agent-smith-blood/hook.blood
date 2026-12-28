@@ -261,6 +261,29 @@ priv fn hook_line_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.I
     count
 }
 
+// Update the streak once per completed test. Concurrent passes must not
+// both claim the same recovery.
+priv fn hook_test_streak(dir: str, session: str, passed: bool) -> u64
+    needs { Sql, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let name = if session.is_empty() { ".test_fail_count" } else { ".test_fail_count_$session" }
+    let counter = std.path.join(dir, name)
+    if passed && !std.sys.Fs.exists(counter)? { return 0 }
+    if !passed { ensure_layout(dir)? }
+    std.sys.Fs.with_lock("$dir/.test-results.lock", .Exclusive) {
+        let exists = std.sys.Fs.exists(counter)?
+        let prior = if exists { std.num.parse_u64(std.sys.Fs.read_text(counter)?.trim()) ?? 0 } else { 0 }
+        if passed {
+            if exists { std.sys.Fs.remove(counter)? }
+            if session.is_empty() { 0 } else { prior }
+        } else {
+            let count = std.num.min(prior, 4294967295) + 1
+            std.sys.write_text(counter, "$count")?
+            protect(counter, 384)?
+            count
+        }
+    }?
+}
+
 priv fn hook_dispatch(dir: str, host: str, kind: str, payload: std.json.Value, test_run: Option<HookRun>)
     needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Clock }
     fails { Error, std.sys.IoError, std.Malformed } {
@@ -331,21 +354,10 @@ priv fn hook_dispatch(dir: str, host: str, kind: str, payload: std.json.Value, t
         },
         "test_result" => {
             let .Some(result) = test_run else { return }
-            let name = if saved.is_empty() { ".test_fail_count" } else { ".test_fail_count_$sid" }
-            let counter = std.path.join(dir, name)
-            let count = if std.sys.Fs.exists(counter)? { std.num.parse_u64(std.sys.Fs.read_text(counter)?.trim()) ?? 0 } else { 0 }
-            if result.passed {
-                if std.sys.Fs.exists(counter)? { std.sys.Fs.remove(counter)? }
-                // Record the end of an observed loop, never every passing test.
-                if count < 3 || saved.is_empty() { return }
-                event_type = "test_recovered"
-            } else {
-                ensure_layout(dir)?
-                count = std.num.min(count, 4294967295) + 1
-                std.sys.write_text(counter, "$count")?
-                protect(counter, 384)?
-                if count < 3 { return }
-                event_type = "test_failure_loop"
+            let count = hook_test_streak(dir, saved, result.passed)?
+            if count < 3 { return }
+            event_type = if result.passed { "test_recovered" } else { "test_failure_loop" }
+            if !result.passed {
                 hook_add(mut meta, "test_command", result.command, 300)
                 hook_add(mut meta, "file_path", result.file, 300)
             }
