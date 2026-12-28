@@ -148,6 +148,9 @@ function hooks() {
   run("typescript", "test-result", edit);
   run("typescript", "test-result", edit);
   run("blood", "test-result", edit);
+  writeFileSync(join(bin, "pytest"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  run("blood", "test-result", edit);
+  run("blood", "test-result", edit);
   run("blood", "session-stop", { stop_reason: "done" });
   run("blood", "session-start", { sessionId: "new-session", cwd: fixture });
   const next = readFileSync(active, "utf8");
@@ -162,13 +165,15 @@ function hooks() {
     [
       ["session_start", prior],
       ["test_failure_loop", prior],
+      ["test_recovered", prior],
       ["session_stop", prior],
       ["session_start", next],
       ["session_end", next],
     ],
   );
   assert.equal(events[1].metadata.failure_count, 3);
-  assert(events[2].metadata.duration_seconds >= 8);
+  assert.deepEqual(events[2].metadata, { failure_count: 3 });
+  assert(events[3].metadata.duration_seconds >= 8);
 }
 
 function demo(command: string[], path: string) {

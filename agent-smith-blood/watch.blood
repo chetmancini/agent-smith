@@ -63,7 +63,9 @@ priv fn watch_pad(s: str, width: u64) -> str {
     "$s${std.text.repeat(" ", width - n)}"
 }
 
-priv fn watch_key(e: Event) -> str { "${e.tool.len()}:${e.tool}${e.session_id}" }
+priv fn watch_session_key(tool: str, session: str) -> str { "${tool.len()}:$tool$session" }
+
+priv fn watch_key(e: Event) -> str { watch_session_key(e.tool, e.session_id) }
 
 priv struct WatchState {
     monitor: Monitor = Monitor {},

@@ -107,6 +107,16 @@ Switch the activity trace between sessions, tool calls and issues. Move over the
 
 Reports include project names, tools, timestamps and recommendation titles. Session numbers are local to the snapshot. By default the CLI omits commands, prompt text, raw errors and evaluation summaries. `--include-details` adds short issue and fix excerpts that may contain sensitive data. Browser filters only change what is visible. Use CLI filters to limit what goes into a file before sharing it.
 
+### Session replay
+
+Select an agent in the monitor and choose **Replay**. For older sessions, open **Sessions** and choose a numbered ▶ button. Choose the session number beside an issue in **Issues** to start at that exact event. Drag the timeline or use the arrow keys to step through the frozen recording. **Play** advances by event, skipping idle time. The speed selector sets events per second. **Next issue** cycles through failures and denials. Press **Esc** to return to the dashboard.
+
+- **Possible retry** marks the next recorded attempt with the same tool and project after a failure. The command may differ. A subsequent attempt alone cannot establish success.
+- **Tests passed after loop** marks the first passing post-edit test run after three or more consecutive failures in a session. The hook records the previous failure count. The passing run may cover a different file or test. Older logs have no recovery markers.
+- **Live buffer** means the latest report is behind or unavailable. Replay uses the selected channel’s share of the last 2,048 monitor events. Open it again after the next refresh for the stored history, which merges paired command and tool failures by call ID.
+
+The Sessions table respects browser filters. The live monitor uses the scope chosen at launch. Live dashboards request one session when you open replay. Saved HTML includes the scoped timelines for offline playback. Each step contains a timestamp, project label, event type and optional tool name. Replay never runs the recorded tools.
+
 ### Telemetry coverage
 
 Open **Coverage** in an offline report or run `agent-smith dashboard --tool codex` for a single host. The table compares the events recorded in the selected sessions with the default hooks and plugins in this version. Run `agent-smith doctor` to check the local installation.

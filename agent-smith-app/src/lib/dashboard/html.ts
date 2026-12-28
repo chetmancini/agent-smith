@@ -1,3 +1,4 @@
+import { issueCategories } from "./coverage";
 import crtCss from "./crt.css" with { type: "text" };
 import reportCss from "./report.css" with { type: "text" };
 import css from "./dashboard.css" with { type: "text" };
@@ -11,6 +12,8 @@ import { type Snapshot, summarize } from "./model";
 import { channels, createFeed, monitorCapacity } from "./feed";
 import { monitor } from "./monitor";
 import monitorCss from "./monitor.css" with { type: "text" };
+import replayCss from "./replay.css" with { type: "text" };
+import { createReplay, loadReplay, replayFrames } from "./replay";
 import { mountDashboard } from "./view";
 
 function face(name: string, weight: number, base64: string, license: string) {
@@ -26,7 +29,7 @@ export function dashboardDocument(serializedSnapshot: string, live = false): str
   const setup = live
     ? `
     const feed = (${createFeed.toString()})(${channels.toString()}, ${monitorCapacity});
-    const panel = (${monitor.toString()})(feed);`
+    const panel = (${monitor.toString()})(feed, replay);`
     : "";
   // Keep telemetry out of executable source and prevent a literal HTML end tag inside JSON.
   const payload = serializedSnapshot.replaceAll("<", "\\u003c");
@@ -40,6 +43,7 @@ ${face("IBM Plex Mono", 500, mono, monoLicense)}
 ${reportCss}
 ${crtCss}
 ${css}
+${replayCss}
 ${live ? monitorCss.replace("PORTRAIT", portrait.trim()) : ""}</style></head>
 <body class="intercept"><div class="glass" aria-hidden="true"></div>
 <header><div class="wrap">
@@ -50,7 +54,9 @@ ${live ? monitorCss.replace("PORTRAIT", portrait.trim()) : ""}</style></head>
 <main class="wrap"><div id="content"><noscript>Enable JavaScript to explore this local report.</noscript></div></main>
 <footer class="wrap"><div class="row"><span>Agent Smith / Local snapshot</span><span id="stamp"></span></div></footer>
 <script id="snapshot" type="application/json">${payload}</script>
-<script>${setup}
-(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), ${summarize.toString()}${live ? ", panel" : ""});</script>
+<script>
+const replay = (${createReplay.toString()})(${replayFrames.toString()}, new Set(${JSON.stringify([...issueCategories.keys()])})${live ? `, ${loadReplay.toString()}` : ""});
+${setup}
+(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), ${summarize.toString()}, replay${live ? ", panel" : ""});</script>
 </body></html>\n`;
 }

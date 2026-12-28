@@ -29,6 +29,16 @@ export function isMetric(kind: string): kind is MetricKey {
   return Object.hasOwn(metrics, kind);
 }
 
+export const issueCategories = new Map([
+  ["tool_failure", "Tool failure"],
+  ["command_failure", "Command failure"],
+  ["session_error", "Session error"],
+  ["stop_failure", "Stop failure"],
+  ["test_failure_loop", "Test loop"],
+  ["permission_denied", "Permission denied"],
+  ["permission_auto_denied", "Auto-denial"],
+]);
+
 export const signalByEvent: Partial<Record<MetricKey, Signal>> = {
   tool_failure: "failures",
   command_failure: "failures",

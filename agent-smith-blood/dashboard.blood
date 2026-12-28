@@ -12,8 +12,29 @@ priv fn dashboard_array(db: u64, mut out: std.json.Writer, key: str, sql: str)
     out.end_array()
 }
 
-priv fn dashboard_snapshot(db: u64, html: bool, generated: str) -> str
+// Both exports and live requests consume the same clipped, deduplicated
+// projection. The final two columns are only for host-side channel lookup.
+priv fn dashboard_tapes(db: u64) -> u64 needs { Sql } fails { Error } {
+    db_prepare(db, """
+        WITH ordered AS (
+          SELECT r.sid,r.at,r.project,
+            CASE WHEN length(r.kind) BETWEEN 1 AND 64 AND instr(r.kind,char(0))=0
+              AND r.kind NOT GLOB '*[^a-zA-Z0-9_.-]*' THEN r.kind ELSE 'event' END AS kind,
+            CASE WHEN length(r.operation) BETWEEN 1 AND 64 AND instr(r.operation,char(0))=0
+              AND r.operation NOT GLOB '*[^a-zA-Z0-9_.-]*' THEN r.operation ELSE '' END AS operation
+          FROM raw r
+          WHERE r.issue IS NOT NULL OR r.kind NOT IN ('tool_failure','command_failure')
+          ORDER BY r.sid,r.seq
+        ), tapes AS (
+          SELECT sid,json_group_array(json_array(at,project,kind,operation)) AS steps FROM ordered GROUP BY sid
+        )
+        SELECT i.id,t.steps,s.tool,s.session_id FROM tapes t JOIN ids i USING(sid) JOIN sessions s ON s.id=t.sid ORDER BY i.id
+        """)?
+}
+
+priv fn dashboard_snapshot(db: u64, opts: ReportOptions, generated: str) -> str
     needs { Sql } fails { Error, std.json.Bad } {
+    let html = opts.format == "html"
     let out = std.json.Writer.new()
     out.begin_object()
     out.field_str("generatedAt", generated)
@@ -44,27 +65,35 @@ priv fn dashboard_snapshot(db: u64, html: bool, generated: str) -> str
     dashboard_fix_rows(db, mut out, html)?
     dashboard_capabilities(db, mut out, html)?
     if !html { dashboard_summary(db, mut out)? }
+    if html && !opts.live {
+        let stmt = dashboard_tapes(db)?
+        defer Sql.finish(stmt)
+        out.key("replay")
+        out.begin_object()
+        while db_next(db, stmt)? {
+            out.key(db_column(stmt, 0))
+            out.raw(db_column(stmt, 1))?
+        }
+        out.end_object()
+    }
     out.end_object()
     out.finish()
 }
 
-priv fn dashboard_source(dir: str, opts: ReportOptions) -> str
-    needs { Sql, std.sys.Clock }
-    fails { Error, std.json.Bad } {
-    let db = db_open(std.path.join(dir, "rollup.db"))?
-    defer db_close(db)
+priv fn dashboard_prepare(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
     dashboard_events(db, opts)?
     dashboard_fixes(db)?
     dashboard_activity(db)?
     dashboard_coverage(db)?
-    let html = opts.format == "html"
-    dashboard_snapshot(db, html, now_iso())?
 }
 
 priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
     needs { Sql, std.sys.Clock }
     fails { Error, std.json.Bad } {
-    let source = dashboard_source(dir, opts)?
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    dashboard_prepare(db, opts)?
+    let source = dashboard_snapshot(db, opts, now_iso())?
     let html = opts.format == "html"
     if html {
         let template = dashboard_template()

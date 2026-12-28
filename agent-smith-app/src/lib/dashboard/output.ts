@@ -10,10 +10,10 @@ import type { CliIO } from "../../cli";
 import { createTerminalTheme, type TerminalTheme } from "../terminal-theme";
 import { renderHtml } from "./html";
 import { serveDashboard } from "./live";
-import { type Snapshot, summarize } from "./model";
+import { collectDashboard } from "./data";
+import { type DashboardFormat, type Scope, summarize } from "./model";
 import { renderTerminal } from "./terminal";
 
-export type DashboardFormat = "text" | "json" | "html";
 type Output = Pick<CliIO, "stdout" | "stderr">;
 
 function save(file: string, content: string) {
@@ -32,15 +32,15 @@ function launchBrowser(file: string) {
   };
 }
 
-export async function openDashboard(data: Snapshot, live: boolean, io: Output, details = false): Promise<number> {
+export async function openDashboard(scope: Scope, live: boolean, io: Output, details = false): Promise<number> {
   if (live)
-    return serveDashboard(data, details, (url) => {
+    return serveDashboard(scope, details, (url) => {
       io.stdout(`Live dashboard: ${url}\nPress Ctrl+C to stop.\n`);
       const { reason } = launchBrowser(url);
       if (reason) io.stderr(`Browser launch failed (${reason}). Open the URL above.\n`);
     });
   const file = resolve(tmpdir(), `agent-smith-${randomUUID()}.html`);
-  save(file, renderHtml(data));
+  save(file, renderHtml(collectDashboard(undefined, scope, details)));
   const { launcher, reason } = launchBrowser(file);
   if (reason) {
     io.stderr(`Could not open the dashboard with ${launcher} (${reason}). Open this file in your browser.\n${file}\n`);
@@ -51,12 +51,14 @@ export async function openDashboard(data: Snapshot, live: boolean, io: Output, d
 }
 
 export function writeDashboard(
-  data: Snapshot,
+  scope: Scope,
+  details: boolean,
   format: DashboardFormat,
   output: string | undefined,
   io: Output,
   theme: TerminalTheme,
 ): number {
+  const data = collectDashboard(undefined, scope, details, format);
   let content: string;
   if (format === "html") content = renderHtml(data);
   else {

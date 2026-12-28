@@ -133,7 +133,7 @@ export function readAllEvents(paths: AgentSmithPaths, filters: EventFilters = {}
   return filtered.slice(-filters.limit);
 }
 
-export function sessionKey(event: AgentSmithEvent): string {
+export function sessionKey(event: Pick<AgentSmithEvent, "tool" | "session_id">): string {
   return JSON.stringify([event.tool, event.session_id]);
 }
 

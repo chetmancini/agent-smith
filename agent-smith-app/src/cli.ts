@@ -12,9 +12,8 @@ import {
   SUPPORTED_AGENT_TOOLS,
 } from "./lib/agent-hosts";
 import { installCodexPlugin } from "./lib/codex-install";
-import { collectDashboard } from "./lib/dashboard/data";
-import type { Scope } from "./lib/dashboard/model";
-import { type DashboardFormat, openDashboard, writeDashboard } from "./lib/dashboard/output";
+import type { DashboardFormat, Scope } from "./lib/dashboard/model";
+import { openDashboard, writeDashboard } from "./lib/dashboard/output";
 import { renderFullLoopDemo, runFullLoopDemo } from "./lib/demo";
 import { renderDoctorReport, runDoctor } from "./lib/doctor";
 import { createEvent } from "./lib/events";
@@ -331,9 +330,8 @@ function handleReport(
     return 0;
   }
 
-  const data = collectDashboard(resolvePaths(), scope, details);
-  if (command === "open") return openDashboard(data, live, io, details);
-  return writeDashboard(data, format, output, io, theme);
+  if (command === "open") return openDashboard(scope, live, io, details);
+  return writeDashboard(scope, details, format, output, io, theme);
 }
 
 async function handleImprovement(

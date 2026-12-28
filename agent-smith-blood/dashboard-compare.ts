@@ -126,6 +126,8 @@ async function checkLive(program: Program) {
   writeFileSync(
     file,
     `${[
+      // Shift the public session number without allocating a channel in the live window.
+      event("session_start", "codex", "site", "2019-12-31T00:00:00Z").replace("private-session", "private-older"),
       event("session_start", "claude"),
       event("session_start", "codex", "other"),
       event("session_start"),
@@ -195,6 +197,28 @@ async function checkLive(program: Program) {
     assert.equal(fresh.activity.length, 1);
     assert.equal(fresh.activity[0].calls, 1);
     assert.equal(fresh.activity[0].events, 3);
+    assert.notEqual(fresh.activity[0].id, initial[0].id);
+    assert(!fresh.replay, "live polls should not transfer every session");
+    const headers = { "X-Smith-Snapshot": fresh.generatedAt, "X-Smith-Session": String(fresh.activity[0].id) };
+    assert.equal((await request("../replay", headers)).status, 404);
+    assert.equal((await request("replay", { ...headers, Origin: "https://example.org" })).status, 403);
+    assert.equal((await request("replay", { ...headers, "X-Smith-Snapshot": "stale" })).status, 409);
+    assert.equal((await request("replay", { ...headers, "X-Smith-Session": "999" })).status, 404);
+    const tape = await (await request("replay", headers)).text();
+    assert(!tape.includes("private") && !tape.includes("2020-01"));
+    const steps = JSON.parse(tape);
+    assert.deepEqual(
+      steps.map((step: string[]) => step[2]),
+      ["session_start", "tool_attempt", "session_stop"],
+    );
+    const channel = {
+      "X-Smith-Channel": String(initial[0].id),
+      "X-Smith-Instance": (await request("signals")).headers.get("X-Smith-Instance") ?? "",
+    };
+    const recording = await request("replay", channel);
+    assert.equal(recording.headers.get("X-Smith-Revision"), "3");
+    assert.deepEqual(await recording.json(), steps);
+    assert.equal((await request("replay", { ...channel, "X-Smith-Instance": "stale" })).status, 409);
   } finally {
     child.kill("SIGTERM");
     await child.exited;
@@ -385,6 +409,14 @@ try {
         assert(!actual.includes("</script><private>"));
         assert(!actual.includes("hidden-session-"));
         assert(!actual.includes("hidden.md"));
+        assert(!actual.includes("same-call"));
+        if (args.length === 1 && args[0] === "dashboard") {
+          const steps = snapshot(actual, true).replay["1"];
+          assert.equal(steps.length, 9);
+          assert.deepEqual(steps[1].slice(1), ["site", "tool_attempt", "Bash"]);
+          assert.equal(steps[2][2], "command_failure");
+          assert(!steps.some((step: string[]) => step[2] === "tool_failure"));
+        }
       }
     }
   }

@@ -3,6 +3,8 @@
 import type { MetricKey, capabilitiesFor } from "./coverage";
 import type { Signal } from "../recommendations";
 
+export type DashboardFormat = "text" | "json" | "html";
+
 export interface Scope {
   tool?: string;
   project?: string;
@@ -47,7 +49,11 @@ export interface Fix extends Entry {
   detail?: string;
 }
 
+// Ordered by event time and ingestion order. No host session IDs or payloads.
+export type ReplayStep = [at: string, project: string | null, kind: string, operation: string];
+
 export interface Snapshot {
+  replay?: Record<number, ReplayStep[]>;
   capabilities: ReturnType<typeof capabilitiesFor>;
   generatedAt: string;
   scope: Scope;

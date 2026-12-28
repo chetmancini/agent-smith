@@ -43,11 +43,9 @@ test "dashboard hides ids and details, marks clipped sessions and separates miss
     provide { Sql } {
         let db = report_test_db()?
         defer db_close(db)
-        dashboard_events(db,ReportOptions { days: 2 })?
-        dashboard_fixes(db)?
-        dashboard_activity(db)?
-        dashboard_coverage(db)?
-        let raw = dashboard_snapshot(db, false, "2026-04-13T12:00:00Z")?
+        let opts = ReportOptions { days: 2 }
+        dashboard_prepare(db, opts)?
+        let raw = dashboard_snapshot(db, opts, "2026-04-13T12:00:00Z")?
         let doc = std.json.Cursor.new(raw)
         assert !raw.contains("private-session")
         assert !raw.contains("sensitive")
