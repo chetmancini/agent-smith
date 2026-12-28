@@ -56,7 +56,14 @@ The launcher, checkout hooks and local OpenCode plugin prefer the built executab
 
 ## Activity dashboard
 
-Run `agent-smith open --live` to watch local agents in your browser. Select a session to isolate its event tape. The monitor listens on a private loopback URL until you press Ctrl+C in the terminal. Keep that URL private. The snapshot below the monitor shows totals at launch.
+Run `agent-smith up` to open the live dashboard. The native CLI starts it in the background and prints a private loopback URL. Bookmark it or run `agent-smith up` again to reopen the same dashboard. Select a session to isolate its event tape. Historical totals refresh as new events arrive.
+
+- `agent-smith up --no-open` starts the dashboard without opening a browser.
+- `agent-smith down` stops it. Your bookmark works again after the next start.
+- On macOS, `agent-smith up --login` also enables startup at login. Use `agent-smith down --login` to stop it and disable login startup.
+- For a temporary, filtered dashboard, use `agent-smith open --live --tool codex` and press Ctrl+C to stop it.
+
+Keep the URL private. Each telemetry directory gets its own address. See [dashboard startup](agent-smith-blood/README.md#dashboard-startup) for service managers and troubleshooting.
 
 Run `agent-smith open` from any directory to open a fresh dashboard in your default browser. Use `agent-smith open --days 7` for the last week of activity. The native CLI writes a private HTML file and prints its path even if the browser launcher fails.
 

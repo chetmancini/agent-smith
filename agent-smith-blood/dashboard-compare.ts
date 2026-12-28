@@ -180,12 +180,83 @@ async function checkLive(program: Program) {
     assert.equal(changes[0].id, initial[0].id);
     assert.equal(changes[0].operation, "Edit");
     assert.deepEqual(await read(3), []);
+    assert.equal((await request("../snapshot")).status, 404);
+    assert.equal((await request("snapshot", { Origin: "https://example.org" })).status, 403);
+    for (let i = 0; i < 70; i++) {
+      const response = await request("signals");
+      assert(response.headers.get("X-Smith-Instance"));
+      if (response.headers.get("X-Smith-Revision") === "3") break;
+      await Bun.sleep(100);
+    }
+    const snapshot = await (await request("snapshot")).text();
+    assert(!snapshot.includes("private"));
+    const fresh = JSON.parse(snapshot);
+    assert.deepEqual(fresh.scope, { tool: "codex", project: "site", days: 2 });
+    assert.equal(fresh.activity.length, 1);
+    assert.equal(fresh.activity[0].calls, 1);
+    assert.equal(fresh.activity[0].events, 3);
   } finally {
     child.kill("SIGTERM");
     await child.exited;
     clearTimeout(kill);
   }
   assert.equal(child.exitCode, 0, `${program} failed to shut down cleanly`);
+}
+
+async function checkService() {
+  const folder = join(root, "service & test");
+  mkdirSync(folder);
+  const env = { HOME: root, METRICS_DIR: folder, PATH: folder };
+  const start = async (...args: string[]) => {
+    const child = Bun.spawn([...programs.blood, "up", ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+    const output = await new Response(child.stdout).text();
+    assert.equal(await child.exited, 0, await new Response(child.stderr).text());
+    const url = output.match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+\//)?.[0];
+    assert(url);
+    return url;
+  };
+  const stop = (...args: string[]) => {
+    const child = Bun.spawnSync([...programs.blood, "down", ...args], { cwd: root, env });
+    assert.equal(child.exitCode, 0, child.stderr.toString());
+  };
+  const launch = join(folder, process.platform === "darwin" ? "open" : "xdg-open");
+  const opened = join(folder, "opened");
+  writeFileSync(launch, '#!/bin/sh\nprintf "%s" "$1" > "$METRICS_DIR/opened"\n', { mode: 0o700 });
+  try {
+    const [url, second] = await Promise.all([start("--no-open"), start("--no-open")]);
+    assert.equal(url, second);
+    assert.equal(statSync(join(folder, ".dashboard-address")).mode & 0o777, 0o600);
+    assert(!readdirSync(folder).includes("opened"));
+    const instance = async () => (await fetch(`${url}signals`)).headers.get("X-Smith-Instance");
+    const first = await instance();
+    assert(first);
+    assert.equal(await start(), url);
+    assert.equal(readFileSync(opened, "utf8"), url);
+    assert.equal(await instance(), first);
+    assert.equal((await fetch(`${url}down`, { method: "POST" })).status, 403);
+    stop();
+    await assert.rejects(fetch(url, { signal: AbortSignal.timeout(1500) }));
+    stop();
+    // Simulate an unclean exit that left the readiness marker behind.
+    writeFileSync(join(folder, ".dashboard-ready"), "");
+    assert.equal(await start("--no-open"), url);
+    assert.notEqual(await instance(), first);
+    if (process.platform === "darwin") {
+      const plist = join(root, "Library/LaunchAgents/com.chetmancini.agent-smith.dashboard.plist");
+      for (let i = 0; i < 2; i++) assert.equal(await start("--login", "--no-open"), url);
+      const parsed = Bun.spawnSync(["/usr/bin/plutil", "-convert", "json", "-o", "-", plist]);
+      assert.equal(parsed.exitCode, 0, parsed.stderr.toString());
+      const job = JSON.parse(parsed.stdout.toString());
+      assert.equal(job.EnvironmentVariables.METRICS_DIR, folder);
+      assert.equal(job.RunAtLoad, true);
+      assert.deepEqual(job.ProgramArguments.slice(1), ["up", "--foreground"]);
+      stop("--login");
+      assert(!readdirSync(dirname(plist)).includes("com.chetmancini.agent-smith.dashboard.plist"));
+    }
+  } finally {
+    stop();
+  }
+  console.log("✓ native up, concurrent reuse, private stable URL, browser launch, restart and down");
 }
 
 function checkOpen() {
@@ -286,6 +357,7 @@ try {
   setup("reference");
   setup("blood");
   checkOpen();
+  await checkService();
   await Promise.all([checkLive("blood"), checkLive("reference")]);
   console.log("✓ live dashboard filters, private fields, incremental updates and shutdown");
   for (const args of [

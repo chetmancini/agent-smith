@@ -59,7 +59,10 @@ priv fn monitor_events(m: Monitor, after: u64) -> str {
 }
 
 priv struct DashboardServer {
-    page: str,
+    snapshot: str,
+    boot: str,
+    revision: u64 = 0,
+    requested: bool = false,
     host: str,
     path: str,
     file: str,
@@ -67,21 +70,31 @@ priv struct DashboardServer {
     state: WatchState = WatchState {},
 }
 
-priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response {
+priv fn dashboard_reply(mut server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response {
     let origin = "http://${server.host}"
     if req.head.method != .Get || http.header_str_opt(req, rx, "host") != .Some(server.host.clone()) ||
         (http.header_str_opt(req, rx, "origin") ?? origin.clone()) != origin { return http.Response.status(403) }
     let path = http.path(rx, req.head)
-    if path == server.path { return http.Response.ok(server.page.clone()).with_content_type("text/html; charset=utf-8") }
+    if path == server.path {
+        server.requested = true
+        let page = live_template().replace("__SMITH_SNAPSHOT__",server.snapshot.replace("<","\\u003c"))
+        return http.Response.ok(move page).with_content_type("text/html; charset=utf-8")
+    }
+    if path == "${server.path}snapshot" {
+        return http.Response.ok(server.snapshot.clone()).with_content_type("application/json")
+    }
     if path != "${server.path}signals" { return http.Response.status(404) }
+    server.requested = true
     let after = std.num.parse_u64(http.header_str_opt(req, rx, "x-smith-after") ?? "") ?? 0
     http.Response.ok(monitor_events(server.state.monitor, after)).with_content_type("application/json")
+        .with_header("X-Smith-Instance", server.boot)
+        .with_header("X-Smith-Revision", "${server.revision}")
 }
 
 impl http.Handler for DashboardServer {
     fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
     fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let response = dashboard_reply(h, req, rx)
+        let response = dashboard_reply(mut h, req, rx)
             .with_header("Cache-Control", "no-store")
             .with_header("Referrer-Policy", "no-referrer")
             .with_header("X-Frame-Options", "DENY")
@@ -91,18 +104,37 @@ impl http.Handler for DashboardServer {
     }
 }
 
-priv fn dashboard_live(dir: str, move page: str, opts: ReportOptions) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Random }
-    fails { std.sys.IoError, Error } {
-    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail Error { message: "Could not generate dashboard URL" } }
-    // IPv4 loopback only, with a fresh port and private URL per launch.
-    let listener = http.listen_on(2130706433, 0)?
+priv fn dashboard_browse(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let reason = dashboard_launch(if std.os.macos() { "open" } else { "xdg-open" }, url)
+    if !reason.is_empty() { std.sys.Stdio.eprintln("Browser launch failed ($reason). Open the URL above.") }
+}
+
+priv fn dashboard_refresh(dir: str, opts: ReportOptions) -> str
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, Error, std.json.Bad } {
+    let _ = rollup(dir, false)?
+    dashboard_source(dir, opts)?
+}
+
+priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
+    needs { Sql, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, Error, std.json.Bad } {
+    let file = "$dir/.dashboard-address"
+    let ready = "$dir/.dashboard-ready"
+    if persistent && std.sys.Fs.exists(ready)? { std.sys.Fs.remove(ready)? }
+    let address = if persistent && std.sys.Fs.exists(file)? { dashboard_address(dir)? } else {
+        let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail Error { message: "Could not generate dashboard URL" } }
+        DashboardAddress { port: 0, token: id.text() }
+    }
+    let listener = http.listen_on(2130706433, address.port) catch {
+        std.sys.IoError { .. } => fail Error { message: "Cannot bind dashboard on loopback port ${address.port}" }
+    }
     defer std.sys.Net.close_quiet(move listener)
-    let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
-    let path = "/${id.text()}/"
+    let port = std.sys.Net.local_port(listener)?
+    let host = "127.0.0.1:$port"
+    let path = "/${address.token}/"
     let url = "http://$host$path"
     let server = DashboardServer {
-        page: move page, host: move host, path: move path, file: std.path.join(dir, "events.jsonl"),
+        snapshot: "", boot: "${std.sys.Clock.wall().ns}", host: move host, path: move path, file: std.path.join(dir, "events.jsonl"),
         opts: WatchOptions { tool: opts.tool.clone(), project: opts.project.clone(), tail: monitor_capacity(), mode: .Monitor },
     }
     let held: Option<std.os.Fd> = .None
@@ -113,19 +145,40 @@ priv fn dashboard_live(dir: str, move page: str, opts: ReportOptions) -> u8
         server.opts.since = std.time.format_civil(std.time.utc(first), "%F")
     }
     watch_poll(mut server.state, mut held, server.file, server.opts, true)?
+    server.snapshot = dashboard_refresh(dir, opts)?
+    server.revision = server.state.monitor.sequence
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    std.sys.Stdio.write_out("Live dashboard: $url\nPress Ctrl+C to stop.\n")?
-    let reason = dashboard_launch(if std.os.macos() { "open" } else { "xdg-open" }, url)
-    if !reason.is_empty() { std.sys.Stdio.eprintln("Browser launch failed ($reason). Open the URL above.") }
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, http.ServeOptions {
         max_conns: 16, tick_ms: .Some(500), drain_ms: 500, config: http.Config { max_body: 1, idle_ms: 5000 },
     })?
     defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+    if persistent {
+        if address.port == 0 { dashboard_save(file, "$port/${address.token}")? }
+        dashboard_save(ready, "")?
+    }
+    defer { if persistent { let _ = try std.sys.Fs.remove(ready) } }
+    std.sys.Stdio.write_out("Live dashboard: $url\nPress Ctrl+C to stop.\n")?
+    if !persistent { dashboard_browse(url) }
+    let cooldown: u64 = 0
     while !reactor.is_drained() {
         let now = cycle.begin(mut reactor, mut transport, signals)?
         if cycle.due(reactor, now.ms).is_some() {
+            if persistent && !std.sys.Fs.exists(ready)? { break }
             watch_poll(mut server.state, mut held, server.file, server.opts, false)?
+            // Coalesce busy streams and avoid database work while no tab is watching.
+            if cooldown > 0 { cooldown -= 1 }
+            if server.requested && cooldown == 0 {
+                server.requested = false
+                if server.revision != server.state.monitor.sequence {
+                    cooldown = 10
+                    let fresh: Option<str> = try dashboard_refresh(dir, opts)
+                    if fresh is .Some(snapshot) {
+                        server.snapshot = move snapshot
+                        server.revision = server.state.monitor.sequence
+                    }
+                }
+            }
         }
         http.Reactor.dispatch_with_sockets(mut reactor, transport, mut server, now)?
         cycle.end(mut reactor, mut transport, now, .Continue)

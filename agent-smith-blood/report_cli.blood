@@ -62,6 +62,7 @@ pub fn reports(args: Vec<str>, dir: str) -> u8
         std.sys.Stdio.write_out("${open_usage()}\nOpen a fresh offline dashboard in your default browser. The private HTML file stays in the system temporary directory. Use --live to monitor local events until Ctrl+C.\n")?
         return 0
     }
+    if opts.live { return dashboard_live(dir, opts, false)? }
     let terminal = opts.output.is_empty() && opts.format == "text"
     if terminal { opts.width = report_width() }
     let _ = rollup(dir,false)?
@@ -71,7 +72,6 @@ pub fn reports(args: Vec<str>, dir: str) -> u8
     } else {
         dashboard_render(dir, opts)?
     }
-    if opts.live { return dashboard_live(dir, move content, opts)? }
     if args[0] == "open" { return dashboard_open(content)? }
     if terminal && report_colors() { std.sys.Stdio.write_out(report_style(content))? }
     else if opts.output.is_empty() { std.sys.Stdio.write_out(content)? }

@@ -1,0 +1,151 @@
+namespace smith
+
+priv struct DashboardAddress {
+    port: u16,
+    token: str,
+}
+
+// Never hand a URL from disk directly to the system launcher.
+priv fn dashboard_address(dir: str) -> DashboardAddress needs { std.sys.Fs } fails { Error } {
+    let file = "$dir/.dashboard-address"
+    let parts = (std.sys.Fs.read_text(file) ?? "").split("/")
+    if parts.len() == 2 {
+        let port = std.num.parse_u16(parts[0]) ?? 0
+        if port > 0 && (try std.Uuid.parse(parts[1])) is .Ok(id) {
+            return DashboardAddress { port, token: id.text() }
+        }
+    }
+    fail Error { message: "Invalid dashboard address in $file" }
+}
+
+// The server owns this lock until the listener closes. A crash releases it
+// automatically. The ready marker doubles as a local-only shutdown request.
+priv fn dashboard_running(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock("$dir/.dashboard.lock", .ExclusiveNonBlocking) { false } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true,
+        _ => ?
+    }
+}
+
+priv fn dashboard_start(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, Error } {
+    let cmd = std.sys.argv_command([std.sys.Process.self_path()?, "up", "--foreground"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    })?
+    let started = false
+    for _ in 0..600 {
+        if (child.try_wait() ?? .Some(.Unknown)).is_some() { break }
+        if std.sys.Fs.exists("$dir/.dashboard-ready") ?? false { started = true; break }
+        std.time.sleep(std.time.millis(50))
+    }
+    if started {
+        if std.sys.IoChild.detach(move child) is .Err(e) {
+            let std.sys.IoDetachError { child: owned, error } = move e
+            std.sys.IoChild.abort(move owned)
+            fail error
+        }
+        return
+    }
+    std.sys.IoChild.abort(move child)
+    fail Error { message: "Dashboard did not start. Run agent-smith up --foreground for details." }
+}
+
+priv fn dashboard_control(dir: str, stop: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Error } {
+    let ready = "$dir/.dashboard-ready"
+    let running = dashboard_running(dir)?
+    if !running || stop {
+        if std.sys.Fs.exists(ready)? { std.sys.Fs.remove(ready)? }
+    }
+    if stop {
+        if !running { return "Dashboard already stopped." }
+        for _ in 0..200 {
+            if !dashboard_running(dir)? { return "Dashboard stopped." }
+            std.time.sleep(std.time.millis(50))
+        }
+        fail Error { message: "Timed out waiting for the dashboard to stop" }
+    }
+    if !running { dashboard_start(dir)? }
+    if !std.sys.Fs.exists(ready)? || !dashboard_running(dir)? {
+        fail Error { message: "Dashboard is starting or stopping. Retry agent-smith up." }
+    }
+    let addr = dashboard_address(dir)?
+    "http://127.0.0.1:${addr.port}/${addr.token}/"
+}
+
+priv fn dashboard_xml(value: str) -> str fails { Error } {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 { fail Error { message: "Cannot register a login path containing control characters" } }
+    }
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// RunAtLoad starts the listener on the next login. No KeepAlive, so down
+// still stops it for the rest of the session. Never replace a custom job.
+priv fn dashboard_login(dir: str, stop: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Error } {
+    let label = "com.chetmancini.agent-smith.dashboard"
+    let folder = "${host_home()?}/Library/LaunchAgents"
+    let file = "$folder/$label.plist"
+    let binary = dashboard_xml(std.sys.Fs.resolve(std.sys.Process.self_path()?)?)?
+    let metrics = dashboard_xml(if std.path.is_abs(dir) { dir.clone() } else { std.path.join(host_cwd()?,dir) })?
+    let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+          <key>Label</key><string>$label</string>
+          <key>ProgramArguments</key><array>
+            <string>$binary</string><string>up</string><string>--foreground</string>
+          </array>
+          <key>EnvironmentVariables</key><dict><key>METRICS_DIR</key><string>$metrics</string></dict>
+          <key>RunAtLoad</key><true/>
+        </dict></plist>
+        """
+    if std.sys.Fs.exists(file)? {
+        if std.sys.Fs.lstat(file)?.kind != .File || (std.sys.Fs.read_text(file) ?? "") != plist {
+            fail Error { message: "Different login configuration at $file. Leaving it unchanged." }
+        }
+        if stop { std.sys.Fs.remove(file)? }
+    } else if !stop {
+        std.sys.Fs.make_dir_all(folder)?
+        dashboard_save(file, plist)?
+    }
+}
+
+priv fn dashboard_service(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError, Error, std.json.Bad } {
+    let stop = args[0] == "down"
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        std.sys.Stdio.write_out("agent-smith up [--no-open] [--login] | up --foreground\nStart or reopen the local dashboard. Use --no-open to skip the browser or --foreground to run under a supervisor.\nagent-smith down [--login]\nStop the local dashboard. On macOS, --login also enables or disables startup at login.\n")?
+        return 0
+    }
+    let login = args.contains("--login")
+    if login && !std.os.macos() { fail Error { message: "--login requires macOS. Use up --foreground with your service manager." } }
+    for i in 1..args.len() {
+        if args[i] == "--login" || (!stop && args[i] == "--no-open") { continue }
+        if !stop && args[i] == "--foreground" && args.len() == 2 { continue }
+        fail Error { message: "Invalid arguments. See agent-smith ${args[0]} --help" }
+    }
+    ensure_layout(dir)?
+    if args.contains("--foreground") {
+        return std.sys.Fs.with_lock("$dir/.dashboard.lock", .ExclusiveNonBlocking) {
+            dashboard_live(dir, ReportOptions { live: true, format: "html" }, true)?
+        }?
+    }
+    // Serialize concurrent CLI calls, including the handoff to a detached child.
+    let result = std.sys.Fs.with_lock("$dir/.dashboard-control.lock", .Exclusive) {
+        let was_running = login && !stop && dashboard_running(dir)?
+        let message = dashboard_control(dir, stop)?
+        if login {
+            errdefer { if !stop && !was_running { let _ : Option<str> = try dashboard_control(dir, true) } }
+            dashboard_login(dir, stop)?
+        }
+        message
+    }?
+    if login { std.sys.Stdio.write_out(if stop { "Login startup disabled.\n" } else { "Login startup enabled.\n" })? }
+    if stop { std.sys.Stdio.write_out("$result\n")?; return 0 }
+    std.sys.Stdio.write_out("Dashboard: $result\nStop with agent-smith down.\n")?
+    if !args.contains("--no-open") { dashboard_browse(result) }
+    0
+}

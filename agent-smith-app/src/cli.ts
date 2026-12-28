@@ -332,7 +332,7 @@ function handleReport(
   }
 
   const data = collectDashboard(resolvePaths(), scope, details);
-  if (command === "open") return openDashboard(data, live, io);
+  if (command === "open") return openDashboard(data, live, io, details);
   return writeDashboard(data, format, output, io, theme);
 }
 

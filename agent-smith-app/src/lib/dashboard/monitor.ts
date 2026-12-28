@@ -2,7 +2,7 @@ import type { channels, createFeed, MonitorEvent } from "./feed";
 
 type Reading = ReturnType<typeof channels>;
 
-// Embedded in the live page. Only the monitor polls, the report remains a snapshot.
+// Embedded in the live page. Monitor events and report revisions share one poll.
 export function monitor(feed: ReturnType<typeof createFeed>) {
   const panel = document.createElement("section");
   panel.className = "monitor";
@@ -319,24 +319,40 @@ export function monitor(feed: ReturnType<typeof createFeed>) {
     paint(data);
   };
 
+  let instance: string | null = null;
+  let revision: string | null = null;
   async function poll() {
-    let batch: MonitorEvent[];
     try {
       const res = await fetch("signals", {
         headers: { "X-Smith-After": String(feed.cursor()) },
         signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) throw Error("Watch disconnected");
-      batch = await res.json();
+      const boot = res.headers.get("X-Smith-Instance");
+      if (instance && instance !== boot) {
+        // A restarted server assigns fresh channel numbers and sequence IDs.
+        feed.reset();
+        revision = null;
+        instance = boot;
+        return;
+      }
+      instance = boot;
+      const batch: MonitorEvent[] = await res.json();
+      const { data, fresh } = feed.receive(batch, Date.now());
+      paint(data, fresh);
+      const next = res.headers.get("X-Smith-Revision");
+      if (next && next !== revision) {
+        const snapshot = await fetch("snapshot", { signal: AbortSignal.timeout(10000) });
+        if (!snapshot.ok) throw Error("Report unavailable");
+        panel.dispatchEvent(new CustomEvent("snapshot", { detail: await snapshot.json() }));
+        revision = next;
+      }
     } catch {
       feed.disconnect();
       paint();
-      return;
     } finally {
       setTimeout(poll, 1000);
     }
-    const { data, fresh } = feed.receive(batch, Date.now());
-    paint(data, fresh);
   }
   void poll();
   return panel;
