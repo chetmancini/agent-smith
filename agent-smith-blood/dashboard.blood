@@ -83,22 +83,29 @@ priv fn dashboard_snapshot(db: u64, opts: ReportOptions, generated: str) -> str
 priv fn dashboard_prepare(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
     dashboard_events(db, opts)?
     dashboard_fixes(db)?
-    dashboard_activity(db)?
+    dashboard_activity(db, opts.days > 0)?
     dashboard_coverage(db)?
 }
 
-priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
+priv fn dashboard_source(dir: str, opts: ReportOptions) -> str
     needs { Sql, std.sys.Clock }
     fails { Error, std.json.Bad } {
     let db = db_open(std.path.join(dir, "rollup.db"))?
     defer db_close(db)
     dashboard_prepare(db, opts)?
-    let source = dashboard_snapshot(db, opts, now_iso())?
-    let html = opts.format == "html"
-    if html {
-        let template = dashboard_template()
-        return template.replace("__SMITH_SNAPSHOT__",source.replace("<","\\u003c"))
-    }
+    dashboard_snapshot(db, opts, now_iso())?
+}
+
+priv fn dashboard_page(template: str, source: str) -> str {
+    if source.contains("<") { return template.replace("__SMITH_SNAPSHOT__",source.replace("<","\\u003c")) }
+    template.replace("__SMITH_SNAPSHOT__",source)
+}
+
+priv fn dashboard_render(dir: str, opts: ReportOptions) -> str
+    needs { Sql, std.sys.Clock }
+    fails { Error, std.json.Bad } {
+    let source = dashboard_source(dir, opts)?
+    if opts.format == "html" { return dashboard_page(dashboard_template(),source) }
     if opts.format == "json" { return "${std.json.format_pretty(source)?}\n" }
     dashboard_text(source, opts.width)?
 }

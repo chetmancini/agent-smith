@@ -41,6 +41,31 @@ test "watch wraps the filtered tail in order and discovers projects before selec
     }
 }
 
+test "JSON tail counts valid tool matches across blocks and resumes at the last LF" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let a = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{}}"#
+        let b = a.replace("session_start","tool_attempt")
+        let other = a.replace("pi","codex")
+        let payload = std.text.repeat("界", 50000)
+        let wide = b.replace("{}", "{\"text\":\"$payload\"}")
+        let prefix = "$a\n$wide\r\nbad\n$other\n\n$b\n"
+        std.sys.write_text("log", "$prefix$a")?
+        let opts = watch_options(["watch","--json","--tool","pi","--tail","2"], false)?
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        watch_poll(mut state, mut held, "log", opts, true)?
+        assert state.offset == prefix.len()
+        assert std.sys.Stdio.Capture.stdout_text()? == "$wide\n$b\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let writer = std.sys.Fs.open("log", .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.write_all(writer, "\n")?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "$a\n"
+    }
+}
+
 test "watch labels the bounded monitor tail from earlier and late starts outside its date window" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let start = r#"{"ts":"2026-01-01T00:00:00Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#

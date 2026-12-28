@@ -274,6 +274,52 @@ priv fn watch_events(fd: std.os.Fd, size: u64, start: u64, tool: str, visit: (mo
     }?
 }
 
+// JSON without project inheritance needs no session history. Find the last
+// complete record, then count valid matches backwards. Emit the selected
+// range forwards so a large --tail never holds that many decoded events.
+priv fn watch_json_range(fd: std.os.Fd, size: u64, opts: WatchOptions) -> Option<(u64, u64)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pos = size
+    let cursor: u64 = 0
+    let end: u64 = 0
+    let remaining = opts.tail
+    let block = std.bytes.Bytes.new()
+    while pos > 0 {
+        let n = std.num.min(pos, 65536)
+        pos -= n
+        block.clear()
+        // Fall back to the forward scanner if the file shrank under us.
+        if std.sys.Fs.read_at(fd, pos, n, mut block)? != n { return .None }
+        let bytes = block.view_of()
+        let i = n
+        while std.bytes.rfind_byte(bytes[0..i], 10) is .Some(lf) {
+            i = lf
+            let start = pos + lf + 1
+            if cursor == 0 {
+                cursor = start
+                if remaining == 0 { return .Some((cursor, cursor)) }
+            } else {
+                let event = if end <= pos + n {
+                    parse_event(std.bytes.trim_ascii(bytes[lf + 1..end - pos]))
+                } else {
+                    // Only a line spanning two or more blocks needs a separate read.
+                    let line = std.bytes.Bytes.new()
+                    if std.sys.Fs.read_at(fd, start, end - start, mut line)? != end - start { return .None }
+                    parse_event(std.bytes.trim_ascii(line.view_of()))
+                }
+                if event is .Some(e) {
+                    if opts.tool.is_empty() || opts.tool == e.tool {
+                        remaining -= 1
+                        if remaining == 0 { return .Some((start, cursor)) }
+                    }
+                }
+            }
+            end = start
+        }
+    }
+    .Some((0, cursor))
+}
+
 priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchOptions, seed: bool)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let size = std.sys.Fs.size(fd)?
@@ -282,11 +328,18 @@ priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchO
     if !seed && start == size { state.offset = size; return }
     let seed_only = seed && opts.tail == 0 && opts.mode != .Tui
     let limit = if seed { opts.tail } else { 0 }
+    let needs_projects = opts.mode != .Json || !opts.project.is_empty()
+    if seed && !needs_projects && opts.since.is_empty() {
+        if watch_json_range(fd, size, opts)? is .Some(range) {
+            let (first, last) = range
+            start = first
+            size = last
+            limit = 0
+        }
+    }
     let cursor = start
-
     // A bounded tail can learn projects while scanning and label the retained
     // events afterwards. Filtering or immediate output needs the index first.
-    let needs_projects = opts.mode != .Json || !opts.project.is_empty()
     let learn_in_tail = limit > 0 && opts.project.is_empty()
     if needs_projects && !learn_in_tail {
         cursor = watch_events(fd, size, start, opts.tool) { move event =>

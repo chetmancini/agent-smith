@@ -85,7 +85,7 @@ priv fn dashboard_reply(mut server: DashboardServer, req: http.WireRequest, rx: 
     let path = http.path(rx, req.head)
     if path == server.path {
         server.requested = true
-        let page = live_template().replace("__SMITH_SNAPSHOT__",server.report.snapshot.replace("<","\\u003c"))
+        let page = dashboard_page(live_template(),server.report.snapshot)
         return http.Response.ok(move page).with_content_type("text/html; charset=utf-8")
     }
     if path == "${server.path}snapshot" {

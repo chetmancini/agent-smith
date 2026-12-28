@@ -76,6 +76,18 @@ function fixture() {
       }
     }
   }
+  // A retry arrives inside the window for a call already counted on day one.
+  for (const event_type of ["tool_failure", "tool_attempt"]) {
+    lines.push(
+      JSON.stringify({
+        ts: "2026-04-16T01:00:00.000Z",
+        tool: "codex",
+        event_type,
+        session_id: "hidden-session-0",
+        metadata: { cwd: "/private/site", tool_name: "Edit", tool_use_id: "same-call" },
+      }),
+    );
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -348,6 +360,12 @@ exit "$LAUNCH_STATUS"
     const html = readFileSync(file, "utf8");
     const data = snapshot(html, true);
     assert.deepEqual(data.scope, { tool: "codex", project: "site", days: 10 });
+    const clipped = data.activity.find((row: { id: number }) => row.id === 1);
+    assert.equal(clipped.clipped, true);
+    assert.equal(clipped.events, 2);
+    assert.equal(clipped.issues, 0);
+    assert.equal(clipped.usage, undefined);
+    assert.deepEqual(data.replay["1"], [["2026-04-16T01:00:00.000Z", "site", "tool_attempt", "Edit"]]);
     assert(data.issues.some((issue: { detail?: string }) => issue.detail === "</script><private>"));
     assert(!html.includes("</script><private>"));
     const failed = invoke(program, [], 3);
