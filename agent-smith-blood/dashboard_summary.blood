@@ -22,9 +22,9 @@ priv fn dashboard_groups(key: str, order: str) -> str {
 priv fn dashboard_summary(db: u64, mut out: std.json.Writer)
     needs { Sql } fails { Error, std.json.Bad } {
     db_exec(db, """
-        CREATE UNIQUE INDEX activity_seq ON activity(seq);
         CREATE INDEX activity_session ON activity(id);
         CREATE INDEX activity_project ON activity(project);
+        CREATE UNIQUE INDEX day_key ON activity(sid,project,substr(at,1,10));
         CREATE INDEX activity_tool ON activity(tool);
         """)?
     report_fields(db, mut out, """

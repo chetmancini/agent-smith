@@ -46,23 +46,43 @@ priv fn consume(line: [u8], mut scan: Scan, visit: Event -> () fails E) fails E 
     }
 }
 
-pub fn scan_events(path: str, offset: u64, visit: Event -> () fails E) -> Scan
-    needs { std.sys.Fs } fails { std.sys.IoError, E } {
-    let result = Scan {}
-    let cursor = scan_lines(path, offset) { line => consume(line, mut result, visit)? }?
-    result.offset = cursor
-    result
+// Sample only committed bytes. Hash raw data because either boundary may
+// split UTF-8, and checkpoints must never contain transcript or event text.
+pub fn log_checkpoint(fd: std.os.Fd, offset: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset == 0 { return "" }
+    let head = std.num.min(offset, 128)
+    let tail = std.num.min(offset - head, 128)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, head, mut bytes)?
+    if tail > 0 { let _ = std.sys.Fs.read_at(fd, offset - tail, tail, mut bytes)? }
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
 }
 
-// Split at byte boundaries before decoding. Events and transcripts share this reader.
-pub fn scan_lines(path: str, offset: u64, visit: [u8] -> () fails E) -> u64
+priv fn event_checkpoint(fd: std.os.Fd, info: std.sys.Stat, offset: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset == 0 { return "" }
+    let digest = log_checkpoint(fd, offset)?
+    "$offset:${info.dev}:${info.inode}:$digest"
+}
+
+pub fn scan_events(path: str, offset: u64, checkpoint: str, visit: Event -> () fails E) -> (Scan, str)
     needs { std.sys.Fs } fails { std.sys.IoError, E } {
     let fd = std.sys.Fs.open(path, .Read) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return 0,
+        std.sys.IoError { kind: .NotFound, .. } => return (Scan {}, ""),
         _ => ?
     }
     defer std.sys.Fs.close_quiet(move fd)
-    scan_file_lines(fd, std.sys.Fs.size(fd)?, offset, visit)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    let start = offset
+    if offset > info.len || (!checkpoint.is_empty() && checkpoint != event_checkpoint(fd, info, offset)?) {
+        start = 0
+    }
+    let result = Scan {}
+    let cursor = scan_file_lines(fd, info.len, start) { line => consume(line, mut result, visit)? }?
+    result.offset = cursor
+    let next = if cursor == start && start > 0 && !checkpoint.is_empty() { checkpoint.clone() }
+        else { event_checkpoint(fd, info, cursor)? }
+    (result, move next)
 }
 
 // A watch poll can resolve out-of-order project names and select its tail on
@@ -168,7 +188,7 @@ pub fn append_event(dir: str, event: Event) needs { Sql, std.sys.Fs } fails { st
 test "only complete lines advance the byte cursor" {
     provide { std.sys.MemFs } {
         std.sys.write_text("events", "bad\n \r\npartial")?
-        let scan = scan_events("events", 0) { _ => () }?
+        let (scan, _) = scan_events("events", 0, "") { _ => () }?
         assert scan.offset == 7
         assert scan.count == 0
         assert scan.skipped == 1

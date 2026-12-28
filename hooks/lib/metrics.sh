@@ -110,9 +110,8 @@ normalize_hook_tool_name() {
 }
 
 metrics_test_fail_counter_file() {
-	local session_suffix="${METRICS_SESSION_ID:-}"
-	if [ -n "$session_suffix" ]; then
-		printf '%s' "${METRICS_DIR}/.test_fail_count_${session_suffix}"
+	if [ -n "${METRICS_SESSION_ID:-}" ]; then
+		printf '%s' "${METRICS_DIR}/.test_fail_count_$(metrics_host_key "$METRICS_SESSION_ID" "$(metrics_tool_name)")"
 	else
 		printf '%s' "${METRICS_DIR}/.test_fail_count"
 	fi
@@ -263,6 +262,7 @@ metrics_on_session_start() {
 	# so rollup can verify identity without exposing the file location.
 	local tp_hash=""
 	if [ -n "$transcript_path" ]; then
+		metrics_track_transcript "$transcript_path"
 		tp_hash=$(printf '%s' "$transcript_path" | shasum -a 256 2>/dev/null | cut -c1-12)
 	fi
 
@@ -632,11 +632,25 @@ metrics_on_subagent_stop() {
 }
 
 # Preserve the original Claude and legacy filenames.
-metrics_cost_key() {
+metrics_host_key() {
+	if [[ $1 == *_* || $2 == *_* ]]; then
+		printf '%s.%s' "${2:-claude}" "$1"
+		return
+	fi
 	case "$2" in
 	"" | claude) printf '%s' "$1" ;;
 	*) printf '%s_%s' "$2" "$1" ;;
 	esac
+}
+
+metrics_track_transcript() {
+	local path="$1" queue="${METRICS_DIR}/.transcript_paths" entry
+	[[ -n "$path" && "$path" != *$'\t'* && "$path" != *$'\n'* && "$path" != *$'\r'* ]] || return 0
+	printf -v entry '%s\t%s\t%s' "$METRICS_SESSION_ID" "$path" "$(metrics_tool_name)"
+	if ! grep -Fxq -- "$entry" "$queue" 2>/dev/null; then
+		printf '%s\n' "$entry" >>"$queue" 2>/dev/null || return 0
+		_harden_path "$queue" 600
+	fi
 }
 
 # Call from: hooks/session-stop.sh (per-turn, writes a durable cost snapshot)
@@ -655,8 +669,9 @@ snapshot_session_cost() {
 	[ -n "${METRICS_SESSION_ID:-}" ] || return 0
 
 	_ensure_metrics_dir
+	metrics_track_transcript "$transcript_path"
 	local cost_key
-	cost_key=$(metrics_cost_key "$METRICS_SESSION_ID" "$(metrics_tool_name)")
+	cost_key=$(metrics_host_key "$METRICS_SESSION_ID" "$(metrics_tool_name)")
 	local snapshot="${METRICS_DIR}/.cost_snapshot_${cost_key}"
 	local cursor_file="${METRICS_DIR}/.cost_cursor_${cost_key}"
 

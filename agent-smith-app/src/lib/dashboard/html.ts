@@ -8,7 +8,7 @@ import displayLicense from "./fonts/big-shoulders-display-OFL.txt" with { type: 
 import mono from "./fonts/ibm-plex-mono-latin-500-normal.woff2.base64" with { type: "text" };
 import monoLicense from "./fonts/ibm-plex-mono-OFL.txt" with { type: "text" };
 import portrait from "./intercept.jpg.base64" with { type: "text" };
-import { type Snapshot, summarize } from "./model";
+import { type Snapshot, selectWindow, summarizeWindow } from "./model";
 import { channels, createFeed, monitorCapacity } from "./feed";
 import { monitor } from "./monitor";
 import monitorCss from "./monitor.css" with { type: "text" };
@@ -55,8 +55,10 @@ ${live ? monitorCss.replace("PORTRAIT", portrait.trim()) : ""}</style></head>
 <footer class="wrap"><div class="row"><span>Agent Smith / Local snapshot</span><span id="stamp"></span></div></footer>
 <script id="snapshot" type="application/json">${payload}</script>
 <script>
+const selectWindow = ${selectWindow.toString()};
+const summarizeWindow = ${summarizeWindow.toString()};
 const replay = (${createReplay.toString()})(${replayFrames.toString()}, new Set(${JSON.stringify([...issueCategories.keys()])})${live ? `, ${loadReplay.toString()}` : ""});
 ${setup}
-(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), ${summarize.toString()}, replay${live ? ", panel" : ""});</script>
+(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), (source, scope) => summarizeWindow(selectWindow(source, scope), source.capabilities), replay${live ? ", panel" : ""});</script>
 </body></html>\n`;
 }

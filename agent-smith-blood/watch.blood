@@ -70,7 +70,7 @@ priv fn watch_key(e: Event) -> str { watch_session_key(e.tool, e.session_id) }
 priv struct WatchState {
     monitor: Monitor = Monitor {},
     offset: u64 = 0,
-    anchor: Vec<u8> = [],
+    anchor: str = "",
     projects: Map<str, str> = Map.new(),
     sessions: Map<str, WatchSession> = Map.new(),
     active: u64 = 0,
@@ -249,7 +249,7 @@ priv fn watch_poll(mut state: WatchState, mut held: Option<std.os.Fd>, file: str
                 if id.is_some() && id != std.sys.Fs.stat_fd(fd)?.file_id() {
                     watch_read(mut state, old, file, opts, false)?
                     state.offset = 0
-                    state.anchor.clear()
+                    state.anchor = ""
                 }
             }
         }
@@ -257,17 +257,14 @@ priv fn watch_poll(mut state: WatchState, mut held: Option<std.os.Fd>, file: str
     }
 }
 
-// Also detect a truncate-and-refill between polls when the inode survives.
-// The checkpoint is raw bytes because the window can split a UTF-8 code point.
-priv fn watch_anchor(fd: std.os.Fd, offset: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let size = std.num.min(offset, 128)
-    let bytes = std.bytes.Bytes.new()
-    if size > 0 { let _ = std.sys.Fs.read_at(fd, offset - size, size, mut bytes)? }
-    std.bytes.Bytes.into_vec(move bytes)
+priv fn watch_remember_project(mut state: WatchState, event: Event) {
+    let project = event_project(event)
+    if project.is_empty() { return }
+    let key = watch_key(event)
+    if !state.projects.contains(key) { state.projects.insert(move key, move project) }
 }
 
-// Both passes share the same snapshot, decoder and host filter. Transfer
-// ownership to the visitor so a bounded tail never clones large metadata.
+// Transfer ownership so a bounded tail never clones large metadata.
 priv fn watch_events(fd: std.os.Fd, size: u64, start: u64, tool: str, visit: (move Event) -> () fails E) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, E } {
     scan_file_lines(fd, size, start) { line =>
@@ -281,31 +278,29 @@ priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchO
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let size = std.sys.Fs.size(fd)?
     let start = state.offset
-    if size < start || watch_anchor(fd, start)? != state.anchor { start = 0 }
+    if size < start || log_checkpoint(fd, start)? != state.anchor { start = 0 }
     if !seed && start == size { state.offset = size; return }
     let seed_only = seed && opts.tail == 0 && opts.mode != .Tui
+    let limit = if seed { opts.tail } else { 0 }
     let cursor = start
 
-    // Resolve projects even when session_start arrives after related events.
-    // JSONL without a project filter never needs this index, even on startup.
-    if opts.mode != .Json || !opts.project.is_empty() {
+    // A bounded tail can learn projects while scanning and label the retained
+    // events afterwards. Filtering or immediate output needs the index first.
+    let needs_projects = opts.mode != .Json || !opts.project.is_empty()
+    let learn_in_tail = limit > 0 && opts.project.is_empty()
+    if needs_projects && !learn_in_tail {
         cursor = watch_events(fd, size, start, opts.tool) { move event =>
-            let project = event_project(event)
-            if !project.is_empty() {
-                let key = watch_key(event)
-                if !state.projects.contains(key) { state.projects.insert(move key, move project) }
-            }
+            watch_remember_project(mut state, event)
         }?
     } else if seed_only {
         cursor = scan_file_lines(fd, size, start) { _ => () }?
     }
 
     if !seed_only {
-        let limit = if seed { opts.tail } else { 0 }
         let tail: Vec<Event> = []
         let oldest: u64 = 0
         cursor = watch_events(fd, size, start, opts.tool) { move event =>
-            // parse_event normalizes UTC timestamps. Apply the date before taking the tail.
+            if needs_projects && learn_in_tail { watch_remember_project(mut state, event) }
             if !opts.since.is_empty() && std.text.cmp(event.ts, opts.since) == .Less { return }
             if opts.project.is_empty() || watch_project(state, event) == opts.project {
                 if limit == 0 { watch_show(mut state, event, opts.mode)? }
@@ -321,7 +316,7 @@ priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchO
         for i in 0..tail.len() { watch_show(mut state, tail[(oldest + i) % tail.len()], opts.mode)? }
     }
     state.offset = cursor
-    state.anchor = watch_anchor(fd, cursor)?
+    state.anchor = log_checkpoint(fd, cursor)?
 }
 
 pub fn live(args: Vec<str>, dir: str) -> u8

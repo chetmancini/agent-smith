@@ -6,9 +6,9 @@ import { resolvePaths } from "./paths";
 import {
   type EventFilters,
   filterEvents,
-  readEventsSince,
+  type LogCursor,
   readWatchTail,
-  seedWatchProjects,
+  scanLog,
   sessionKey,
   watchProject,
 } from "./store";
@@ -18,8 +18,7 @@ export interface WatchOptions extends Pick<EventFilters, "tool" | "project" | "s
   tail?: number;
   pollMs?: number;
   signal?: AbortSignal;
-  startOffset?: number;
-  projects?: Map<string, string>;
+  resume?: WatchResume;
 }
 
 const failureEventTypes = new Set(["tool_failure", "command_failure", "session_error", "stop_failure"]);
@@ -108,10 +107,15 @@ export interface WatchDashboardState {
   eventTimestampStart: number;
 }
 
-export interface WatchDashboardSeed {
-  state: WatchDashboardState;
-  nextOffset: number;
+// The TUI can replace the snapshot between polls. Its project index and
+// cursor must always advance together with the visible history.
+interface WatchResume {
+  cursor: LogCursor;
   projects: Map<string, string>;
+}
+
+export interface WatchDashboardSeed extends WatchResume {
+  state: WatchDashboardState;
 }
 
 const eventRateWindowMs = 20 * 60 * 1000;
@@ -123,21 +127,18 @@ export async function* watchEvents(
   paths = resolvePaths(),
   options: WatchOptions = {},
 ): AsyncGenerator<AgentSmithEvent> {
-  const projects = options.projects ?? new Map<string, string>();
-  let offset = options.startOffset;
-  if (offset === undefined && options.tail && options.tail > 0) {
-    const seed = readWatchTail(paths.eventsFile, options.tail, options, projects);
-    yield* seed.events;
-    offset = seed.nextOffset;
-  } else if (offset === undefined || (!options.projects && offset > 0)) {
-    const nextOffset = seedWatchProjects(paths.eventsFile, projects);
-    offset ??= nextOffset;
+  let resume = options.resume;
+  if (!resume) {
+    const projects = new Map<string, string>();
+    const { events, ...cursor } = readWatchTail(paths.eventsFile, options.tail ?? 0, options, projects);
+    resume = { cursor, projects };
+    yield* events;
   }
 
   while (!options.signal?.aborted) {
-    const chunk = readEventsSince(paths.eventsFile, offset);
-    offset = chunk.nextOffset;
-    yield* filterEvents(chunk.events, options, projects);
+    const events: AgentSmithEvent[] = [];
+    resume.cursor = scanLog(paths.eventsFile, resume.cursor, (event) => events.push(event));
+    yield* filterEvents(events, options, resume.projects);
 
     await sleep(options.pollMs ?? 1000, undefined, {
       signal: options.signal,
@@ -409,21 +410,10 @@ export function buildWatchDashboardSeed(
   options: Pick<WatchOptions, "tool" | "project" | "tail"> = {},
 ): WatchDashboardSeed {
   const state = createWatchDashboardState();
-  const chunk = readEventsSince(paths.eventsFile, 0);
   const projects = new Map<string, string>();
-  const filtered = filterEvents(chunk.events, options, projects);
-  const events =
-    options.tail && options.tail > 0 && filtered.length > options.tail ? filtered.slice(-options.tail) : filtered;
-
-  for (const event of events) {
-    applyEventToWatchDashboardState(state, event);
-  }
-
-  return {
-    state,
-    nextOffset: chunk.nextOffset,
-    projects,
-  };
+  const { events, ...cursor } = readWatchTail(paths.eventsFile, options.tail || Infinity, options, projects);
+  for (const event of events) applyEventToWatchDashboardState(state, event);
+  return { state, projects, cursor };
 }
 
 export function snapshotWatchDashboard(

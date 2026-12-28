@@ -22,7 +22,6 @@ priv struct Monitor {
 priv fn monitor_tool(event: Event) -> str {
     let name = event_field(event, "tool_name") ?? ""
     if name.len() > 64 { return "" }
-    // Allow only ASCII operation identifiers, including underscore, dash and dot.
     for i in 0..name.len() {
         let c = name.byte(i)
         if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 && c != 46 { return "" }

@@ -39,6 +39,19 @@ test "project reports use only matching events and host session pairs" {
     }
 }
 
+priv fn coverage_matches(doc: std.json.Cursor, key: str, tool: str, expected: Option<u64>) -> bool
+    fails { std.json.Bad } {
+    let metrics = doc.field("coverage")?
+    while metrics.next_elem()? is .Some(metric) {
+        if metric.str_or("key","")? != key { continue }
+        let hosts = metric.field("hosts")?
+        while hosts.next_elem()? is .Some(host) {
+            if host.str_or("tool","")? == tool { return host.opt_u64("count")? == expected }
+        }
+    }
+    false
+}
+
 test "dashboard hides ids and details, marks clipped sessions and separates missing coverage from zero" {
     provide { Sql } {
         let db = report_test_db()?
@@ -55,11 +68,39 @@ test "dashboard hides ids and details, marks clipped sessions and separates miss
         assert dashboard_len(doc,"sessions")? == 2
         assert dashboard_len(doc,"buckets")? == 2
         assert doc.field("usage")?.u64_or("input",0)? == 1000
-        let calls = doc.field("coverage")?.index(1)?.field("hosts")?
-        assert calls.index(0)?.opt_u64("count")? == .Some(1)
-        assert calls.index(1)?.opt_u64("count")?.is_none()
-        assert doc.field("coverage")?.index(5)?.field("hosts")?.index(0)?.opt_u64("count")?.is_none()
-        assert doc.field("coverage")?.index(6)?.field("hosts")?.index(0)?.opt_u64("count")? == .Some(0)
+        assert coverage_matches(doc, "tool_attempt", "claude", .Some(1))?
+        assert coverage_matches(doc, "tool_attempt", "codex", .None)?
+        assert coverage_matches(doc, "stop_failure", "claude", .None)?
+        assert coverage_matches(doc, "test_failure_loop", "claude", .Some(0))?
+    }
+}
+
+test "dashboard measures a whole session once and places an exact match after the edit" {
+    provide { Sql } {
+        let db = report_test_db()?
+        defer db_close(db)
+        db_exec(db, """
+            CREATE TABLE recommendation_attempts(id INTEGER PRIMARY KEY,repo_root,tool,recorded_at,state,title,
+              changed_files_json,evaluation_summary,apply_summary);
+            CREATE TABLE recommendation_signals(attempt_id INTEGER,signal,project);
+            INSERT INTO recommendation_attempts VALUES(1,'/work/site','claude','2026-04-13T00:00:00Z',
+              'resolved','Repair','["test"]',NULL,NULL);
+            INSERT INTO recommendation_signals VALUES(1,'failures','site');
+            INSERT INTO sessions(tool,session_id,project) VALUES('claude','exact','site'),('claude','overlap','site');
+            INSERT INTO events(ts,tool,session_id,project,event_type,metadata) VALUES
+              ('2026-04-13T00:00:00.000Z','claude','exact','site','tool_failure','{}'),
+              ('2026-04-14T01:00:00.000Z','claude','exact','site','command_failure','{}'),
+              ('2026-04-12T23:59:59.000Z','claude','overlap','site','tool_attempt','{}'),
+              ('2026-04-13T01:00:00.000Z','claude','overlap','site','tool_failure','{}');
+            """)?
+        let opts = ReportOptions {}
+        dashboard_prepare(db, opts)?
+        let raw = dashboard_snapshot(db, opts, "2026-04-14T12:00:00Z")?
+        let measurement = std.json.Cursor.new(raw).field("fixes")?.index(0)?.field("measurement")?
+        assert measurement.field("before")?.opt_u64("sessions")? == .Some(0)
+        let after = measurement.field("after")?
+        assert after.opt_u64("sessions")? == .Some(1)
+        assert after.opt_u64("affected")? == .Some(1)
     }
 }
 

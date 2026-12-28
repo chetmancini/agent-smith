@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   readFileSync,
   rmSync,
   statSync,
@@ -26,7 +27,7 @@ type System = (typeof systems)[number];
 const dir = (system: System) => join(root, system);
 const log = (system: System) => join(dir(system), "events.jsonl");
 
-function run(system: System, args: string[], success = true, stdin = "") {
+function run(system: System, args: string[], success = true, stdin = "", metrics = dir(system)) {
   const cmd = system === "blood" ? [binary] : [process.execPath, cli];
   if (system === "typescript" && args.includes("--drain")) {
     cmd[1] = join(import.meta.dir, "../agent-smith-app/src/rollup-batch.ts");
@@ -34,14 +35,14 @@ function run(system: System, args: string[], success = true, stdin = "") {
   }
   const start = performance.now();
   const result = Bun.spawnSync([...cmd, ...args], {
-    env: { HOME: root, METRICS_DIR: dir(system), PATH: process.env.PATH, NO_COLOR: "1" },
+    env: { HOME: root, METRICS_DIR: metrics, PATH: process.env.PATH, NO_COLOR: "1" },
     cwd: root,
     stdin: Buffer.from(stdin),
   });
   const ms = performance.now() - start;
   const rss = result.resourceUsage.maxRSS / MiB;
   assert.equal(result.exitCode === 0, success, `${system} ${args[0]}: ${result.stderr.toString()}`);
-  return { stdout: result.stdout.toString().replaceAll(dir(system), "<metrics>"), ms, rss };
+  return { stdout: result.stdout.toString().replaceAll(metrics, "<metrics>"), ms, rss };
 }
 
 function compare(...args: string[]) {
@@ -176,6 +177,40 @@ function checkAggregates() {
   }
 }
 
+function checkIncrementalAggregates() {
+  const event = (tool: string, session_id: string, cwd?: string) =>
+    JSON.stringify({ ts: "2026-03-01T01:00:00Z", tool, session_id, event_type: "tool_attempt", metadata: { cwd } });
+  const first = [event("pi", "shared"), event("codex", "shared")];
+  const later = [
+    event("pi", "shared", "/tmp/site"),
+    event("pi", "other"),
+    event("pi", "shared", "/tmp/explicit"),
+    event("pi", "shared"),
+  ];
+  for (const rows of [first, later]) {
+    for (const system of systems) appendFileSync(log(system), `${rows.join("\n")}\n`);
+    assert.equal(compare("rollup", "--json").ingestedEvents, rows.length);
+  }
+  compareRows();
+  database("blood", (db) => {
+    assert.deepEqual(
+      db.query("SELECT tool,count,session_count FROM daily_rollup WHERE date='2026-03-01' ORDER BY tool").values(),
+      [
+        ["codex", 1, 1],
+        ["pi", 5, 2],
+      ],
+    );
+    assert.deepEqual(db.query("SELECT project FROM events WHERE session_id='shared' ORDER BY id").values(), [
+      ["site"],
+      [null],
+      ["site"],
+      ["explicit"],
+      ["site"],
+    ]);
+  });
+  console.log("✓ distinct sessions across batches and late project inheritance scoped by host");
+}
+
 function checkRollback() {
   for (const system of systems) {
     database(system, (db) =>
@@ -212,6 +247,57 @@ function checkReports() {
     compare("dashboard", "--format", "json", ...flags);
   }
   console.log("✓ JSON reports and dashboards across unfiltered, tool, project and empty scopes");
+}
+
+function checkLogReplacement() {
+  const row = (session_id: string) =>
+    `${JSON.stringify({ ts: "2026-01-01T00:00:00Z", tool: "pi", session_id, event_type: "session_start", metadata: { text: "🌿".repeat(100) } })}\n`;
+  for (const system of systems) {
+    const other = system === "blood" ? "typescript" : "blood";
+    const file = log(system);
+    const ingest = (runtime: System) =>
+      JSON.parse(run(runtime, ["rollup", "--json"], true, "", dir(system)).stdout).ingestedEvents;
+    rmSync(dir(system), { recursive: true });
+    mkdirSync(dir(system));
+    writeFileSync(file, row("a"));
+    database(system, (db) => {
+      db.exec("CREATE TABLE ingestion_state(file_path TEXT PRIMARY KEY,byte_offset INTEGER,last_ingested_at TEXT)");
+      db.query("INSERT INTO ingestion_state(file_path,byte_offset) VALUES (?,?)").run(file, statSync(file).size);
+    });
+    assert.equal(ingest(system), 0, "upgrading must not replay a legacy offset");
+    writeFileSync(file, row("b"));
+    assert.equal(ingest(other), 1, "a same-size rewrite can leave the final 128 bytes unchanged");
+    appendFileSync(file, row("c"));
+    assert.equal(ingest(system), 1, "cross-runtime append");
+    // An old binary can commit a newer offset without knowing about the checkpoint.
+    appendFileSync(file, row("d"));
+    database(system, (db) => db.query("UPDATE ingestion_state SET byte_offset=?").run(statSync(file).size));
+    assert.equal(ingest(other), 0);
+    writeFileSync(file, row("e") + row("f") + row("g") + row("h").trimEnd());
+    assert.equal(ingest(system), 3, "larger replacement with an unfinished tail");
+    appendFileSync(file, "\n");
+    assert.equal(ingest(other), 1);
+    // A distinct inode may reuse both sampled regions.
+    const replacement = `${file}.new`;
+    writeFileSync(replacement, row("e") + row("i") + row("j") + row("h"));
+    renameSync(replacement, file);
+    run(system, ["rollup", "--drain"]);
+    database(system, (db) =>
+      assert.deepEqual(db.query("SELECT session_id FROM events ORDER BY id").values().flat(), [
+        "b",
+        "c",
+        "e",
+        "f",
+        "g",
+        "h",
+        "e",
+        "i",
+        "j",
+        "h",
+      ]),
+    );
+  }
+  console.log("✓ legacy and mixed-version cursors, cross-runtime appends, in-place rewrites and rotated drains");
 }
 
 function checkMigrationAndDrain() {
@@ -258,6 +344,10 @@ function checkMigrationAndDrain() {
     database(system, (db) => {
       assert.deepEqual(db.query("SELECT estimated_cost_usd FROM reporting_sessions").values(), [[1.25]]);
       assert.deepEqual(db.query("SELECT event_count,failure_count FROM sessions").values(), [[5, 2]]);
+      assert.deepEqual(
+        db.query("SELECT count,session_count FROM daily_rollup WHERE event_type='tool_failure'").values(),
+        [[2, 1]],
+      );
     });
   }
   compareRows();
@@ -345,8 +435,10 @@ try {
   else {
     checkIngestion();
     checkAggregates();
+    checkIncrementalAggregates();
     checkRollback();
     checkReports();
+    checkLogReplacement();
     checkMigrationAndDrain();
     checkCostRecovery();
     checkDefaultStore();

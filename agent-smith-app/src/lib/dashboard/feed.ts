@@ -71,10 +71,11 @@ export function createFeed(read: typeof channels, capacity: number) {
     selectedEvents() {
       return history.filter((hit) => hit.id === selected).sort((a, b) => a.at - b.at || a.seq - b.seq);
     },
-    reset() {
+    reset(now: number) {
       history = [];
       selected = undefined;
       lastPoll = undefined;
+      return snapshot(now);
     },
     disconnect() {
       lastPoll = undefined;

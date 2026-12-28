@@ -32,6 +32,7 @@ export const storageSql = {
     CREATE TABLE IF NOT EXISTS ingestion_state (
       file_path TEXT PRIMARY KEY,
       byte_offset INTEGER NOT NULL DEFAULT 0,
+      checkpoint TEXT,
       last_ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `,
@@ -72,6 +73,15 @@ export const storageSql = {
         AND event_type IN ('command_failure','tool_failure','stop_failure','session_error')),
       auto_denial_count=(SELECT COUNT(*) FROM events WHERE events.tool=sessions.tool AND events.session_id=sessions.session_id
         AND event_type='permission_auto_denied');
+
+    WITH buckets AS (
+      SELECT substr(ts, 1, 10) AS day, tool, event_type, count(*) AS n,
+        count(DISTINCT session_id) AS sessions, max(id) AS latest
+      FROM events GROUP BY day, tool, event_type
+    )
+    INSERT OR REPLACE INTO daily_rollup (date, tool, event_type, count, session_count, sample_metadata)
+      SELECT b.day, b.tool, b.event_type, b.n, b.sessions, e.metadata
+      FROM buckets b JOIN events e ON e.id = b.latest;
   `,
   schema_indexes: `
     CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_tool_id ON sessions(tool, session_id);
@@ -80,41 +90,51 @@ export const storageSql = {
     CREATE INDEX IF NOT EXISTS idx_events_project ON events(project);
     CREATE INDEX IF NOT EXISTS idx_events_bucket ON events(substr(ts, 1, 10), tool, event_type, session_id);
   `,
-  // Shell hooks often supply cwd only on session_start. Keep explicit per-event projects.
   inherit_projects: `
     UPDATE events SET project = (SELECT project FROM sessions WHERE
         sessions.tool=events.tool AND sessions.session_id=events.session_id) WHERE project IS NULL
   `,
+  // Legacy versions can still advance byte_offset without updating a checkpoint.
+  read_cursor: `
+    SELECT byte_offset, CASE WHEN checkpoint LIKE byte_offset || ':%' THEN checkpoint ELSE '' END AS checkpoint
+    FROM ingestion_state WHERE file_path=?
+  `,
   save_offset: `
-    INSERT INTO ingestion_state (file_path, byte_offset)
-    VALUES (?, ?)
+    INSERT INTO ingestion_state (file_path, byte_offset, checkpoint)
+    VALUES (?, ?, ?)
     ON CONFLICT(file_path) DO UPDATE SET
       byte_offset = excluded.byte_offset,
+      checkpoint = excluded.checkpoint,
       last_ingested_at = datetime('now')
   `,
-  refresh_daily: `
-    UPDATE daily_rollup
-    SET session_count = COALESCE((
-      SELECT COUNT(DISTINCT events.session_id)
-      FROM events
-      WHERE substr(events.ts, 1, 10) = daily_rollup.date
-        AND events.tool = daily_rollup.tool
-        AND events.event_type = daily_rollup.event_type
-    ), 0);
-  `,
+  // Hooks may supply cwd only on session_start, even when that arrives late.
+  // Use the first known session project only for events without an explicit one.
   insert_event: `
     INSERT INTO events (ts, tool, session_id, event_type, metadata, cwd, project, snippet)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+      COALESCE(?7, (SELECT project FROM sessions WHERE tool=?2 AND session_id=?3)), ?8)
   `,
   // Both writers insert a single event. Only a rollup connection maintains
   // derived tables, so older clients opening this database cannot double count.
   aggregate_event: `
+    CREATE TEMP TRIGGER IF NOT EXISTS inherit_session_project AFTER UPDATE OF project ON main.sessions
+    WHEN OLD.project IS NULL AND NEW.project IS NOT NULL
+    BEGIN
+      UPDATE events SET project = NEW.project
+      WHERE session_id = NEW.session_id AND tool = NEW.tool AND project IS NULL;
+    END;
+
     CREATE TEMP TRIGGER IF NOT EXISTS aggregate_event AFTER INSERT ON main.events
     BEGIN
       INSERT INTO daily_rollup (date, tool, event_type, count, session_count, sample_metadata)
       VALUES (substr(NEW.ts, 1, 10), NEW.tool, NEW.event_type, 1, 1, NEW.metadata)
       ON CONFLICT(date, tool, event_type) DO UPDATE SET
         count = daily_rollup.count + 1,
+        session_count = daily_rollup.session_count + NOT EXISTS (
+          SELECT 1 FROM events
+          WHERE substr(ts, 1, 10) = excluded.date AND tool = NEW.tool AND event_type = NEW.event_type
+            AND session_id = NEW.session_id AND id < NEW.id
+        ),
         sample_metadata = excluded.sample_metadata;
 
       INSERT INTO sessions (

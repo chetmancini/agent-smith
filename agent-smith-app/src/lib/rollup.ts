@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type AgentSmithEvent, eventSnippet, projectFromEvent, projectFromPath, parseEventLine } from "./events";
 import { resolvePaths, type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./paths";
 import { storageSql } from "./storage-sql";
-import { scanEvents } from "./store";
+import { type LogCursor, scanLog } from "./store";
 
 export interface RollupResult {
   ingestedEvents: number;
@@ -27,6 +27,8 @@ function initializeSchema(db: Database): void {
   // Older shell and app databases used different columns and keyed sessions by id alone.
   const columns = (table: string) =>
     (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((row) => row.name);
+  if (!columns("ingestion_state").includes("checkpoint"))
+    db.exec("ALTER TABLE ingestion_state ADD COLUMN checkpoint TEXT");
   const eventColumns = columns("events");
   for (const key of ["cwd", "project", "snippet"]) {
     if (!eventColumns.includes(key)) db.exec(`ALTER TABLE events ADD COLUMN ${key} TEXT`);
@@ -89,16 +91,11 @@ function initializeSchema(db: Database): void {
   if (migrate || version.user_version < 1) db.exec(storageSql.inherit_projects);
 }
 
-function getCurrentOffset(db: Database, eventsFile: string): number {
-  const row = db.query("SELECT byte_offset FROM ingestion_state WHERE file_path = ?").get(eventsFile) as {
-    byte_offset: number;
-  } | null;
-
-  return row?.byte_offset ?? 0;
-}
-
-function updateIngestionOffset(db: Database, eventsFile: string, nextOffset: number): void {
-  db.query(storageSql.save_offset).run(eventsFile, nextOffset);
+function storedCursor(db: Database, eventsFile: string): LogCursor {
+  const row = db.query<{ byte_offset: number; checkpoint: string }, [string]>(storageSql.read_cursor).get(eventsFile);
+  const nextOffset = row?.byte_offset ?? 0;
+  if (!Number.isSafeInteger(nextOffset) || nextOffset < 0) throw Error("Invalid ingestion cursor");
+  return { nextOffset, checkpoint: row?.checkpoint ?? "" };
 }
 
 function canClaim(file: string): boolean {
@@ -138,29 +135,25 @@ export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): Ro
 
         const result = { ingestedEvents: 0, skippedLines: 0, nextOffset: 0 };
         const writeEvent = prepareEventWriter(db);
+        const save = db.query(storageSql.save_offset);
         for (const file of claim ? batches : [...batches, paths.eventsFile]) {
           const batch = file !== paths.eventsFile;
-          if (batch && getCurrentOffset(db, file) > 0) {
+          if (batch && storedCursor(db, file).nextOffset > 0) {
             processed.push(file);
             continue;
           }
-          const offset = getCurrentOffset(db, paths.eventsFile);
-          const cursor = scanEvents(file, offset, (event) => {
+          const cursor = scanLog(file, storedCursor(db, paths.eventsFile), (event) => {
             writeEvent(event);
             result.ingestedEvents++;
           });
           result.skippedLines += cursor.skippedLines;
           result.nextOffset = batch ? 0 : cursor.nextOffset;
-          updateIngestionOffset(db, paths.eventsFile, result.nextOffset);
+          save.run(paths.eventsFile, result.nextOffset, batch ? "" : cursor.checkpoint);
           if (batch) {
             // A crash between commit and unlink must not replay a claimed batch.
-            updateIngestionOffset(db, file, Math.max(1, cursor.nextOffset));
+            save.run(file, Math.max(1, cursor.nextOffset), "");
             processed.push(file);
           }
-        }
-        if (result.ingestedEvents) {
-          db.exec(storageSql.inherit_projects);
-          db.exec(storageSql.refresh_daily);
         }
         return result;
       })

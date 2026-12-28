@@ -6,11 +6,7 @@ priv fn dashboard_metrics(db: u64) needs { Sql } fails { Error } {
         CREATE TEMP TABLE metrics AS
           SELECT json_extract(value,'$.key') AS key, json_extract(value,'$.label') AS label,
             json_extract(value,'$.signal') AS signal, json_extract(value,'$.hosts') AS hosts,
-            CASE json_extract(value,'$.key')
-              WHEN 'command_failure' THEN 'Command failure' WHEN 'tool_failure' THEN 'Tool failure'
-              WHEN 'session_error' THEN 'Session error' WHEN 'stop_failure' THEN 'Stop failure'
-              WHEN 'test_failure_loop' THEN 'Test loop' WHEN 'permission_denied' THEN 'Permission denied'
-              WHEN 'permission_auto_denied' THEN 'Auto-denial' END AS issue
+            json_extract(value,'$.issue') AS issue
           FROM json_each(?) AS entries ORDER BY entries.key
         """, [dashboard_config()])?
     db_exec(db, "CREATE UNIQUE INDEX metric_key ON metrics(key)")?

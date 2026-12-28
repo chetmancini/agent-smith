@@ -2,14 +2,17 @@
 // Share the existing offline browser UI, fonts and licenses at build time.
 import { join } from "node:path";
 import { SUPPORTED_AGENT_TOOLS } from "../agent-smith-app/src/lib/agent-hosts";
-import { capabilitiesFor } from "../agent-smith-app/src/lib/dashboard/coverage";
+import { capabilitiesFor, issueCategories } from "../agent-smith-app/src/lib/dashboard/coverage";
 import { monitorCapacity } from "../agent-smith-app/src/lib/dashboard/feed";
 import { dashboardDocument } from "../agent-smith-app/src/lib/dashboard/html";
 import { storageSql } from "../agent-smith-app/src/lib/storage-sql";
 
 import { hostAssets } from "./host-assets";
 
-const capabilities = capabilitiesFor([...SUPPORTED_AGENT_TOOLS]);
+const capabilities = capabilitiesFor([...SUPPORTED_AGENT_TOOLS]).map((metric) => ({
+  ...metric,
+  issue: issueCategories.get(metric.key),
+}));
 const html = dashboardDocument("__SMITH_SNAPSHOT__");
 const [version, reporting_views] = await Promise.all([
   Bun.file(join(import.meta.dir, "../VERSION")).text(),

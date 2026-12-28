@@ -247,7 +247,8 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
     setText(source, selected === undefined ? "Event tape" : `← Tape / ${id(selected)}`);
     showStations(data, moving, fresh);
     showTape(data.tape, moving, fresh);
-    connect(fresh);
+    if (data.tape.length) connect(fresh);
+    else wires.replaceChildren();
   }
 
   function showStations({ rows, selected, now }: Reading, moving: boolean, fresh: Set<number>) {
@@ -348,8 +349,10 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
       if (!res.ok) throw Error("Watch disconnected");
       const boot = res.headers.get("X-Smith-Instance");
       if (instance && instance !== boot) {
-        // A restarted server assigns fresh channel numbers and sequence IDs.
-        feed.reset();
+        // Channel and sequence numbers are also DOM keys. Evict the old
+        // elements before the restarted server reuses those numbers.
+        highlighted = undefined;
+        paint(feed.reset(Date.now()));
         revision = null;
         instance = boot;
         return;

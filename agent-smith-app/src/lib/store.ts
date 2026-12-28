@@ -1,4 +1,5 @@
-import fs, { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
+import { createHash } from "node:crypto";
+import fs, { type BigIntStats, appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 
 import { type AgentSmithEvent, parseEventLine, projectFromEvent } from "./events";
 import { type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./paths";
@@ -52,11 +53,39 @@ export function readEventsSince(eventsFile: string, offset = 0): EventChunk {
   return { events, ...cursor };
 }
 
+export interface LogCursor {
+  nextOffset: number;
+  checkpoint: string;
+}
+
+// Shared with Blood. Sample only committed bytes, never the unfinished tail.
+function checkpoint(fd: number, info: BigIntStats, offset: number) {
+  if (!offset) return "";
+  const head = Math.min(offset, 128);
+  const tail = Math.min(offset - head, 128);
+  const hash = createHash("sha256").update(readBlock(fd, 0, head));
+  if (tail) hash.update(readBlock(fd, offset - tail, tail));
+  return `${offset}:${info.dev}:${info.ino}:${hash.digest("hex")}`;
+}
+
 export function scanEvents(eventsFile: string, offset: number, visit: (event: AgentSmithEvent) => void) {
+  const { nextOffset, skippedLines } = scanLog(eventsFile, offset, visit);
+  return { nextOffset, skippedLines };
+}
+
+// Numeric reads are explicit seeks. Only persisted and live cursors need a checkpoint.
+export function scanLog(eventsFile: string, cursor: LogCursor | number, visit: (event: AgentSmithEvent) => void) {
   const fd = openEvents(eventsFile);
-  if (fd === null) return { nextOffset: 0, skippedLines: 0 };
+  if (fd === null) return { nextOffset: 0, skippedLines: 0, checkpoint: "" };
   try {
-    return scanSnapshot(fd, fstatSync(fd).size, offset, visit);
+    const info = fstatSync(fd, { bigint: true });
+    const size = Number(info.size);
+    if (typeof cursor === "number") return { ...scanSnapshot(fd, size, cursor, visit), checkpoint: "" };
+    const { nextOffset, checkpoint: prior } = cursor;
+    const resume = nextOffset <= size && (!prior || prior === checkpoint(fd, info, nextOffset));
+    const result = scanSnapshot(fd, size, resume ? nextOffset : 0, visit);
+    const unchanged = resume && prior && result.nextOffset === nextOffset;
+    return { ...result, checkpoint: unchanged ? prior : checkpoint(fd, info, result.nextOffset) };
   } finally {
     closeSync(fd);
   }
@@ -95,20 +124,22 @@ function scanSnapshot(fd: number, size: number, offset: number, visit: (event: A
 export function readWatchTail(file: string, limit: number, filters: EventFilters, projects: Map<string, string>) {
   const fd = openEvents(file);
   const events: AgentSmithEvent[] = [];
-  if (fd === null) return { events, nextOffset: 0 };
+  if (fd === null) return { events, nextOffset: 0, checkpoint: "" };
   try {
-    const size = fstatSync(fd).size;
+    const info = fstatSync(fd, { bigint: true });
+    const size = Number(info.size);
     // Only a project filter needs the index before selection. Otherwise
     // discover projects as we go and decorate the retained events at the end.
-    if (filters.project) {
+    const indexFirst = limit > 0 && !!filters.project;
+    if (indexFirst) {
       scanSnapshot(fd, size, 0, (event) => {
         if (!filters.tool || event.tool === filters.tool) rememberProject(event, projects);
       });
     }
     let oldest = 0;
     const { nextOffset } = scanSnapshot(fd, size, 0, (event) => {
-      if (!filters.project) rememberProject(event, projects);
-      if (!matchesEvent(event, filters, projects)) return;
+      if (!indexFirst) rememberProject(event, projects);
+      if (!limit || !matchesEvent(event, filters, projects)) return;
       if (events.length < limit) events.push(event);
       else {
         events[oldest] = event;
@@ -116,7 +147,11 @@ export function readWatchTail(file: string, limit: number, filters: EventFilters
       }
     });
     for (const event of events) inheritProject(event, projects);
-    return { events: oldest ? events.slice(oldest).concat(events.slice(0, oldest)) : events, nextOffset };
+    return {
+      events: oldest ? events.slice(oldest).concat(events.slice(0, oldest)) : events,
+      nextOffset,
+      checkpoint: checkpoint(fd, info, nextOffset),
+    };
   } finally {
     closeSync(fd);
   }
@@ -142,11 +177,6 @@ function rememberProject(event: AgentSmithEvent, projects: Map<string, string>):
   if (!project) return;
   const key = sessionKey(event);
   if (!projects.has(key)) projects.set(key, project);
-}
-
-// Keep only project names and resume at the last complete line from the same scan.
-export function seedWatchProjects(eventsFile: string, projects: Map<string, string>): number {
-  return scanEvents(eventsFile, 0, (event) => rememberProject(event, projects)).nextOffset;
 }
 
 // Store display context separately so watch --json still streams the original payload.

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -142,7 +142,7 @@ describe("watch", () => {
 
     const controller = new AbortController();
     const iterator = watchEvents(paths, {
-      startOffset: seed.nextOffset,
+      resume: seed,
       pollMs: 10,
       signal: controller.signal,
     });
@@ -153,6 +153,36 @@ describe("watch", () => {
     expect(next.value?.session_id).toBe("watch-seed");
 
     controller.abort();
+  });
+
+  test("refreshing the dashboard between polls replaces both the cursor and project index", async () => {
+    const paths = resolvePaths();
+    const scope = { project: "site" };
+    const dashboard = buildWatchDashboardSeed(paths, scope);
+    const iterator = watchEvents(paths, { ...scope, resume: dashboard, pollMs: 5, signal: AbortSignal.timeout(1000) });
+    const emit = (sessionId: string, eventType: string, cwd?: string) =>
+      appendEvent(paths, createEvent({ tool: "pi", sessionId, eventType, metadata: cwd ? { cwd } : {} }));
+    emit("one", "session_start", "/work/site");
+    expect((await iterator.next()).value?.session_id).toBe("one");
+    emit("two", "session_start", "/work/site");
+    Object.assign(dashboard, buildWatchDashboardSeed(paths, scope));
+    expect(dashboard.state.totalEvents).toBe(2);
+    emit("two", "tool_attempt");
+    expect((await iterator.next()).value).toMatchObject({ session_id: "two", event_type: "tool_attempt" });
+    await iterator.return(undefined);
+  });
+
+  test("watch resumes at zero after a same-size in-place rewrite between polls", async () => {
+    const paths = resolvePaths();
+    const row = createEvent({ sessionId: "old", tool: "codex", eventType: "session_start" });
+    appendEvent(paths, row);
+    const iterator = watchEvents(paths, { tail: 1, pollMs: 5 });
+    expect((await iterator.next()).value?.session_id).toBe("old");
+    writeFileSync(paths.eventsFile, `${JSON.stringify({ ...row, session_id: "new" })}\n`);
+    appendEvent(paths, { ...row, session_id: "after" });
+    expect((await iterator.next()).value?.session_id).toBe("new");
+    expect((await iterator.next()).value?.session_id).toBe("after");
+    await iterator.return(undefined);
   });
 
   test("project scope follows host-specific starts across tail, explicit overrides and live handoff", async () => {
@@ -180,7 +210,7 @@ describe("watch", () => {
     expect(JSON.parse(JSON.stringify(first)).metadata).toEqual({});
     emit("codex", "session_end");
     emit("claude", "session_end");
-    const resumed = watchEvents(paths, { ...scope, startOffset: seed.nextOffset, projects: seed.projects });
+    const resumed = watchEvents(paths, { ...scope, resume: seed });
     for (const iterator of [tail, resumed]) {
       const next = (await iterator.next()).value;
       expect(next).toMatchObject({ tool: "claude", event_type: "session_end" });

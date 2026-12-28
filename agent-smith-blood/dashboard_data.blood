@@ -11,7 +11,8 @@ priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Err
         CREATE TEMP TABLE raw AS
           SELECT row_number() OVER(ORDER BY e.ts,e.id) AS seq, s.id AS sid, e.project, e.tool,
             e.ts AS at, e.event_type AS kind, m.signal, m.issue,
-            CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_use_id') END AS call_id,
+            CASE WHEN e.event_type IN ('command_failure','tool_failure') AND json_valid(e.metadata)
+              THEN json_extract(e.metadata,'$.tool_use_id') END AS call_id,
             CASE WHEN json_valid(e.metadata) AND json_type(e.metadata,'$.tool_name')='text'
               THEN nullif(substr(trim(json_extract(e.metadata,'$.tool_name')),1,80),'') END AS operation,
             CASE WHEN c.details AND json_valid(e.metadata) THEN coalesce(json_extract(e.metadata,'$.error'),
@@ -20,13 +21,13 @@ priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Err
           LEFT JOIN metrics m ON m.key=e.event_type, scope c
           WHERE (c.tool='' OR c.tool=e.tool) AND (c.project='' OR c.project=e.project)
             AND e.event_type NOT IN ('demo_note','analysis_run');
-        CREATE INDEX raw_session ON raw(sid, project, seq);
+        CREATE INDEX raw_session ON raw(sid, project, substr(at,1,10), seq);
         CREATE TEMP TABLE ids AS
           SELECT sid, min(seq) AS first, row_number() OVER (ORDER BY min(seq)) AS id FROM raw GROUP BY sid;
         CREATE UNIQUE INDEX ids_sid ON ids(sid);
         UPDATE raw SET issue=NULL WHERE seq IN (
           SELECT seq FROM (SELECT seq, row_number() OVER(PARTITION BY sid,project,call_id ORDER BY seq) AS occurrence
-            FROM raw WHERE kind IN ('command_failure','tool_failure') AND call_id IS NOT NULL AND call_id!='' AND call_id!=0)
+            FROM raw WHERE call_id IS NOT NULL AND call_id!='' AND call_id!=0)
           WHERE occurrence>1);
         CREATE TEMP TABLE fixes(id INTEGER PRIMARY KEY, tool TEXT, project TEXT, at TEXT, signal TEXT,
           title TEXT, state TEXT, files INTEGER, detail TEXT);
@@ -88,12 +89,11 @@ priv fn dashboard_activity(db: u64) needs { Sql } fails { Error } {
           EXISTS(SELECT 1 FROM clipped c WHERE c.sid=r.sid AND c.project IS r.project) AS clipped
           FROM raw r JOIN ids i USING(sid)
           GROUP BY r.sid,r.project,substr(r.at,1,10) ORDER BY seq;
-        CREATE UNIQUE INDEX day_key ON activity(sid, project, substr(at,1,10));
-        CREATE TEMP TABLE labels AS
-          SELECT a.seq,r.tool,r.kind,coalesce(r.operation,'Unknown tool') AS operation,r.signal,r.seq AS pos
+        CREATE UNIQUE INDEX activity_seq ON activity(seq);
+        CREATE TEMP VIEW labels AS
+          SELECT a.seq,r.kind,coalesce(r.operation,'Unknown tool') AS operation,r.signal,r.seq AS pos
           FROM raw r JOIN activity a ON a.sid=r.sid AND a.project IS r.project
             AND substr(a.at,1,10)=substr(r.at,1,10);
-        CREATE INDEX label_seq ON labels(seq,pos);
         CREATE TEMP TABLE usage AS
           SELECT a.seq,s.tool,coalesce(input_tokens,0) AS input,coalesce(output_tokens,0) AS output,
             coalesce(estimated_cost_usd,0) AS cost

@@ -27,6 +27,9 @@ metrics_on_context_compression "$trigger" "$transcript_path"
 
 # Compaction rewrites the transcript, invalidating the line-based cursor used
 # by snapshot_session_cost. Remove it so the next Stop does a full (cheap) rescan.
-rm -f "${METRICS_DIR}/.cost_cursor_${METRICS_SESSION_ID}" 2>/dev/null || true
+if [ "$AGENT_METRICS_ENABLED" = "1" ]; then
+	cost_key=$(metrics_host_key "$METRICS_SESSION_ID" "$(metrics_tool_name)")
+	rm -f "${METRICS_DIR}/.cost_cursor_${cost_key}" 2>/dev/null || true
+fi
 
 exit 0

@@ -164,7 +164,12 @@ priv fn hook_test_result(payload: std.json.Value) -> Option<HookRun>
     let output = std.sys.run_bytes(command, 1048576)?
     std.sys.Stdio.write_err_bytes(output.stdout)?
     std.sys.Stdio.write_err_bytes(output.stderr)?
-    let passed = output.status == .Code(0) && !output.truncated && !output.timed_out
+    // Both limits terminate the runner before it returns a test verdict.
+    if output.truncated || output.timed_out {
+        std.sys.Stdio.eprintln(if output.truncated { "Tests interrupted: output limit reached" } else { "Tests timed out" })
+        return .None
+    }
+    let passed = output.status == .Code(0)
     std.sys.Stdio.eprintln(if passed { "Tests passed" } else { "Tests failed — review output above" })
     .Some(HookRun { file: target.source.clone(), command: display, passed })
 }

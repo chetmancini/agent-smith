@@ -371,6 +371,15 @@ teardown() {
     assert_output '[["test_recovered",{"failure_count":3}]]'
 }
 
+@test "one host cannot claim another host's recovery for the same session hint" {
+    export AGENT_SMITH_TOOL=codex
+    for _ in 1 2 3; do metrics_on_test_result 0 "npm test" ""; done
+    AGENT_SMITH_TOOL=claude metrics_on_test_result 1 "npm test" ""
+    metrics_on_test_result 1 "npm test" ""
+    run jq -sc 'map([.tool,.event_type,.metadata.failure_count])' "$METRICS_FILE"
+    assert_output '[["codex","test_failure_loop",3],["codex","test_recovered",3]]'
+}
+
 @test "metrics_on_test_result increments counter on failure" {
     metrics_on_test_result 0 "npm test" "src/foo.ts"
     local count

@@ -42,6 +42,9 @@ priv fn repair_projects(db: u64, table: str) needs { Sql } fails { Error } {
 
 pub fn initialize_schema(db: u64) needs { Sql } fails { Error } {
     db_exec(db, schema_events_sql())?
+    if !has_column(db, "ingestion_state", "checkpoint")? {
+        db_exec(db, "ALTER TABLE ingestion_state ADD COLUMN checkpoint TEXT")?
+    }
     for key in ["cwd", "project", "snippet"] {
         if !has_column(db, "events", key)? {
             db_exec(db, "ALTER TABLE events ADD COLUMN $key TEXT")?

@@ -12,17 +12,22 @@ priv fn write_event(db: u64, stmt: u64, e: Event) needs { Sql } fails { Error } 
     db_run(db, stmt)?
 }
 
-priv fn stored_offset(db: u64, path: str) -> u64 needs { Sql } fails { Error } {
-    let value = db_scalar_i64(db, "SELECT byte_offset FROM ingestion_state WHERE file_path=?", [path.clone()])? ?? 0
+priv fn stored_cursor(db: u64, path: str) -> (u64, str) needs { Sql } fails { Error } {
+    let stmt = db_bound(db, read_cursor_sql(), [path.clone()])?
+    defer Sql.finish(stmt)
+    if !db_next(db, stmt)? { return (0, "") }
+    if Sql.kind(stmt, 0) != 1 { fail Error { message: "invalid ingestion cursor" } }
+    let value = Sql.integer(stmt, 0)
     if value < 0 { fail Error { message: "negative ingestion cursor" } }
-    value.to_u64()
+    (value.to_u64(), db_column(stmt, 1))
 }
 
-priv fn save_offset(db: u64, path: str, offset: u64) needs { Sql } fails { Error } {
+priv fn save_offset(db: u64, path: str, offset: u64, checkpoint: str) needs { Sql } fails { Error } {
     let stmt = db_prepare(db, save_offset_sql())?
     defer Sql.finish(stmt)
     db_bind(db, stmt, 1, path)?
     db_number(db, stmt, 2, offset.to_i64())?
+    db_bind(db, stmt, 3, checkpoint)?
     db_run(db, stmt)?
 }
 
@@ -68,25 +73,21 @@ priv fn ingest(db: u64, dir: str, drain: bool, mut processed: Vec<str>) -> Scan
     let result = Scan {}
     for path in batches {
         let batch = path != file
-        if batch && stored_offset(db, path)? > 0 {
+        if batch && db_exists(db, "SELECT 1 FROM ingestion_state WHERE file_path=? AND byte_offset>0", [path.clone()])? {
             processed.push(path.clone())
             continue
         }
-        let offset = stored_offset(db, file)?
-        let chunk = scan_events(path, offset) { e => write_event(db, event, e)? }?
+        let (offset, checkpoint) = stored_cursor(db, file)?
+        let (chunk, next) = scan_events(path, offset, checkpoint) { e => write_event(db, event, e)? }?
         result.count += chunk.count
         result.skipped += chunk.skipped
         result.offset = if batch { 0 } else { chunk.offset }
-        save_offset(db, file, result.offset)?
+        save_offset(db, file, result.offset, if batch { "" } else { next })?
         if batch {
             // Preserve a claim marker across a crash after COMMIT but before unlink.
-            save_offset(db, path, std.num.max(1, chunk.offset))?
+            save_offset(db, path, std.num.max(1, chunk.offset), "")?
             processed.push(path.clone())
         }
-    }
-    if result.count > 0 {
-        db_exec(db, inherit_projects_sql())?
-        db_exec(db, refresh_daily_sql())?
     }
     result
 }

@@ -13,7 +13,7 @@ import {
   type Issue,
   type Scope,
   type Snapshot,
-  summarize,
+  selectWindow,
 } from "./model";
 
 type Projection = { format: DashboardFormat } | { format: "live"; ids: ReadonlyMap<string, number> };
@@ -160,24 +160,19 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
     if (item) item.usage = totals;
   }
   const fixes = attempts(db, scope, details);
-  const rowsByDay = [...activity.values()];
-  const hosts = (rows: Entry[], fixes: Entry[]) =>
-    capabilitiesFor([...new Set([...rows, ...fixes].map((row) => row.tool))].sort());
+  const collected = { scope, activity: [...activity.values()], issues: issues.reverse(), fixes };
+  // Prune the export, including replay, before exposing any host capabilities.
+  const window = scope.days ? selectWindow(collected, scope) : collected;
+  const tools = new Set([...window.activity, ...window.fixes].map((row) => row.tool));
   const snapshot: Snapshot = {
     scope,
     generatedAt: new Date().toISOString(),
-    activity: rowsByDay,
-    issues: issues.reverse(),
-    fixes,
-    capabilities: hosts(rowsByDay, fixes),
+    activity: window.activity,
+    issues: window.issues,
+    fixes: window.fixes,
+    capabilities: capabilitiesFor([...tools].sort()),
   };
-  // CLI restrictions remove excluded data from the exported file, including its embedded JSON.
-  if (scope.days) {
-    const window = summarize(snapshot, scope);
-    snapshot.capabilities = hosts(window.activity, window.fixes);
-    snapshot.activity = window.activity;
-    snapshot.issues = window.issues;
-    snapshot.fixes = snapshot.fixes.filter((fix) => fix.at >= window.from);
+  if ("from" in window) {
     for (const id of Object.keys(replay).map(Number)) {
       replay[id] = replay[id].filter(([at]) => at >= window.from);
       if (!replay[id].length) delete replay[id];

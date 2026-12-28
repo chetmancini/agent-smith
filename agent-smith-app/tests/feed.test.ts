@@ -79,8 +79,11 @@ test("only consecutive, current arrivals pulse and the cursor survives a disconn
   expect(gap.fresh.size).toBe(0);
   expect(gap.data.tape.map((e) => e.seq)).toEqual([20]);
   feed.select(20, 42000);
-  feed.reset();
+  const empty = feed.reset(42500);
   expect(feed.cursor()).toBe(0);
+  expect(empty.rows).toEqual([]);
+  expect(empty.tape).toEqual([]);
+  expect(empty.selected).toBeUndefined();
   const restart = feed.receive([hit(1, 42000)], 43000);
   expect(restart.data.selected).toBeUndefined();
   expect(restart.data.tape.map((e) => e.seq)).toEqual([1]);

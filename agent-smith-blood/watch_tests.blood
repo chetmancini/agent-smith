@@ -41,6 +41,25 @@ test "watch wraps the filtered tail in order and discovers projects before selec
     }
 }
 
+test "watch labels the bounded monitor tail from earlier and late starts outside its date window" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let start = r#"{"ts":"2026-01-01T00:00:00Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
+        let hit = r#"{"ts":"2026-01-02T00:00:00Z","tool":"pi","session_id":"s","event_type":"tool_attempt","metadata":{}}"#
+        let late = start.replace("pi", "codex").replace("red", "blue")
+        let other = hit.replace("pi", "codex")
+        let opts = WatchOptions { mode: .Monitor, tail: 2, since: "2026-01-02" }
+        let state = WatchState {}
+        let held: Option<std.os.Fd> = .None
+        defer watch_close(move held)
+        std.sys.write_text("log", "$start\n$hit\n$hit\n$other\n$late\n")?
+        watch_poll(mut state, mut held, "log", opts, true)?
+        assert state.monitor.ring.len() == 2
+        assert state.monitor.ring[0].project == "red"
+        assert state.monitor.ring[1].project == "blue"
+        assert state.monitor.ring[1].kind == "tool_attempt"
+    }
+}
+
 test "watch separates hosts and reports stopped session counts" {
     let state = WatchState {}
     let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "claude", session_id: "s",

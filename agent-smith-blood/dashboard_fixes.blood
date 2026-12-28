@@ -12,28 +12,31 @@ priv fn dashboard_fix_rows(db: u64, mut out: std.json.Writer, html: bool)
 }
 
 priv fn dashboard_measurements(db: u64) needs { Sql } fails { Error } {
-    // A session must be wholly on one side of the change and wholly in the time window.
+    // A fix measures complete host/project sessions, regardless of how many
+    // days, calls or repeated failures each session contains.
     db_exec(db, """
         CREATE TEMP TABLE measured AS
         WITH changes AS (
-          SELECT f.id,f.at,f.tool,f.project,f.signal,
+          SELECT f.id,julianday(f.at) AS edited,f.tool,f.project,f.signal,
             CASE f.signal WHEN 'failures' THEN 'Failures' WHEN 'permissionDenials' THEN 'Permission denials'
               WHEN 'clarifications' THEN 'Clarifications' WHEN 'contextCompression' THEN 'Context compression'
               WHEN 'testFailureLoops' THEN 'Test failure loops' END AS label,
             max(support IN ('supported','limited')) AS available,max(support='unknown') AS unknown
           FROM fixes f JOIN cells c USING(tool,signal) WHERE files>0 AND f.project IS NOT NULL GROUP BY f.id
-        ), cohort AS (
-          SELECT f.id, r.sid, max(coalesce(f.signal=r.signal,0)) AS affected,
-            max(r.at)<f.at AS prior, min(r.at)>=f.at AS later
-          FROM changes f JOIN raw r USING(tool,project)
-          WHERE NOT EXISTS(SELECT 1 FROM clipped c WHERE c.sid=r.sid AND c.project=r.project)
-          GROUP BY f.id,r.sid
-          HAVING min(r.at)>=strftime('%Y-%m-%dT%H:%M:%fZ',f.at,'-14 days')
-            AND max(r.at)<strftime('%Y-%m-%dT%H:%M:%fZ',f.at,'+14 days')
+        ), spans AS (
+          SELECT tool,project,sid,julianday(min(firstAt)) AS started,julianday(max(at)) AS ended
+          FROM activity WHERE NOT clipped GROUP BY sid,project
+        ), hits AS (
+          SELECT DISTINCT sid,project,signal FROM raw WHERE signal IS NOT NULL
         ), samples AS (
-          SELECT f.*,coalesce(sum(prior),0) AS n1,coalesce(sum(later),0) AS n2,
-            coalesce(sum(prior*affected),0) AS a1,coalesce(sum(later*affected),0) AS a2
-          FROM changes f LEFT JOIN cohort USING(id) GROUP BY f.id
+          SELECT f.*,count(*) FILTER (WHERE s.ended<f.edited) AS n1,
+            count(*) FILTER (WHERE s.started>=f.edited) AS n2,
+            count(h.sid) FILTER (WHERE s.ended<f.edited) AS a1,
+            count(h.sid) FILTER (WHERE s.started>=f.edited) AS a2
+          FROM changes f LEFT JOIN spans s ON s.tool=f.tool AND s.project=f.project
+            AND s.started>=f.edited-14 AND s.ended<f.edited+14
+          LEFT JOIN hits h ON h.sid=s.sid AND h.project=s.project AND h.signal=f.signal
+          GROUP BY f.id
         )
         SELECT id,json_object('label',label,'windowDays',14,'minSessions',5,
           'before',json_object('sessions',n1,'affected',a1,'rate',CASE WHEN available THEN a1*1.0/n1 END),

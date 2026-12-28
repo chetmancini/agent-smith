@@ -113,7 +113,7 @@ function hooks() {
   writeFileSync(file, "");
   writeFileSync(join(fixture, "test_subject.py"), "");
   writeFileSync(join(bin, "pytest"), '#!/bin/sh\nprintf x >> "$HOME/ran"\nexit 1\n', { mode: 0o700 });
-  function run(runtime: keyof typeof systems, name: string, payload: object, enabled = true) {
+  function run(runtime: keyof typeof systems, name: string, payload: object, enabled = true, tool = "codex") {
     const result = Bun.spawnSync(["bash", resolve(import.meta.dir, "../hooks", `${name}.sh`)], {
       cwd: fixture,
       env: {
@@ -121,7 +121,7 @@ function hooks() {
         PATH: `${bin}:${process.env.PATH}`,
         AGENT_SMITH_RUNTIME: runtime,
         AGENT_SMITH_BLOOD_BIN: systems.blood[0],
-        AGENT_SMITH_TOOL: "codex",
+        AGENT_SMITH_TOOL: tool,
         AGENT_METRICS_ENABLED: enabled ? "1" : "0",
         METRICS_DIR: metrics,
       },
@@ -147,8 +147,13 @@ function hooks() {
   writeFileSync(join(metrics, `.session_start_ts_${prior}`), String(Math.floor(Date.now() / 1000) - 8));
   run("typescript", "test-result", edit);
   run("typescript", "test-result", edit);
+  // An interrupted test has no verdict and must leave the two failures intact.
+  writeFileSync(join(bin, "pytest"), "#!/bin/sh\nhead -c 1070000 /dev/zero\n", { mode: 0o700 });
+  run("blood", "test-result", edit);
+  writeFileSync(join(bin, "pytest"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   run("blood", "test-result", edit);
   writeFileSync(join(bin, "pytest"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  run("blood", "test-result", { ...edit, session_id: "old-session" }, true, "claude");
   run("blood", "test-result", edit);
   run("blood", "test-result", edit);
   run("blood", "session-stop", { stop_reason: "done" });
@@ -172,6 +177,7 @@ function hooks() {
     ],
   );
   assert.equal(events[1].metadata.failure_count, 3);
+  assert.equal(events[2].tool, "codex");
   assert.deepEqual(events[2].metadata, { failure_count: 3 });
   assert(events[3].metadata.duration_seconds >= 8);
 }

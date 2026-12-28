@@ -1,5 +1,5 @@
 import type { createReplay } from "./replay";
-import type { Snapshot, Summary, summarize } from "./model";
+import type { Scope, Snapshot, Summary, summarize } from "./model";
 
 // This function runs in the browser, inside the generated file. No external resources or imports.
 export function mountDashboard(
@@ -74,7 +74,9 @@ export function mountDashboard(
   let printing = false;
   const range = [7, 30, 90].filter((n) => !data.scope.days || n < data.scope.days);
   function select(key: string, title: string, options: string[], current: string) {
-    return `<label class="filter"><select ${options.length ? "" : "disabled"} aria-label="${key}" id="${key}"><option value="">${title}</option>${options.map((value) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${key === "Agent" ? agent(value) : key === "Period" ? `Last ${value} days` : esc(value)}</option>`).join("")}</select>${icon("down", 14)}</label>`;
+    // Preserve a selection even if its last matching record ages out of the live window.
+    const choices = current && !options.includes(current) ? [current, ...options] : options;
+    return `<label class="filter"><select ${choices.length ? "" : "disabled"} aria-label="${key}" id="${key}"><option value="">${title}</option>${choices.map((value) => `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${key === "Agent" ? agent(value) : key === "Period" ? `Last ${value} days` : esc(value)}</option>`).join("")}</select>${icon("down", 14)}</label>`;
   }
   function spark(model: Summary, key: Metric | "resolved" | "affected") {
     const values = model.buckets.map((b) => b[key]);
@@ -298,10 +300,17 @@ export function mountDashboard(
           .join("")}</div>`
       : empty("Fixes", "No fix attempts recorded", "This view shows outcomes saved by <code>agent-smith loop</code>.");
   }
-  function pager(count: number) {
-    return printing || count <= size
-      ? ""
-      : `<div class="row pager"><span>${num(page * size + 1)}–${num(Math.min(count, (page + 1) * size))} of ${num(count)}</span><div class="tools"><button data-page="-1" ${!page ? "disabled" : ""}>Previous</button><button data-page="1" ${(page + 1) * size >= count ? "disabled" : ""}>Next</button></div></div>`;
+  function paginate<T>(rows: T[]) {
+    const count = rows.length;
+    // A live refresh can shrink the result set while the last page is open.
+    page = Math.min(page, Math.max(0, Math.ceil(count / size) - 1));
+    if (printing || count <= size) return { rows, pager: "" };
+    const start = page * size;
+    const end = Math.min(start + size, count);
+    return {
+      rows: rows.slice(start, end),
+      pager: `<div class="row pager"><span>${num(start + 1)}–${num(end)} of ${num(count)}</span><div class="tools"><button data-page="-1" ${!page ? "disabled" : ""}>Previous</button><button data-page="1" ${end === count ? "disabled" : ""}>Next</button></div></div>`,
+    };
   }
   function coverageTable(m: Summary) {
     const hosts = m.coverage[0]?.hosts ?? [];
@@ -361,14 +370,13 @@ export function mountDashboard(
     `<button class="replay-link" data-replay="${id}" ${issue !== undefined ? `data-issue="${issue}"` : ""} aria-label="Replay session ${id}${issue !== undefined ? " at this issue" : ""}">▶ #${id}</button>`;
   function details(m: Summary) {
     if (tab === "Coverage") return coverageTable(m);
-    const first = printing ? 0 : page * size;
-    const last = printing ? undefined : first + size;
     if (tab === "Fixes") {
       const fixes = m.fixes.filter((f) => !state || f.state === state);
+      const { rows, pager } = paginate(fixes);
       return `<section class="card"><div class="row"><h2>Loop attempts · ${num(fixes.length)}</h2>
         ${select("Outcome", "All outcomes", [...new Set(m.fixes.map((f) => f.state))], state)}</div>
         <p>Resolved means the evaluator accepted the change. Rates compare sessions with the selected signal in the 14 days before and after each edit. Each side needs at least five sessions in this view. Other changes may affect these rates.</p>
-        ${fixRows(fixes.slice(first, last))}${pager(fixes.length)}</section>`;
+        ${fixRows(rows)}${pager}</section>`;
     }
     if (tab === "Issues") {
       // Number before filtering or paging so each link targets the same issue on the tape.
@@ -379,6 +387,7 @@ export function mountDashboard(
         counts.set(item.id, position + 1);
         if ((!category || item.kind === category) && (!session || item.id === session)) issues.push({ item, position });
       }
+      const { rows, pager } = paginate(issues);
       return `<div class="grid even">${ranks("Issues by type", m.kinds, colors[3], true)}${ranks("Affected tools and operations", m.hotspots, colors[1])}</div>
         <section class="card"><div class="row"><h2>Issue log · ${num(issues.length)}</h2><div class="tools">${session ? `<button class="link" data-session="0">Session #${session} ×</button>` : ""}${select(
           "Type",
@@ -391,8 +400,7 @@ export function mountDashboard(
           issues.length
             ? table(
                 ["Issue", "Operation", "Session", "Agent", "Project", "Time · UTC"],
-                issues
-                  .slice(first, last)
+                rows
                   .map(
                     ({ item: i, position }) =>
                       `<tr><td class="wraptext">${esc(i.kind)}${i.detail ? `<small class="detail">${esc(i.detail)}</small>` : ""}</td><td>${esc(i.operation)}</td><td>${replayLink(i.id, position)}</td><td>${agent(i.tool)}</td><td>${project(i.project)}</td><td>${time(i.at)}</td></tr>`,
@@ -400,15 +408,15 @@ export function mountDashboard(
                   .join(""),
               )
             : empty("Issues", "No matching issues", "Try a broader filter or a different session.")
-        }${pager(issues.length)}</section>`;
+        }${pager}</section>`;
     }
+    const { rows, pager } = paginate(m.sessions);
     return `<section class="card"><h2>Session log · ${num(m.sessions.length)}</h2><p>Select a session number to replay its events. Numbers are specific to this report.</p>
       ${
         m.sessions.length
           ? table(
               ["Agent", "Session", "Project", "Events", "Tool calls", "Issues", "Last event · UTC"],
-              m.sessions
-                .slice(first, last)
+              rows
                 .map(
                   (
                     s,
@@ -418,7 +426,7 @@ export function mountDashboard(
                 .join(""),
             )
           : empty("Sessions", "No matching sessions", "Try a broader filter.")
-      }${pager(m.sessions.length)}</section>`;
+      }${pager}</section>`;
   }
   function overviewReadings(m: Summary) {
     const totals = [
@@ -474,6 +482,7 @@ export function mountDashboard(
   const content = get("content");
   if (monitor) content.before(monitor);
   let report: Summary;
+  let previous: { data: Snapshot; scope: Scope } | undefined;
   let lastTab = tab;
   let lastMetric: Metric = metric;
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
@@ -489,8 +498,17 @@ export function mountDashboard(
       get("stamp").textContent = `Generated ${date(data.generatedAt, true)} · ${data.generatedAt.slice(11, 16)} UTC`;
     }
     inspectors.clear();
-    const m = calculate(data, { tool, project: repo, days });
-    report = m;
+    if (
+      previous?.data !== data ||
+      previous.scope.tool !== tool ||
+      previous.scope.project !== repo ||
+      previous.scope.days !== days
+    ) {
+      const scope = { tool, project: repo, days };
+      report = calculate(data, scope);
+      previous = { data, scope };
+    }
+    const m = report;
     get("nav").innerHTML = tabs
       .map(
         (name, i) =>
@@ -506,7 +524,7 @@ export function mountDashboard(
       ${tool || repo || days || state || session || category ? '<button class="link clear" id="clear" aria-keyshortcuts="Escape">Reset ×</button>' : ""}
       ${select("Agent", data.scope.tool ? agent(data.scope.tool) : "All agents", data.scope.tool ? [] : agents, tool)}
       ${select("Project", data.scope.project ? project(data.scope.project) : "All projects", data.scope.project ? [] : projects, repo)}
-      ${select("Period", data.scope.days ? `${data.scope.days} day${data.scope.days === 1 ? "" : "s"}` : "All time", range.map(String), String(days))}
+      ${select("Period", data.scope.days ? `${data.scope.days} day${data.scope.days === 1 ? "" : "s"}` : "All time", range.map(String), days ? String(days) : "")}
       </div></div>`;
     const recorded = (key: Summary["coverage"][number]["key"]) => {
       const total = m.coverage.find((row) => row.key === key)?.total;
@@ -592,7 +610,7 @@ export function mountDashboard(
       get("nav").querySelectorAll("button")[Number(event.key) - 1].click();
     }
   });
-  document.addEventListener("change", (event) => {
+  content.addEventListener("change", (event) => {
     const el = event.target;
     if (!(el instanceof HTMLSelectElement)) return;
     page = 0;

@@ -39,10 +39,11 @@ persist_session_cost() {
 			estimated_cost_usd = ${cost},
 			model = '${model//\'/\'\'}',
 			assistant_turns = ${turns}
-		WHERE ${match};
-		SELECT changes();
+		WHERE ${match}
+		RETURNING end_reason IS NOT NULL;
 	" 2>/dev/null) || return 1
-	[ "$changed" = 1 ]
+	[[ $changed == 0 || $changed == 1 ]] || return 1
+	printf '%s' "$changed"
 }
 
 # Parse args
@@ -74,36 +75,16 @@ METRICS_DIR="$METRICS_DIR" bun "$SCRIPT_DIR/../agent-smith-app/src/rollup-batch.
 agent_smith_metrics_apply_reporting_views "$DB_FILE"
 
 # --- Session cost calculation from transcripts ---
-# Cost is calculated here (not in hooks) because the Stop hook fires on every
-# turn, and re-parsing the growing transcript each time would be expensive.
-# session-start.sh persists session_id + transcript_path pairs.
-#
-# Transcripts grow during a session, so rollup may run multiple times before
-# a session ends (e.g., via analyze-trigger). We always recalculate cost from
-# the current transcript contents — later runs pick up new turns. Entries are
-# kept in .transcript_paths while the transcript exists or a snapshot needs retry.
+# Stop fires per turn. A live transcript can grow until SessionEnd, and
+# failed updates must remain retryable after the transcript disappears.
 TRANSCRIPT_PATHS_FILE="${METRICS_DIR}/.transcript_paths"
-if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
-	# Source metrics.sh for _estimate_cost
+if [ -f "$TRANSCRIPT_PATHS_FILE" ]; then
 	# shellcheck source=hooks/lib/metrics.sh
 	source "${SCRIPT_DIR}/../hooks/lib/metrics.sh"
 
-	# Atomically claim the file so concurrent session-start.sh appends go to
-	# a fresh .transcript_paths instead of the one we're processing.
-	# If another rollup already claimed it, skip this pass — the winner will
-	# process the data, and the next run will pick up anything new.
+	# New hooks can append to a fresh queue while the winner processes this batch.
 	WORK_FILE="${TRANSCRIPT_PATHS_FILE}.processing.$$"
-	mv -n "$TRANSCRIPT_PATHS_FILE" "$WORK_FILE" 2>/dev/null || {
-		# Claim failed — another process got it first, or file vanished.
-		# Nothing to process this pass.
-		WORK_FILE=""
-	}
-	if ! { [ -n "$WORK_FILE" ] && [ -f "$WORK_FILE" ]; }; then
-		# Claim failed — another rollup process got it first, or file vanished.
-		# Nothing to process; the winner handles this pass.
-		:
-	else
-
+	if mv -n "$TRANSCRIPT_PATHS_FILE" "$WORK_FILE" 2>/dev/null && [ -f "$WORK_FILE" ]; then
 		# Do not share the retry list with another rollup claiming later arrivals.
 		KEEP_FILE="${WORK_FILE}.keep"
 		: >"$KEEP_FILE" 2>/dev/null || true
@@ -112,7 +93,7 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 		while IFS=$'\t' read -r sid tp host; do
 			[ -n "$sid" ] && [ -n "$tp" ] || continue
 			[[ "$sid" =~ ^[a-zA-Z0-9_-]+$ && "$host" =~ ^[a-zA-Z0-9_-]*$ ]] || continue
-			cost_key=$(metrics_cost_key "$sid" "$host")
+			cost_key=$(metrics_host_key "$sid" "$host")
 			if [ -n "$host" ]; then
 				session_match="session_id = '${sid}' AND tool = '${host}'"
 			else
@@ -127,11 +108,13 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 			if [ ! -f "$tp" ]; then
 				if [ -f "$snapshot" ]; then
 					if IFS=$'\t' read -r s_in s_out s_cr s_cc s_model s_turns s_cost <"$snapshot" &&
-						persist_session_cost "$session_match" "$s_in" "$s_out" "$s_cr" "$s_cc" "$s_model" "$s_turns" "$s_cost"; then
+						persist_session_cost "$session_match" "$s_in" "$s_out" "$s_cr" "$s_cc" "$s_model" "$s_turns" "$s_cost" >/dev/null; then
 						rm -f "$snapshot" "$cursor" 2>/dev/null || true
 					else
 						printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
 					fi
+				else
+					rm -f "$cursor" 2>/dev/null || true
 				fi
 				continue
 			fi
@@ -180,11 +163,11 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 				cost=$(awk "BEGIN { printf \"%.6f\", $cost + $entry_cost }")
 			done < <(printf '%s' "$aggregated" | jq -r '.per_entry[] | [.input, .output, .cache_read, .cache_create, .model] | @tsv')
 
-			if persist_session_cost "$session_match" "$input_tok" "$output_tok" "$cache_read" "$cache_create" "$model" "$turns" "$cost"; then
+			if ended=$(persist_session_cost "$session_match" "$input_tok" "$output_tok" "$cache_read" "$cache_create" "$model" "$turns" "$cost"); then
 				rm -f "$snapshot" "$cursor" 2>/dev/null || true
+				[ "$ended" = 1 ] && continue
 			fi
 
-			# Keep entry while transcript still exists (for recalculation as session grows).
 			printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
 		done <"$WORK_FILE"
 		rm -f "$WORK_FILE" 2>/dev/null || true
@@ -196,6 +179,5 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ] && command -v jq >/dev/null 2>&1; then
 			harden_private_file "$TRANSCRIPT_PATHS_FILE"
 		fi
 		rm -f "$KEEP_FILE" 2>/dev/null || true
-
-	fi # WORK_FILE claimed successfully
+	fi
 fi

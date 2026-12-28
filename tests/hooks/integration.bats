@@ -579,6 +579,35 @@ JSONL
     grep -q "$expected_sid" "$METRICS_DIR/.transcript_paths"
 }
 
+@test "a transcript first supplied at Stop is billed once and cleaned up after deletion" {
+    local transcript="$TEST_TMPDIR/late.jsonl"
+    start_claude_session late
+    echo '{"type":"assistant","message":{"usage":{"input_tokens":18}}}' > "$transcript"
+    for _ in 1 2; do
+        printf '{"session_id":"late","transcript_path":"%s"}' "$transcript" | bash "$HOOKS_DIR/session-stop.sh"
+        bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+        [ "$(sqlite3 "$METRICS_DIR/rollup.db" 'SELECT input_tokens,assistant_turns FROM sessions')" = "18|1" ]
+    done
+    echo '{"type":"assistant","message":{"usage":{"input_tokens":4}}}' >> "$transcript"
+    bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    rm "$transcript"
+    bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    [ "$(sqlite3 "$METRICS_DIR/rollup.db" 'SELECT input_tokens,assistant_turns FROM sessions')" = "22|2" ]
+    [ ! -s "$METRICS_DIR/.transcript_paths" ]
+    [ ! -e "$METRICS_DIR/.cost_cursor_$(expected_session_id late)" ]
+}
+
+@test "a successful SessionEnd rollup releases the path even when the transcript is retained" {
+    local transcript="$TEST_TMPDIR/retained.jsonl"
+    start_claude_session final
+    echo '{"type":"assistant","message":{"usage":{"input_tokens":33}}}' > "$transcript"
+    printf '{"session_id":"final","transcript_path":"%s","reason":"exit"}' "$transcript" | bash "$HOOKS_DIR/session-end.sh"
+    bash "$PROJECT_ROOT/scripts/metrics-rollup.sh"
+    [ "$(sqlite3 "$METRICS_DIR/rollup.db" 'SELECT input_tokens,assistant_turns FROM sessions')" = "33|1" ]
+    [ ! -s "$METRICS_DIR/.transcript_paths" ]
+    [ ! -e "$METRICS_DIR/.cost_cursor_$(expected_session_id final)" ]
+}
+
 @test "rollup updates cost when transcript grows between runs" {
     local session_hint="growing-session"
     local transcript="$TEST_TMPDIR/transcript.jsonl"

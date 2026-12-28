@@ -136,7 +136,8 @@ describe("rollup and report", () => {
       const reads = spyOn(fs, "readSync");
       try {
         expect(() => rollupEvents(paths)).toThrow("test insert failure");
-        expect(reads).toHaveBeenCalledTimes(1);
+        const bytes = reads.mock.results.reduce((sum, read) => sum + (read.type === "return" ? read.value : 0), 0);
+        expect(bytes).toBeLessThan(fs.statSync(paths.eventsFile).size - initial.nextOffset);
       } finally {
         reads.mockRestore();
       }
@@ -174,6 +175,35 @@ describe("rollup and report", () => {
     expect(rollupEvents(paths)).toEqual({ ingestedEvents: 1, skippedLines: 0, nextOffset });
     expect(readStoredOffset(paths.dbFile, paths.eventsFile)).toBe(nextOffset);
     expect(rollupEvents(paths)).toEqual({ ingestedEvents: 0, skippedLines: 0, nextOffset });
+  });
+
+  test("an append leaves unrelated historical projects and daily totals untouched", () => {
+    const paths = resolvePaths();
+    const event = createEvent({
+      eventType: "tool_attempt",
+      tool: "codex",
+      sessionId: "unrelated",
+      timestamp: "2026-03-01T00:00:00Z",
+    });
+    appendEvent(paths, event);
+    rollupEvents(paths);
+    const db = new Database(paths.dbFile);
+    try {
+      db.exec(`
+        CREATE TRIGGER reject_history BEFORE UPDATE ON events WHEN OLD.session_id='unrelated'
+          BEGIN SELECT RAISE(ABORT, 'rewrote unrelated project'); END;
+        CREATE TRIGGER reject_other_day BEFORE UPDATE ON daily_rollup WHEN OLD.date='2026-03-01'
+          BEGIN SELECT RAISE(ABORT, 'recounted unrelated day'); END;
+      `);
+      appendEvent(paths, { ...event, session_id: "current", ts: "2026-03-02T00:00:00Z" });
+      expect(rollupEvents(paths).ingestedEvents).toBe(1);
+      expect(db.query("SELECT count, session_count FROM daily_rollup ORDER BY date").values()).toEqual([
+        [1, 1],
+        [1, 1],
+      ]);
+    } finally {
+      db.close();
+    }
   });
 
   test("rollup persists offset reset when events file is truncated without new events", () => {

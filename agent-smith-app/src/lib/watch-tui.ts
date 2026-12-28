@@ -8,7 +8,6 @@ import { fit, pad, sparkline } from "./terminal-layout";
 import {
   applyEventToWatchDashboardState,
   buildWatchDashboardSeed,
-  buildWatchDashboardState,
   formatWatchDuration,
   snapshotWatchDashboard,
   watchEvents,
@@ -297,7 +296,7 @@ export async function runWatchTui(
     wrap: false,
     style: { bg: "black", fg: "white" },
   });
-  let { state, nextOffset, projects } = buildWatchDashboardSeed(paths, options);
+  const dashboard = buildWatchDashboardSeed(paths, options);
   const seedNote = options.tail && options.tail > 0 ? `seed: last ${options.tail} events` : "seed: full history";
   let closed = false;
   let errored = false;
@@ -307,7 +306,7 @@ export async function runWatchTui(
   };
 
   const render = () => {
-    const snapshot = snapshotWatchDashboard(state, {
+    const snapshot = snapshotWatchDashboard(dashboard.state, {
       activeLimit: 8,
       historyLimit: 10,
       groupLimit: 6,
@@ -353,7 +352,7 @@ export async function runWatchTui(
   });
 
   screen.key(["r"], () => {
-    state = buildWatchDashboardState(paths, options);
+    Object.assign(dashboard, buildWatchDashboardSeed(paths, options));
     render();
   });
 
@@ -369,10 +368,9 @@ export async function runWatchTui(
       project: options.project,
       pollMs: options.pollMs,
       signal: controller.signal,
-      startOffset: nextOffset,
-      projects,
+      resume: dashboard,
     })) {
-      applyEventToWatchDashboardState(state, event);
+      applyEventToWatchDashboardState(dashboard.state, event);
       render();
     }
   })().catch((error: unknown) => {
