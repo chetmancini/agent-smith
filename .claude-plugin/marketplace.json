@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "Marketplace for the Agent Smith feedback loop across Claude Code, Gemini CLI, Codex, and OpenCode.",
-    "version": "0.9.0"
+    "version": "0.10.0"
   },
   "plugins": [
     {
       "name": "agent-smith",
       "source": "./",
       "description": "Self-tuning feedback loop for Claude Code, Gemini CLI, Codex, and OpenCode. Collects session metrics, analyzes patterns, and produces tuning recommendations to improve agent reliability and autonomy.",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "author": {
         "name": "Chet Mancini"
       },

@@ -1,6 +1,6 @@
 {
   "name": "agent-smith-app",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Standalone TypeScript CLI for Agent Smith telemetry, rollups, reports, and live watch flows",
   "type": "module",
   "bin": {
