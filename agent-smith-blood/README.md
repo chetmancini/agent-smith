@@ -52,7 +52,9 @@ On macOS, `agent-smith up --login` also writes a per-user LaunchAgent for the cu
 
 Use `agent-smith open --live` for a temporary URL with optional tool, project and date filters. Both live modes refresh the historical report when matching events arrive. The browser polls once a second. The server groups report updates during bursts and skips database refreshes when no browser is polling.
 
-Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
+Each live server keeps temporary SQLite summaries by session, project and day. A refresh recalculates sessions with new events, including late project assignments and out-of-order failures. Opening a replay reads only the selected session up to the published snapshot. Restarting the server rebuilds the summaries from `rollup.db`.
+
+Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot includes its own replay data and remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
 
 ## Select a checkout runtime
 

@@ -1,49 +1,73 @@
 namespace smith
 
-// Keep the dashboard's public identifiers independent of database row ids.
-// Assign sequence numbers in timestamp order, breaking ties by event id.
-priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
-    db_exec(db, "BEGIN; CREATE TEMP TABLE scope(tool TEXT,project TEXT,days INTEGER,details INTEGER)")?
+priv fn dashboard_scope(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
+    db_exec(db, "CREATE TEMP TABLE scope(tool TEXT,project TEXT,days INTEGER,details INTEGER)")?
     let detail = if opts.details { "1" } else { "0" }
     db_write(db, "INSERT INTO scope VALUES (?,?,?,?)", [opts.tool.clone(), opts.project.clone(), "${opts.days}", detail])?
     dashboard_metrics(db)?
+    db_exec(db, "CREATE TEMP TABLE usage_scope(sid INTEGER PRIMARY KEY, single_project INTEGER)")?
+}
+
+priv fn dashboard_selection(opts: ReportOptions) -> str {
     // Keep equality predicates indexable. The values stay bound in scope.
     let tool = if opts.tool.is_empty() { "" } else { "AND e.tool=(SELECT tool FROM scope)" }
     let project = if opts.project.is_empty() { "" } else { "AND e.project=(SELECT project FROM scope)" }
-    let call_id = """
+    "WHERE e.event_type NOT IN ('demo_note','analysis_run') $tool $project ORDER BY e.ts,e.id"
+}
+
+priv fn dashboard_call_id() -> str {
+    """
         CASE WHEN e.event_type IN ('command_failure','tool_failure') AND json_valid(e.metadata)
           THEN json_extract(e.metadata,'$.tool_use_id') END
         """
-    let selection = "WHERE e.event_type NOT IN ('demo_note','analysis_run') $tool $project ORDER BY e.ts,e.id"
+}
+
+priv fn dashboard_raw(db: u64, source: str, selection: str) needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE TEMP TABLE raw(seq INTEGER PRIMARY KEY,eid INTEGER,sid INTEGER,project TEXT,call_id,
+          tool TEXT,at TEXT,kind TEXT,signal,issue,operation,detail);
+        INSERT INTO raw(eid,sid,project,call_id,tool,at,kind,signal,issue,operation,detail)
+          SELECT e.id,s.id,e.project,${dashboard_call_id()},${dashboard_event_fields()}
+          FROM $source
+          LEFT JOIN metrics m ON m.key=e.event_type, scope c $selection;
+        CREATE TEMP VIEW timeline AS SELECT seq,sid,project,at,call_id FROM raw;
+        """)?
+}
+
+priv fn dashboard_timeline(db: u64, source: str, selection: str) needs { Sql } fails { Error } {
+    // Preserve all session numbers and call identities, deferring details until we know the cutoff.
+    db_exec(db, """
+        CREATE TEMP TABLE timeline(seq INTEGER PRIMARY KEY, eid INTEGER, sid INTEGER, project TEXT, at TEXT, call_id);
+        INSERT INTO timeline(eid,sid,project,at,call_id)
+          SELECT e.id,s.id,e.project,e.ts,${dashboard_call_id()}
+          FROM $source $selection;
+        """)?
+}
+
+priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
+    db_exec(db, "BEGIN")?
+    dashboard_scope(db, opts)?
+    let selection = dashboard_selection(opts)
     if opts.days > 0 {
-        // Preserve all session numbers and call identities, deferring details until we know the cutoff.
-        db_exec(db, """
-            CREATE TEMP TABLE timeline(seq INTEGER PRIMARY KEY, eid INTEGER, sid INTEGER, project TEXT, day TEXT, call_id);
-            INSERT INTO timeline(eid,sid,project,day,call_id)
-              SELECT e.id,s.id,e.project,substr(e.ts,1,10),$call_id
-              FROM events e JOIN sessions s USING(tool,session_id) $selection;
-            """)?
+        dashboard_timeline(db, "events e JOIN sessions s USING(tool,session_id)", selection)?
     } else {
-        // Full history needs every event. Read and project it in a single pass.
-        db_exec(db, """
-            CREATE TEMP TABLE raw(seq INTEGER PRIMARY KEY,sid INTEGER,project TEXT,call_id,
-              tool TEXT,at TEXT,kind TEXT,signal,issue,operation,detail);
-            INSERT INTO raw(sid,project,call_id,tool,at,kind,signal,issue,operation,detail)
-              SELECT s.id,e.project,$call_id,${dashboard_event_fields()}
-              FROM events e JOIN sessions s USING(tool,session_id)
-              LEFT JOIN metrics m ON m.key=e.event_type, scope c $selection;
-            CREATE TEMP VIEW timeline AS SELECT seq,sid,project,substr(at,1,10) AS day,call_id FROM raw;
-            """)?
+        dashboard_raw(db, "events e JOIN sessions s USING(tool,session_id)", selection)?
     }
+    dashboard_ids(db, "SELECT sid,seq FROM timeline ORDER BY seq")?
+}
+
+priv fn dashboard_ids(db: u64, ordered: str) needs { Sql } fails { Error } {
     db_exec(db, """
         CREATE TEMP TABLE ids(id INTEGER PRIMARY KEY, sid INTEGER UNIQUE, first INTEGER);
-        INSERT OR IGNORE INTO ids(sid,first) SELECT sid,seq FROM timeline ORDER BY seq;
-        CREATE TEMP TABLE fixes(id INTEGER PRIMARY KEY, tool TEXT, project TEXT, at TEXT, signal TEXT,
-          title TEXT, state TEXT, files INTEGER, detail TEXT);
+        INSERT OR IGNORE INTO ids(sid,first) $ordered;
         """)?
 }
 
 priv fn dashboard_fixes(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE TEMP TABLE fixes(id INTEGER PRIMARY KEY, tool TEXT, project TEXT, at TEXT, signal TEXT,
+          title TEXT, state TEXT, files INTEGER, detail TEXT);
+        """)?
     let table = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
     if !db_exists(db, table, ["recommendation_attempts"])? { return }
     let signals = db_exists(db, table, ["recommendation_signals"])?
@@ -87,54 +111,104 @@ priv fn dashboard_event_fields() -> str {
         """
 }
 
-priv fn dashboard_activity(db: u64, windowed: bool) needs { Sql } fails { Error } {
+priv fn dashboard_period(db: u64) needs { Sql } fails { Error } {
     db_exec(db, """
         CREATE TEMP TABLE period AS
-          WITH dates(day) AS (SELECT day FROM timeline UNION ALL SELECT substr(at,1,10) FROM fixes),
+          WITH dates(day) AS (SELECT substr(at,1,10) FROM timeline UNION ALL SELECT substr(at,1,10) FROM fixes),
           bounds AS (SELECT coalesce(max(day),'') AS last,
             coalesce(CASE WHEN (SELECT days FROM scope)>0 THEN date(max(day), (SELECT 1-days FROM scope)||' days')
               ELSE min(day) END,'') AS first FROM dates),
           size AS (SELECT *,coalesce(cast(julianday(last)-julianday(first) AS INTEGER)+1,0) AS span FROM bounds)
           SELECT *,CASE WHEN span<=62 THEN 1 WHEN span<=365 THEN 7 ELSE (span+51)/52 END AS step FROM size;
         DELETE FROM fixes WHERE at<(SELECT first FROM period);
-        CREATE TEMP TABLE clipped AS SELECT DISTINCT sid,project FROM timeline WHERE day<(SELECT first FROM period);
+        CREATE TEMP TABLE clipped AS SELECT DISTINCT sid,project FROM timeline WHERE at<(SELECT first FROM period);
         CREATE INDEX clipped_key ON clipped(sid,project);
         """)?
-    if windowed {
-        db_exec(db, """
-            CREATE TEMP TABLE raw AS
-              SELECT t.seq,t.sid,t.project,${dashboard_event_fields()}
-              FROM timeline t JOIN events e ON e.id=t.eid LEFT JOIN metrics m ON m.key=e.event_type, scope c
-              WHERE t.day>=(SELECT first FROM period);
-            """)?
-    }
-    let drop = if windowed { "DROP TABLE timeline" } else { "DROP VIEW timeline" }
+}
+
+priv fn dashboard_deduplicate(db: u64) needs { Sql } fails { Error } {
     db_exec(db, """
         UPDATE raw SET issue=NULL WHERE seq IN (
           SELECT seq FROM (SELECT seq,row_number() OVER(PARTITION BY sid,project,call_id ORDER BY seq) AS occurrence
             FROM timeline WHERE call_id IS NOT NULL AND call_id!='' AND call_id!=0)
           WHERE occurrence>1);
-        $drop;
-        CREATE INDEX raw_session ON raw(sid, project, substr(at,1,10), seq);
-        CREATE TEMP TABLE activity AS
-          SELECT min(r.seq) AS seq,r.sid,i.id,r.tool,r.project,min(r.at) AS firstAt,max(r.at) AS at,
+        """)?
+}
+
+priv fn dashboard_day_fields() -> str {
+    """
+        min(r.seq) AS seq,r.sid,r.tool,r.project,min(r.at) AS firstAt,max(r.at) AS at,
           count(*) AS events,sum(kind='tool_attempt') AS calls,count(issue) AS issues,
           sum(kind='subagent_start') AS subagents,sum(kind='clarifying_question') AS clarifications,
-          sum(kind='context_compression') AS compressions, i.first=min(r.seq) AS initial,
-          EXISTS(SELECT 1 FROM clipped c WHERE c.sid=r.sid AND c.project IS r.project) AS clipped
-          FROM raw r JOIN ids i USING(sid)
-          GROUP BY r.sid,r.project,substr(r.at,1,10) ORDER BY seq;
-        CREATE UNIQUE INDEX activity_seq ON activity(seq);
+          sum(kind='context_compression') AS compressions
+        """
+}
+
+priv fn dashboard_labels(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
         CREATE TEMP VIEW labels AS
           SELECT a.seq,r.kind,coalesce(r.operation,'Unknown tool') AS operation,r.signal,r.seq AS pos
           FROM raw r JOIN activity a ON a.sid=r.sid AND a.project IS r.project
             AND substr(a.at,1,10)=substr(r.at,1,10);
+        CREATE TEMP VIEW decorated AS
+          SELECT a.*,(SELECT json_group_array(signal) FROM (
+            SELECT signal FROM labels l WHERE l.seq=a.seq AND signal IS NOT NULL GROUP BY signal ORDER BY min(pos))) AS signals,
+          (SELECT json_group_object(operation,n) FROM (
+            SELECT operation,count(*) AS n FROM labels l WHERE l.seq=a.seq AND kind='tool_attempt'
+              GROUP BY operation ORDER BY min(pos))) AS tools,
+          (SELECT json_group_object(kind,n) FROM (
+            SELECT kind,count(*) AS n FROM labels l JOIN metrics ON kind=key
+            WHERE l.seq=a.seq AND kind!='usage' GROUP BY kind)) AS recorded FROM activity a;
+        """)?
+}
+
+priv fn dashboard_window_rows(db: u64, cutoff: str) needs { Sql } fails { Error } {
+    db_exec(db, """
+        CREATE TEMP TABLE raw AS
+          SELECT t.seq,t.eid,t.sid,t.project,${dashboard_event_fields()}
+          FROM timeline t JOIN events e ON e.id=t.eid LEFT JOIN metrics m ON m.key=e.event_type, scope c
+          WHERE t.at>=($cutoff);
+        """)?
+}
+
+priv fn dashboard_index_rows(db: u64, windowed: bool) needs { Sql } fails { Error } {
+    dashboard_deduplicate(db)?
+    let drop = if windowed { "DROP TABLE timeline" } else { "DROP VIEW timeline" }
+    db_exec(db, "$drop; CREATE INDEX raw_session ON raw(sid, project, substr(at,1,10), seq)")?
+}
+
+priv fn dashboard_activity(db: u64, windowed: bool) needs { Sql } fails { Error } {
+    dashboard_period(db)?
+    if windowed {
+        dashboard_window_rows(db, "SELECT first FROM period")?
+    }
+    dashboard_index_rows(db, windowed)?
+    db_exec(db, """
+        CREATE TEMP TABLE activity AS
+          SELECT ${dashboard_day_fields()},i.id, i.first=min(r.seq) AS initial,
+          EXISTS(SELECT 1 FROM clipped c WHERE c.sid=r.sid AND c.project IS r.project) AS clipped
+          FROM raw r JOIN ids i USING(sid)
+          GROUP BY r.sid,r.project,substr(r.at,1,10) ORDER BY seq;
+        CREATE UNIQUE INDEX activity_seq ON activity(seq);
+        """)?
+    dashboard_labels(db)?
+    dashboard_usage(db)?
+}
+
+priv fn dashboard_usage(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
+        INSERT INTO usage_scope
+          SELECT s.id,NOT EXISTS (
+            SELECT 1 FROM events e WHERE e.tool=s.tool AND e.session_id=s.session_id AND e.project IS NOT s.project)
+          FROM sessions s JOIN activity a ON a.sid=s.id WHERE a.initial
+            AND (assistant_turns>0 OR input_tokens>0 OR output_tokens>0 OR estimated_cost_usd>0)
+            AND NOT EXISTS (SELECT 1 FROM usage_scope u WHERE u.sid=s.id);
         CREATE TEMP TABLE usage AS
           SELECT a.seq,s.tool,coalesce(input_tokens,0) AS input,coalesce(output_tokens,0) AS output,
             coalesce(estimated_cost_usd,0) AS cost
-          FROM sessions s JOIN activity a ON a.sid=s.id WHERE a.initial
-            AND (assistant_turns>0 OR input_tokens>0 OR output_tokens>0 OR estimated_cost_usd>0)
-            AND NOT EXISTS (SELECT 1 FROM events e WHERE e.tool=s.tool AND e.session_id=s.session_id AND e.project IS NOT s.project);
+          FROM sessions s JOIN activity a ON a.sid=s.id JOIN usage_scope u ON u.sid=s.id
+          WHERE a.initial AND u.single_project
+            AND (assistant_turns>0 OR input_tokens>0 OR output_tokens>0 OR estimated_cost_usd>0);
         CREATE UNIQUE INDEX usage_seq ON usage(seq);
         """)?
 }

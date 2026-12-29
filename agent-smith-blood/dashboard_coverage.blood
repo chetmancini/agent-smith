@@ -14,12 +14,17 @@ priv fn dashboard_metrics(db: u64) needs { Sql } fails { Error } {
 
 // Unsupported metrics are null unless the log contains an actual observation.
 // A host that appears only in fix history has no eligible activity.
-priv fn dashboard_coverage(db: u64) needs { Sql } fails { Error } {
+priv fn dashboard_coverage(db: u64, html: bool) needs { Sql } fails { Error } {
+    // HTML exports carry the per-day counts in activity, only support labels here.
+    let observations = if html { "SELECT NULL AS tool,NULL AS kind,NULL AS n WHERE 0" } else {
+        """
+            SELECT tool,kind,count(*) AS n FROM raw WHERE kind!='usage' GROUP BY tool,kind
+            UNION ALL SELECT tool,'usage',count(*) FROM usage GROUP BY tool
+            """
+    }
     db_exec(db, """
         CREATE TEMP TABLE hosts AS SELECT tool FROM activity UNION SELECT tool FROM fixes;
-        CREATE TEMP TABLE observations AS
-          SELECT tool,kind,count(*) AS n FROM raw WHERE kind!='usage' GROUP BY tool,kind
-          UNION ALL SELECT tool,'usage',count(*) FROM usage GROUP BY tool;
+        CREATE TEMP TABLE observations AS $observations;
         CREATE TEMP TABLE cells AS
         WITH configured AS (
           SELECT m.key, json_extract(value,'$.tool') AS tool, json_extract(value,'$.support') AS support,

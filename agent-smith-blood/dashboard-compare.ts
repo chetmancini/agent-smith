@@ -202,9 +202,9 @@ async function checkLive(program: Program) {
       if (response.headers.get("X-Smith-Revision") === "3") break;
       await Bun.sleep(100);
     }
-    const snapshot = await (await request("snapshot")).text();
-    assert(!snapshot.includes("private"));
-    const fresh = JSON.parse(snapshot);
+    const snapshotText = await (await request("snapshot")).text();
+    assert(!snapshotText.includes("private"));
+    const fresh = JSON.parse(snapshotText);
     assert.deepEqual(fresh.scope, { tool: "codex", project: "site", days: 2 });
     assert.equal(fresh.activity.length, 1);
     assert.equal(fresh.activity[0].calls, 1);
@@ -231,6 +231,32 @@ async function checkLive(program: Program) {
     assert.equal(recording.headers.get("X-Smith-Revision"), "3");
     assert.deepEqual(await recording.json(), steps);
     assert.equal((await request("replay", { ...channel, "X-Smith-Instance": "stale" })).status, 409);
+
+    const offline = Bun.spawnSync(
+      [...programs[program], "dashboard", "--format", "html", "--tool", "codex", "--project", "site", "--days", "2"],
+      { env: { HOME: root, PATH: folder, METRICS_DIR: folder }, cwd: root },
+    );
+    assert.equal(offline.exitCode, 0, offline.stderr.toString());
+    const { replay, ...expected } = snapshot(offline.stdout.toString(), true);
+    assert.deepEqual(snapshot(snapshotText, false), expected);
+    assert.deepEqual(steps, replay[fresh.activity[0].id]);
+
+    // Another writer can commit between snapshot publication and a replay click.
+    const db = new Database(join(folder, "rollup.db"));
+    try {
+      db.query("INSERT INTO events(ts,tool,session_id,event_type,metadata,project) VALUES(?,?,?,?,?,?)").run(
+        new Date().toISOString(),
+        "codex",
+        "private-session",
+        "tool_failure",
+        "{}",
+        "site",
+      );
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(await (await request("replay", headers)).json(), steps);
+    assert.deepEqual(await (await request("replay", channel)).json(), steps);
   } finally {
     child.kill("SIGTERM");
     await child.exited;

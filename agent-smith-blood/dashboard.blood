@@ -13,7 +13,7 @@ priv fn dashboard_array(db: u64, mut out: std.json.Writer, key: str, sql: str)
 }
 
 // Both exports and live requests consume the same clipped, deduplicated
-// projection. The final two columns are only for host-side channel lookup.
+// projection.
 priv fn dashboard_tapes(db: u64) -> u64 needs { Sql } fails { Error } {
     db_prepare(db, """
         WITH ordered AS (
@@ -28,7 +28,7 @@ priv fn dashboard_tapes(db: u64) -> u64 needs { Sql } fails { Error } {
         ), tapes AS (
           SELECT sid,json_group_array(json_array(at,project,kind,operation)) AS steps FROM ordered GROUP BY sid
         )
-        SELECT i.id,t.steps,s.tool,s.session_id FROM tapes t JOIN ids i USING(sid) JOIN sessions s ON s.id=t.sid ORDER BY i.id
+        SELECT i.id,t.steps FROM tapes t JOIN ids i USING(sid) ORDER BY i.id
         """)?
 }
 
@@ -42,25 +42,20 @@ priv fn dashboard_snapshot(db: u64, opts: ReportOptions, generated: str) -> str
         SELECT json_patch('{}',json_object('tool',nullif(tool,''),'project',nullif(project,''),'days',nullif(days,0))) AS scope
         FROM scope
         """)?
+    let rows = if opts.live { "activity" } else { "decorated" }
+    let issues = if opts.live { "live_issues" } else { "raw" }
     dashboard_array(db, mut out, "activity", """
         SELECT json_patch(json_object('id',a.id,'tool',a.tool,'project',a.project,'at',at,'firstAt',firstAt,
           'events',events,'calls',calls,'issues',issues,'subagents',subagents,'clarifications',clarifications,
-          'compressions',compressions,'signals',(SELECT json_group_array(signal) FROM (
-            SELECT signal FROM labels l WHERE l.seq=a.seq AND signal IS NOT NULL GROUP BY signal ORDER BY min(pos))),
-          'tools',(SELECT json_group_object(operation,n) FROM (
-            SELECT operation,count(*) AS n FROM labels l WHERE l.seq=a.seq AND kind='tool_attempt'
-              GROUP BY operation ORDER BY min(pos))),
-          'recorded',(SELECT json_group_object(kind,n) FROM (
-            SELECT kind,count(*) AS n FROM labels l JOIN metrics ON kind=key
-            WHERE l.seq=a.seq AND kind!='usage' GROUP BY kind))),
+          'compressions',compressions,'signals',json(a.signals),'tools',json(a.tools),'recorded',json(a.recorded)),
           json_object('clipped',json(CASE WHEN clipped THEN 'true' END),
             'usage',json(CASE WHEN u.seq IS NOT NULL THEN json_object('input',input,'output',output,'cost',cost) END)))
-          FROM activity a LEFT JOIN usage u USING(seq) ORDER BY a.seq
+          FROM $rows a LEFT JOIN usage u USING(seq) ORDER BY a.firstAt,a.seq
         """)?
     dashboard_array(db, mut out, "issues", """
         SELECT json_patch(json_object('tool',r.tool,'project',r.project,'id',i.id,'at',at,'kind',issue,
           'operation',coalesce(operation,issue)),json_object('detail',CASE WHEN typeof(detail)='text' THEN substr(detail,1,320) END))
-          FROM raw r JOIN ids i USING(sid) WHERE issue IS NOT NULL ORDER BY r.seq DESC
+          FROM $issues r JOIN ids i USING(sid) WHERE issue IS NOT NULL ORDER BY r.at DESC,r.seq DESC
         """)?
     dashboard_fix_rows(db, mut out, html)?
     dashboard_capabilities(db, mut out, html)?
@@ -84,7 +79,7 @@ priv fn dashboard_prepare(db: u64, opts: ReportOptions) needs { Sql } fails { Er
     dashboard_events(db, opts)?
     dashboard_fixes(db)?
     dashboard_activity(db, opts.days > 0)?
-    dashboard_coverage(db)?
+    dashboard_coverage(db, opts.format == "html")?
 }
 
 priv fn dashboard_source(dir: str, opts: ReportOptions) -> str

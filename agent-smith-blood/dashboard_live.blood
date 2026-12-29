@@ -58,33 +58,31 @@ priv fn monitor_events(m: Monitor, after: u64) -> str {
 }
 
 // The public session numbers are valid only within one snapshot. Keep the
-// replay index and its snapshot together through each refresh.
+// channel mapping and its snapshot together through each refresh.
 priv struct DashboardReport {
     snapshot: str = "",
     generated: str = "",
     revision: u64 = 0,
-    tapes: Map<str, str> = Map.new(),
     channels: Map<str, str> = Map.new(),
 }
 
 priv struct DashboardServer {
-    report: DashboardReport = DashboardReport {},
+    db: u64,
+    report: DashboardReport,
     boot: str,
-    requested: bool = false,
+    requested: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false),
     host: str,
     path: str,
-    file: str,
-    opts: WatchOptions,
-    state: WatchState = WatchState {},
+    state: WatchState,
 }
 
-priv fn dashboard_reply(mut server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response {
+priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response needs { Sql } {
     let origin = "http://${server.host}"
     if req.head.method != .Get || http.header_str_opt(req, rx, "host") != .Some(server.host.clone()) ||
         (http.header_str_opt(req, rx, "origin") ?? origin.clone()) != origin { return http.Response.status(403) }
     let path = http.path(rx, req.head)
     if path == server.path {
-        server.requested = true
+        server.requested.store(true, .Relaxed)
         let page = dashboard_page(live_template(),server.report.snapshot)
         return http.Response.ok(move page).with_content_type("text/html; charset=utf-8")
     }
@@ -101,22 +99,23 @@ priv fn dashboard_reply(mut server: DashboardServer, req: http.WireRequest, rx: 
             }
             http.header_str_opt(req, rx, "x-smith-session") ?? ""
         }
-        let .Some(rows) = server.report.tapes.lookup(key) else { return http.Response.status(404) }
+        let tape = live_replay(server.db, key) catch { Error { .. } => return http.Response.status(503) }
+        let .Some(rows) = move tape else { return http.Response.status(404) }
         return http.Response.ok(move rows).with_content_type("application/json")
             .with_header("X-Smith-Revision", "${server.report.revision}")
     }
     if path != "${server.path}signals" { return http.Response.status(404) }
-    server.requested = true
+    server.requested.store(true, .Relaxed)
     let after = std.num.parse_u64(http.header_str_opt(req, rx, "x-smith-after") ?? "") ?? 0
     http.Response.ok(monitor_events(server.state.monitor, after)).with_content_type("application/json")
         .with_header("X-Smith-Instance", server.boot)
         .with_header("X-Smith-Revision", "${server.report.revision}")
 }
 
-impl http.Handler for DashboardServer {
-    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
-    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let response = dashboard_reply(mut h, req, rx)
+priv layer DashboardHttp(server: DashboardServer): http.ConnHandler needs { Sql } {
+    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let response = dashboard_reply(server, req, rx)
             .with_header("Cache-Control", "no-store")
             .with_header("Referrer-Policy", "no-referrer")
             .with_header("X-Frame-Options", "DENY")
@@ -126,28 +125,40 @@ impl http.Handler for DashboardServer {
     }
 }
 
+priv fn dashboard_dispatch(server: DashboardServer, mut reactor: http.Reactor, transport: http.SocketTransport, now: http.Now)
+    needs { Sql, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    provide { DashboardHttp(server) } {
+        http.Reactor.dispatch_handler_service_sockets(mut reactor, transport, now)?
+    }
+}
+
 priv fn dashboard_browse(url: str) needs { std.sys.Process, std.sys.Stdio } {
     let reason = dashboard_launch(if std.os.macos() { "open" } else { "xdg-open" }, url)
     if !reason.is_empty() { std.sys.Stdio.eprintln("Browser launch failed ($reason). Open the URL above.") }
 }
 
-priv fn dashboard_refresh(dir: str, opts: ReportOptions, monitor: Monitor) -> DashboardReport
-    needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, Error, std.json.Bad } {
-    let _ = rollup(dir, false)?
-    let db = db_open(std.path.join(dir, "rollup.db"))?
-    defer db_close(db)
-    dashboard_prepare(db, opts)?
+priv fn dashboard_refresh(db: u64, opts: ReportOptions, monitor: Monitor) -> DashboardReport
+    needs { Sql, std.sys.Clock } fails { Error, std.json.Bad } {
+    db_exec(db, "BEGIN")?
+    errdefer { let _ = try db_exec(db, "ROLLBACK") }
+    live_projection(db, opts)?
     let generated = now_iso()
     let snapshot = dashboard_snapshot(db, opts, generated)?
     let report = DashboardReport { generated: move generated, snapshot: move snapshot, revision: monitor.sequence }
-    let stmt = dashboard_tapes(db)?
-    defer Sql.finish(stmt)
-    while db_next(db, stmt)? {
-        let id = db_column(stmt, 0)
-        let key = watch_session_key(db_column(stmt, 2), db_column(stmt, 3))
-        if monitor.ids.lookup(key) is .Some(channel) { report.channels.insert("$channel", id.clone()) }
-        report.tapes.insert(move id, db_column(stmt, 1))
+    if monitor.ids.len() > 0 {
+        let stmt = db_prepare(db, """
+            SELECT DISTINCT a.id,s.tool,s.session_id FROM activity a JOIN sessions s ON s.id=a.sid
+            """)?
+        defer Sql.finish(stmt)
+        while db_next(db, stmt)? {
+            let key = watch_session_key(db_column(stmt, 1), db_column(stmt, 2))
+            if monitor.ids.lookup(key) is .Some(channel) { report.channels.insert("$channel", db_column(stmt, 0)) }
+        }
     }
+    live_projection_close(db)?
+    db_exec(db, "COMMIT")?
+    // Cache eviction is optional once the new replay map has committed.
+    db_exec(db, "PRAGMA shrink_memory") catch { Error { .. } => return report }
     report
 }
 
@@ -169,19 +180,26 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
     let host = "127.0.0.1:$port"
     let path = "/${address.token}/"
     let url = "http://$host$path"
-    let server = DashboardServer {
-        boot: "${std.sys.Clock.wall().ns}", host: move host, path: move path, file: std.path.join(dir, "events.jsonl"),
-        opts: WatchOptions { tool: opts.tool.clone(), project: opts.project.clone(), tail: monitor_capacity(), mode: .Monitor },
-    }
+    let log = std.path.join(dir, "events.jsonl")
+    let watch = WatchOptions { tool: opts.tool.clone(), project: opts.project.clone(), tail: monitor_capacity(), mode: .Monitor }
+    let state = WatchState {}
     let held: Option<std.os.Fd> = .None
     defer watch_close(move held)
     if opts.days > 0 {
         let first = std.sys.Clock.wall()
         first.ns -= (opts.days.to_i64() - 1) * 86400000000000
-        server.opts.since = std.time.format_civil(std.time.utc(first), "%F")
+        watch.since = std.time.format_civil(std.time.utc(first), "%F")
     }
-    watch_poll(mut server.state, mut held, server.file, server.opts, true)?
-    server.report = dashboard_refresh(dir, opts, server.state.monitor)?
+    watch_poll(mut state, mut held, log, watch, true)?
+    let _ = rollup(dir, false)?
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    live_cache_open(db, opts)?
+    let report = dashboard_refresh(db, opts, state.monitor)?
+    let server = DashboardServer {
+        db, report: move report, state: move state,
+        boot: "${std.sys.Clock.wall().ns}", host: move host, path: move path,
+    }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, http.ServeOptions {
@@ -200,19 +218,22 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
         let now = cycle.begin(mut reactor, mut transport, signals)?
         if cycle.due(reactor, now.ms).is_some() {
             if persistent && !std.sys.Fs.exists(ready)? { break }
-            watch_poll(mut server.state, mut held, server.file, server.opts, false)?
+            watch_poll(mut server.state, mut held, log, watch, false)?
             // Coalesce busy streams and avoid database work while no tab is watching.
             if cooldown > 0 { cooldown -= 1 }
-            if server.requested && cooldown == 0 {
-                server.requested = false
+            if server.requested.load(.Relaxed) && cooldown == 0 {
+                server.requested.store(false, .Relaxed)
                 if server.report.revision != server.state.monitor.sequence {
                     cooldown = 10
-                    let fresh: Option<DashboardReport> = try dashboard_refresh(dir, opts, server.state.monitor)
-                    if fresh is .Some(report) { server.report = move report }
+                    let ingested: Option<Scan> = try rollup(dir, false)
+                    if ingested.is_some() {
+                        let fresh: Option<DashboardReport> = try dashboard_refresh(db, opts, server.state.monitor)
+                        if fresh is .Some(report) { server.report = move report }
+                    }
                 }
             }
         }
-        http.Reactor.dispatch_with_sockets(mut reactor, transport, mut server, now)?
+        dashboard_dispatch(server, mut reactor, transport, now)?
         cycle.end(mut reactor, mut transport, now, .Continue)
     }
     0

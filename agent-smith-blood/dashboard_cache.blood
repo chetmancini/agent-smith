@@ -1,0 +1,158 @@
+namespace smith
+
+// One private cache per live dashboard. Nothing here writes to rollup.db or
+// holds a WAL read transaction between refreshes.
+priv fn live_cache_open(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
+    db_exec(db, "PRAGMA cache_size=-1024; PRAGMA temp.cache_size=-1024")?
+    dashboard_scope(db, opts)?
+    db_exec(db, """
+        CREATE TEMP TABLE watermark(last INTEGER);
+        INSERT INTO watermark VALUES (0);
+        CREATE TEMP TABLE changed(sid INTEGER PRIMARY KEY);
+        CREATE TEMP TABLE history(seq INTEGER PRIMARY KEY,sid,project,at);
+        CREATE UNIQUE INDEX history_sid ON history(sid,coalesce(project,''),project IS NULL);
+        CREATE TEMP TABLE days(seq INTEGER PRIMARY KEY,sid,tool,project,firstAt,at,events,calls,
+          issues,subagents,clarifications,compressions,signals,tools,recorded);
+        CREATE INDEX days_sid ON days(sid);
+        CREATE TEMP TABLE problems(seq INTEGER PRIMARY KEY,sid,tool,project,at,issue,operation,detail);
+        CREATE INDEX problems_sid ON problems(sid);
+        """)?
+}
+
+// A late start can reassign a project and a delayed failure can change the
+// first occurrence of a call. Invalidate whole (tool, session) pairs, including
+// events outside the current window, without rescanning unrelated sessions.
+priv fn live_cache_update(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
+    let last = db_scalar_i64(db, "SELECT last FROM watermark", [])? ?? 0
+    let high = db_scalar_i64(db, "SELECT coalesce(max(id),0) FROM events", [])? ?? 0
+    if last == high { return }
+    let source = "events e JOIN sessions s USING(tool,session_id)"
+    if last > 0 && high > last {
+        db_exec(db, """
+            DELETE FROM changed;
+            INSERT OR IGNORE INTO changed
+              SELECT s.id FROM events e JOIN sessions s USING(tool,session_id)
+              WHERE e.id>$last AND ((SELECT tool FROM scope)='' OR e.tool=(SELECT tool FROM scope));
+            DELETE FROM usage_scope WHERE sid IN changed;
+            DELETE FROM history WHERE sid IN changed;
+            DELETE FROM days WHERE sid IN changed;
+            DELETE FROM problems WHERE sid IN changed;
+            """)?
+        source = "changed d CROSS JOIN sessions s ON s.id=d.sid CROSS JOIN events e INDEXED BY idx_events_session_id ON e.session_id=s.session_id AND e.tool=s.tool"
+    } else {
+        db_exec(db, "DELETE FROM usage_scope; DELETE FROM history; DELETE FROM days; DELETE FROM problems")?
+    }
+    let selection = dashboard_selection(opts)
+    if opts.days > 0 {
+        dashboard_timeline(db, source, selection)?
+        // Expire old days even for unchanged sessions. Keep the first event
+        // per project for numbering and clipping. Fixes can narrow the visible
+        // window temporarily, so only event dates determine what we discard.
+        db_exec(db, """
+            CREATE TEMP TABLE cutoff AS
+              SELECT coalesce(date(substr(max(at),1,10),(SELECT 1-days FROM scope)||' days'),'') AS first
+              FROM (SELECT max(at) AS at FROM timeline UNION ALL SELECT max(at) FROM days);
+            INSERT OR IGNORE INTO history SELECT seq,sid,project,firstAt FROM days
+              WHERE firstAt<(SELECT first FROM cutoff) ORDER BY firstAt,seq;
+            DELETE FROM days WHERE firstAt<(SELECT first FROM cutoff);
+            DELETE FROM problems WHERE at<(SELECT first FROM cutoff);
+            INSERT OR IGNORE INTO history SELECT eid,sid,project,at FROM timeline
+              WHERE at<(SELECT first FROM cutoff) ORDER BY seq;
+            """)?
+        dashboard_window_rows(db, "SELECT first FROM cutoff")?
+        db_exec(db, "DROP TABLE cutoff; CREATE UNIQUE INDEX raw_seq ON raw(seq)")?
+    } else {
+        dashboard_raw(db, source, selection)?
+    }
+    dashboard_index_rows(db, opts.days > 0)?
+    db_exec(db, """
+        CREATE TEMP TABLE activity AS SELECT ${dashboard_day_fields()}
+          FROM raw r GROUP BY r.sid,r.project,substr(r.at,1,10);
+        CREATE UNIQUE INDEX activity_seq ON activity(seq);
+        """)?
+    dashboard_labels(db)?
+    // Local sequence numbers only order this batch. Keep the original event
+    // id as the stable tie-breaker when merging batches into the next snapshot.
+    db_exec(db, """
+        INSERT INTO days SELECT r.eid,a.sid,a.tool,a.project,a.firstAt,a.at,a.events,a.calls,
+          a.issues,a.subagents,a.clarifications,a.compressions,a.signals,a.tools,a.recorded
+          FROM decorated a JOIN raw r ON r.seq=a.seq;
+        INSERT INTO problems SELECT eid,sid,tool,project,at,issue,operation,detail
+          FROM raw WHERE issue IS NOT NULL;
+        DROP VIEW decorated;
+        DROP VIEW labels;
+        DROP TABLE activity;
+        DROP TABLE raw;
+        UPDATE watermark SET last=$high;
+        """)?
+}
+
+priv fn live_projection(db: u64, opts: ReportOptions) needs { Sql } fails { Error } {
+    live_cache_update(db, opts)?
+    db_exec(db, """
+        DROP TABLE IF EXISTS temp.ids;
+        DROP TABLE IF EXISTS temp.period;
+        CREATE TEMP VIEW timeline AS
+          SELECT sid,project,firstAt AS at,seq FROM days UNION ALL SELECT sid,project,at,seq FROM history;
+        """)?
+    dashboard_ids(db, "SELECT sid,seq FROM timeline ORDER BY at,seq")?
+    dashboard_fixes(db)?
+    dashboard_period(db)?
+    db_exec(db, """
+        DROP VIEW timeline;
+        CREATE TEMP TABLE activity AS
+          SELECT d.*,i.id,i.first=d.seq AS initial,
+            EXISTS(SELECT 1 FROM clipped c WHERE c.sid=d.sid AND c.project IS d.project) AS clipped
+          FROM days d JOIN ids i USING(sid) WHERE d.firstAt>=(SELECT first FROM period);
+        CREATE TEMP VIEW live_issues AS SELECT * FROM problems WHERE at>=(SELECT first FROM period);
+        """)?
+    dashboard_usage(db)?
+    dashboard_coverage(db, true)?
+}
+
+priv fn live_projection_close(db: u64) needs { Sql } fails { Error } {
+    db_exec(db, """
+        DROP TABLE activity;
+        DROP TABLE clipped;
+        DROP TABLE usage;
+        DROP VIEW live_issues;
+        DROP TABLE fixes;
+        DROP VIEW IF EXISTS temp.attempts;
+        DROP TABLE IF EXISTS temp.roots;
+        DROP TABLE hosts;
+        DROP TABLE observations;
+        DROP TABLE cells;
+        """)?
+}
+
+// Resolve the public id against the last committed snapshot. The upper bound
+// excludes events ingested by another process before the next live refresh.
+priv fn live_replay(db: u64, key: str) -> Option<str> needs { Sql } fails { Error } {
+    let id = std.num.parse_u64(key) ?? 0
+    if id == 0 || "$id" != key { return .None }
+    db_exec(db, "BEGIN")?
+    defer { let _ = try db_exec(db, "ROLLBACK") }
+    let .Some(sid) = db_scalar_i64(db, """
+        SELECT i.sid FROM ids i WHERE i.id=? AND EXISTS(
+          SELECT 1 FROM days d WHERE d.sid=i.sid AND d.firstAt>=(SELECT first FROM period))
+        """, [key.clone()])? else { return .None }
+    dashboard_raw(db,
+        "sessions s CROSS JOIN events e INDEXED BY idx_events_session_id ON e.tool=s.tool AND e.session_id=s.session_id",
+        """
+        WHERE s.id=$sid AND e.id<=(SELECT last FROM watermark)
+          AND e.event_type NOT IN ('demo_note','analysis_run') AND (c.project='' OR e.project=c.project)
+        ORDER BY e.ts,e.id
+        """)?
+    // A later rollup may have filled a previously unknown project.
+    db_exec(db, """
+        UPDATE raw SET project=NULL WHERE project IS NOT NULL
+          AND EXISTS(SELECT 1 FROM days WHERE sid=$sid AND project IS NULL)
+          AND NOT EXISTS(SELECT 1 FROM days WHERE sid=$sid AND project=raw.project);
+        """)?
+    dashboard_deduplicate(db)?
+    db_exec(db, "DELETE FROM raw WHERE at<(SELECT first FROM period)")?
+    let stmt = dashboard_tapes(db)?
+    defer Sql.finish(stmt)
+    if !db_next(db, stmt)? { return .None }
+    .Some(db_column(stmt, 1))
+}

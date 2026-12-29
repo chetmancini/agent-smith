@@ -139,3 +139,101 @@ test "summary row values must be JSON and cannot contain multiple rows" {
         assert invalid.is_none()
     }
 }
+
+test "live aggregates replace only changed host sessions and commit together with replay" {
+    provide { Sql, std.sys.Clock.Fixed } {
+        let db = report_test_db()?
+        defer db_close(db)
+        let opts = ReportOptions { live: true, format: "html", days: 2 }
+        live_cache_open(db, opts)?
+        let first = dashboard_refresh(db, opts, Monitor {})?
+        assert first.snapshot.contains("\"clipped\":true")
+        assert !first.snapshot.contains("private-session")
+        assert !first.snapshot.contains("\"replay\"")
+        assert live_replay(db, "01")?.is_none()
+        let original = live_replay(db, "1")? ?? ""
+        assert original.contains("tool_failure")
+        assert !original.contains("command_failure")
+        assert !original.contains("2026-04-11")
+        assert !db_exists(db, "SELECT 1 FROM sqlite_temp_master WHERE name='raw'", [])?
+        db_exec(db, """
+            CREATE TEMP TRIGGER untouched BEFORE DELETE ON days WHEN OLD.tool='codex'
+              BEGIN SELECT raise(ABORT,'unrelated session rebuilt'); END;
+            INSERT INTO events(ts,tool,session_id,project,event_type,metadata) VALUES
+              ('2026-04-12T12:00:00Z','claude','private-session','second','command_failure','{"tool_use_id":"1"}'),
+              ('2026-04-13T00:04:00Z','claude','private-session','first','tool_attempt','{"tool_name":"Edit"}');
+            CREATE TEMP TRIGGER abort_update BEFORE INSERT ON days
+              BEGIN SELECT raise(ABORT,'simulated refresh failure'); END;
+            """)?
+        assert live_replay(db, "1")? == .Some(original.clone())
+        let failed: Option<DashboardReport> = try dashboard_refresh(db, opts, Monitor {})
+        assert failed.is_none()
+        assert live_replay(db, "1")? == .Some(original.clone())
+        db_exec(db, "DROP TRIGGER abort_update")?
+        let second = dashboard_refresh(db, opts, Monitor {})?
+        assert second.snapshot.contains("\"calls\":2")
+        let updated = live_replay(db, "1")? ?? ""
+        assert updated.contains("command_failure")
+        assert !updated.contains("tool_failure")
+        assert updated.contains("Edit")
+        assert db_scalar_i64(db, "SELECT count(*) FROM changed", [])? == .Some(1)
+        assert dashboard_refresh(db, opts, Monitor {})?.snapshot == second.snapshot
+    }
+}
+
+test "live usage follows project changes and expired days leave only session history" {
+    provide { Sql, std.sys.Clock.Fixed } {
+        let db = report_test_db()?
+        defer db_close(db)
+        let opts = ReportOptions { live: true, format: "html", days: 2 }
+        live_cache_open(db, opts)?
+        assert dashboard_refresh(db, opts, Monitor {})?.snapshot.contains("\"input\":1000")
+        db_exec(db, """
+            INSERT INTO events(ts,tool,session_id,project,event_type,metadata) VALUES
+              ('2026-04-13T01:00:00Z','codex','private-session','other','tool_attempt','{}');
+            """)?
+        assert !dashboard_refresh(db, opts, Monitor {})?.snapshot.contains("\"input\":1000")
+        db_exec(db, """
+            INSERT INTO events(ts,tool,session_id,project,event_type,metadata) VALUES
+              ('2026-04-16T00:00:00Z','codex','private-session','second','tool_attempt','{}');
+            """)?
+        let report = dashboard_refresh(db, opts, Monitor {})?
+        assert report.snapshot.contains("\"clipped\":true")
+        assert db_scalar_i64(db, "SELECT count(*) FROM days", [])? == .Some(1)
+        assert !db_exists(db, "SELECT 1 FROM problems", [])?
+        assert live_replay(db, "1")?.is_none()
+        let replay = live_replay(db, "2")? ?? ""
+        assert replay.contains("2026-04-16")
+        assert !replay.contains("2026-04-13")
+    }
+}
+
+test "live replay preserves snapshot projects until a late session start is published" {
+    provide { Sql, std.sys.Clock.Fixed } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        initialize_schema(db)?
+        db_exec(db, aggregate_event_sql())?
+        db_exec(db, """
+            INSERT INTO events(ts,tool,session_id,event_type,metadata)
+              VALUES ('2026-04-11T00:00:00Z','pi','a','tool_attempt','{}');
+            """)?
+        let opts = ReportOptions { live: true, format: "html" }
+        live_cache_open(db, opts)?
+        let _ = dashboard_refresh(db, opts, Monitor {})?
+        let old = live_replay(db, "1")? ?? ""
+        assert old.contains("null")
+        db_exec(db, """
+            INSERT INTO events(ts,tool,session_id,project,event_type,metadata) VALUES
+              ('2026-04-10T00:00:00Z','pi','a','site','session_start','{}'),
+              ('2026-04-09T00:00:00Z','pi','earlier','docs','session_start','{}');
+            """)?
+        assert live_replay(db, "1")? == .Some(old.clone())
+        let _ = dashboard_refresh(db, opts, Monitor {})?
+        assert (live_replay(db, "1")? ?? "").contains("docs")
+        let current = live_replay(db, "2")? ?? ""
+        assert current.contains("site")
+        assert !current.contains("null")
+        assert current.contains("tool_attempt")
+    }
+}
