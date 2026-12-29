@@ -1,62 +1,5 @@
 namespace smith
 
-// Only this projection crosses the loopback socket. Channel numbers are local
-// to the watch process. Session IDs and arbitrary metadata stay on the host.
-@derive(std.Json)
-priv struct MonitorEvent {
-    seq: u64,
-    id: u64,
-    at: i64,
-    agent: str,
-    project: str,
-    kind: str,
-    operation: str,
-}
-
-priv struct Monitor {
-    ids: Map<str, u64> = Map.new(),
-    sequence: u64 = 0,
-    ring: Vec<MonitorEvent> = [],
-}
-
-priv fn monitor_tool(event: Event) -> str {
-    let name = event_field(event, "tool_name") ?? ""
-    if name.len() > 64 { return "" }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 && c != 46 { return "" }
-    }
-    name
-}
-
-priv fn monitor_record(mut m: Monitor, event: Event, move project: str) {
-    let instant = std.time.parse_rfc3339(event.ts) catch { std.Malformed { .. } => return }
-    let key = watch_key(event)
-    let id = m.ids.lookup(key) ?? 0
-    if id == 0 {
-        id = m.ids.len() + 1
-        m.ids.insert(move key, id)
-    }
-    let index = m.sequence % monitor_capacity()
-    m.sequence += 1
-    let hit = MonitorEvent { seq: m.sequence, id, at: instant.ns / 1000000,
-        agent: event.tool.clone(), project: move project, kind: event.event_type.clone(), operation: monitor_tool(event) }
-    if m.ring.len() < monitor_capacity() { m.ring.push(move hit) }
-    else { m.ring[index] = move hit }
-}
-
-priv fn monitor_events(m: Monitor, after: u64) -> str {
-    let out = "["
-    let start = std.num.max(after, m.sequence - m.ring.len())
-    if start >= m.sequence { return "[]" }
-    for i in start..m.sequence {
-        if i != start { out.push(", ") }
-        out.push(std.json.encode(m.ring[i % monitor_capacity()]))
-    }
-    out.push("]")
-    out
-}
-
 // The public session numbers are valid only within one snapshot. Keep the
 // channel mapping and its snapshot together through each refresh.
 priv struct DashboardReport {
@@ -81,13 +24,14 @@ priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]
     if req.head.method != .Get || http.header_str_opt(req, rx, "host") != .Some(server.host.clone()) ||
         (http.header_str_opt(req, rx, "origin") ?? origin.clone()) != origin { return http.Response.status(403) }
     let path = http.path(rx, req.head)
-    if path == server.path {
+    if path == server.path || path == "${server.path}snapshot" {
+        let snapshot = live_snapshot(server.db, server.report) catch { Error { .. } => return http.Response.status(503) }
+        if path != server.path {
+            return http.Response.ok(move snapshot).with_content_type("application/json")
+        }
         server.requested.store(true, .Relaxed)
-        let page = dashboard_page(live_template(),server.report.snapshot)
+        let page = dashboard_page(live_template(),snapshot)
         return http.Response.ok(move page).with_content_type("text/html; charset=utf-8")
-    }
-    if path == "${server.path}snapshot" {
-        return http.Response.ok(server.report.snapshot.clone()).with_content_type("application/json")
     }
     if path == "${server.path}replay" {
         let key = if http.header_str_opt(req, rx, "x-smith-channel") is .Some(channel) {
@@ -143,7 +87,7 @@ priv fn dashboard_refresh(db: u64, opts: ReportOptions, monitor: Monitor) -> Das
     errdefer { let _ = try db_exec(db, "ROLLBACK") }
     live_projection(db, opts)?
     let generated = now_iso()
-    let snapshot = dashboard_snapshot(db, opts, generated)?
+    let snapshot = live_publish(db, dashboard_snapshot(db, opts, generated)?)?
     let report = DashboardReport { generated: move generated, snapshot: move snapshot, revision: monitor.sequence }
     if monitor.ids.len() > 0 {
         let stmt = db_prepare(db, """
@@ -152,7 +96,7 @@ priv fn dashboard_refresh(db: u64, opts: ReportOptions, monitor: Monitor) -> Das
         defer Sql.finish(stmt)
         while db_next(db, stmt)? {
             let key = watch_session_key(db_column(stmt, 1), db_column(stmt, 2))
-            if monitor.ids.lookup(key) is .Some(channel) { report.channels.insert("$channel", db_column(stmt, 0)) }
+            if monitor.ids.lookup(key) is .Some(channel) { report.channels.insert("${channel.id}", db_column(stmt, 0)) }
         }
     }
     live_projection_close(db)?
@@ -180,8 +124,16 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
     let host = "127.0.0.1:$port"
     let path = "/${address.token}/"
     let url = "http://$host$path"
+    ensure_layout(dir)?
     let log = std.path.join(dir, "events.jsonl")
-    let watch = WatchOptions { tool: opts.tool.clone(), project: opts.project.clone(), tail: monitor_capacity(), mode: .Monitor }
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    // Set the temporary store before creating any connection-local objects.
+    db_exec(db, "PRAGMA temp_store=FILE")?
+    live_cache_open(db, opts)?
+    let watch = WatchOptions {
+        tool: opts.tool.clone(), project: opts.project.clone(), tail: monitor_capacity(), mode: .Monitor(db),
+    }
     let state = WatchState {}
     let held: Option<std.os.Fd> = .None
     defer watch_close(move held)
@@ -192,9 +144,6 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
     }
     watch_poll(mut state, mut held, log, watch, true)?
     let _ = rollup(dir, false)?
-    let db = db_open(std.path.join(dir, "rollup.db"))?
-    defer db_close(db)
-    live_cache_open(db, opts)?
     let report = dashboard_refresh(db, opts, state.monitor)?
     let server = DashboardServer {
         db, report: move report, state: move state,

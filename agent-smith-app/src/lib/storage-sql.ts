@@ -1,4 +1,11 @@
 // Shared with the native CLI at build time. Keep positional binds in sync with both writers.
+// Keep the indexed expressions and view identical so SQLite can read the
+// projection from index pages without fetching or parsing each JSON document.
+const operation = `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.tool_name')='text'
+  THEN nullif(substr(trim(json_extract(metadata,'$.tool_name')),1,80),'') END`;
+const callId = `CASE WHEN event_type IN ('command_failure','tool_failure') AND json_valid(metadata)
+  THEN json_extract(metadata,'$.tool_use_id') END`;
+
 export const storageSql = {
   schema_events: `
     CREATE TABLE IF NOT EXISTS events (
@@ -35,6 +42,19 @@ export const storageSql = {
       checkpoint TEXT,
       last_ingested_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+  `,
+  // The prefix supports both session lookups and daily rollup's first-event
+  // check. Keep the old session index name for clients using INDEXED BY.
+  compact_events: `
+    DROP INDEX IF EXISTS idx_events_bucket;
+    DROP INDEX IF EXISTS idx_events_session_id;
+    CREATE INDEX idx_events_session_id ON events(
+      session_id,tool,substr(ts, 1, 10),event_type,id,ts,project,${operation},${callId}
+    );
+    CREATE VIEW IF NOT EXISTS event_fields AS SELECT id,ts,tool,session_id,project,event_type,
+      ${operation} AS operation,${callId} AS call_id
+      FROM events INDEXED BY idx_events_session_id;
+    PRAGMA user_version=2;
   `,
   schema_sessions: `
     CREATE TABLE IF NOT EXISTS sessions (
@@ -88,7 +108,6 @@ export const storageSql = {
     CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
     CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
     CREATE INDEX IF NOT EXISTS idx_events_project ON events(project);
-    CREATE INDEX IF NOT EXISTS idx_events_bucket ON events(substr(ts, 1, 10), tool, event_type, session_id);
   `,
   inherit_projects: `
     UPDATE events SET project = (SELECT project FROM sessions WHERE

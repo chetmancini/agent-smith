@@ -73,6 +73,9 @@ pub fn initialize_schema(db: u64) needs { Sql } fails { Error } {
         db_exec(db, "PRAGMA user_version=1")?
     }
     if old || migrate { db_exec(db, inherit_projects_sql())? }
+    if db_exists(db, "SELECT 1 FROM pragma_user_version WHERE user_version < 2", [])? {
+        db_exec(db, compact_events_sql())?
+    }
 }
 
 test "initialize database twice" {

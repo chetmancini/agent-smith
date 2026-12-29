@@ -6,6 +6,8 @@ priv fn live_cache_open(db: u64, opts: ReportOptions) needs { Sql } fails { Erro
     db_exec(db, "PRAGMA cache_size=-1024; PRAGMA temp.cache_size=-1024")?
     dashboard_scope(db, opts)?
     db_exec(db, """
+        CREATE TEMP TABLE monitor_projects(key TEXT PRIMARY KEY,project TEXT) WITHOUT ROWID;
+        CREATE TEMP TABLE published(chunk TEXT NOT NULL);
         CREATE TEMP TABLE watermark(last INTEGER);
         INSERT INTO watermark VALUES (0);
         CREATE TEMP TABLE changed(sid INTEGER PRIMARY KEY);
@@ -26,7 +28,7 @@ priv fn live_cache_update(db: u64, opts: ReportOptions) needs { Sql } fails { Er
     let last = db_scalar_i64(db, "SELECT last FROM watermark", [])? ?? 0
     let high = db_scalar_i64(db, "SELECT coalesce(max(id),0) FROM events", [])? ?? 0
     if last == high { return }
-    let source = "events e JOIN sessions s USING(tool,session_id)"
+    let source = "event_fields e JOIN sessions s USING(tool,session_id)"
     if last > 0 && high > last {
         db_exec(db, """
             DELETE FROM changed;
@@ -38,7 +40,7 @@ priv fn live_cache_update(db: u64, opts: ReportOptions) needs { Sql } fails { Er
             DELETE FROM days WHERE sid IN changed;
             DELETE FROM problems WHERE sid IN changed;
             """)?
-        source = "changed d CROSS JOIN sessions s ON s.id=d.sid CROSS JOIN events e INDEXED BY idx_events_session_id ON e.session_id=s.session_id AND e.tool=s.tool"
+        source = "changed d CROSS JOIN sessions s ON s.id=d.sid CROSS JOIN event_fields e ON e.session_id=s.session_id AND e.tool=s.tool"
     } else {
         db_exec(db, "DELETE FROM usage_scope; DELETE FROM history; DELETE FROM days; DELETE FROM problems")?
     }
@@ -137,7 +139,7 @@ priv fn live_replay(db: u64, key: str) -> Option<str> needs { Sql } fails { Erro
           SELECT 1 FROM days d WHERE d.sid=i.sid AND d.firstAt>=(SELECT first FROM period))
         """, [key.clone()])? else { return .None }
     dashboard_raw(db,
-        "sessions s CROSS JOIN events e INDEXED BY idx_events_session_id ON e.tool=s.tool AND e.session_id=s.session_id",
+        "sessions s CROSS JOIN event_fields e ON e.tool=s.tool AND e.session_id=s.session_id",
         """
         WHERE s.id=$sid AND e.id<=(SELECT last FROM watermark)
           AND e.event_type NOT IN ('demo_note','analysis_run') AND (c.project='' OR e.project=c.project)
@@ -155,4 +157,34 @@ priv fn live_replay(db: u64, key: str) -> Option<str> needs { Sql } fails { Erro
     defer Sql.finish(stmt)
     if !db_next(db, stmt)? { return .None }
     .Some(db_column(stmt, 1))
+}
+
+// Keep at most one small snapshot on the Blood heap. Larger responses share
+// the temporary page budget and are materialized only while serving a request.
+priv fn live_snapshot_budget() -> u64 { 4 * 1024 * 1024 }
+
+priv fn live_publish(db: u64, move snapshot: str) -> str needs { Sql } fails { Error } {
+    db_exec(db, "DELETE FROM published")?
+    if snapshot.len() <= live_snapshot_budget() { return move snapshot }
+    // Cap the transient copies SQLite makes while binding and packing a row.
+    let stmt = db_prepare(db, "INSERT INTO published VALUES (?)")?
+    defer Sql.finish(stmt)
+    let start: u64 = 0
+    while start < snapshot.len() {
+        let end = snapshot.floor_char_boundary(std.num.min(start + 65536, snapshot.len()))
+        db_bind(db, stmt, 1, snapshot[start..end].clone())?
+        db_run(db, stmt)?
+        start = end
+    }
+    ""
+}
+
+priv fn live_snapshot(db: u64, report: DashboardReport) -> str needs { Sql } fails { Error } {
+    if !report.snapshot.is_empty() { return report.snapshot.clone() }
+    let stmt = db_prepare(db, "SELECT chunk FROM published ORDER BY rowid")?
+    defer Sql.finish(stmt)
+    let result = ""
+    while db_next(db, stmt)? { result.push(db_column(stmt, 0)) }
+    if result.is_empty() { fail Error { message: "missing published dashboard snapshot" } }
+    result
 }

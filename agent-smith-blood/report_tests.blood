@@ -237,3 +237,22 @@ test "live replay preserves snapshot projects until a late session start is publ
         assert current.contains("tool_attempt")
     }
 }
+
+test "large published snapshots spill at UTF-8 boundaries and roll back with the refresh" {
+    provide { Sql } {
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        live_cache_open(db, ReportOptions { live: true })?
+        let large = std.text.repeat("界", live_snapshot_budget() / 3 + 1)
+        let report = DashboardReport { snapshot: live_publish(db, large.clone())? }
+        assert report.snapshot.is_empty()
+        assert !db_exists(db, "SELECT 1 FROM published WHERE length(cast(chunk AS blob))>65536", [])?
+        assert live_snapshot(db, report)? == large
+        db_exec(db, "BEGIN")?
+        let exact = std.text.repeat("a", live_snapshot_budget())
+        assert live_publish(db, move exact)?.len() == live_snapshot_budget()
+        assert !db_exists(db, "SELECT 1 FROM published", [])?
+        db_exec(db, "ROLLBACK")?
+        assert live_snapshot(db, report)? == large
+    }
+}

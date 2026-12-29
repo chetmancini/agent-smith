@@ -1,0 +1,144 @@
+namespace smith
+
+// The monitor retains only the public fields and a private routing key.
+// Never encode the routing key as part of the browser feed.
+@derive(std.Json)
+priv struct MonitorEvent {
+    seq: u64 = 0,
+    id: u64 = 0,
+    at: i64,
+    agent: str,
+    project: str,
+    kind: str,
+    operation: str,
+}
+
+priv struct MonitorEntry {
+    key: str,
+    hit: MonitorEvent,
+}
+
+@derive(Copy)
+priv struct Channel {
+    id: u64,
+    last: u64,
+}
+
+priv struct Monitor {
+    ids: Map<str, Channel> = Map.new(),
+    next_id: u64 = 0,
+    sequence: u64 = 0,
+    ring: Vec<MonitorEntry> = [],
+}
+
+priv fn monitor_tool(event: Event) -> str {
+    let name = event_field(event, "tool_name") ?? ""
+    if name.len() > 64 { return "" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 && c != 46 { return "" }
+    }
+    name
+}
+
+priv fn monitor_entry(event: Event, move project: str) -> Option<MonitorEntry> {
+    let instant = std.time.parse_rfc3339(event.ts) catch { std.Malformed { .. } => return .None }
+    let hit = MonitorEvent { at: instant.ns / 1000000, agent: event.tool.clone(),
+        project: move project, kind: event.event_type.clone(), operation: monitor_tool(event) }
+    .Some(MonitorEntry { key: watch_key(event), hit: move hit })
+}
+
+priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
+    let index = m.sequence % monitor_capacity()
+    m.sequence += 1
+    let id = if m.ids.lookup(entry.key) is .Some(channel) { channel.id } else {
+        m.next_id += 1
+        m.next_id
+    }
+    entry.hit.id = id
+    entry.hit.seq = m.sequence
+    m.ids.insert(entry.key.clone(), Channel { id, last: m.sequence })
+    if m.ring.len() < monitor_capacity() { m.ring.push(move entry); return }
+    // Evict a channel only as its last event leaves the ring. Never recycle
+    // channel numbers, even if the same session later returns.
+    let old = m.ring[index]
+    if m.ids.lookup(old.key) is .Some(channel) {
+        if channel.last == old.hit.seq { let _ = m.ids.remove(old.key) }
+    }
+    m.ring[index] = move entry
+}
+
+priv fn monitor_events(m: Monitor, after: u64) -> str {
+    let out = "["
+    let start = std.num.max(after, m.sequence - m.ring.len())
+    if start >= m.sequence { return "[]" }
+    for i in start..m.sequence {
+        if i != start { out.push(", ") }
+        out.push(std.json.encode(m.ring[i % monitor_capacity()].hit))
+    }
+    out.push("]")
+    out
+}
+
+priv fn monitor_lookup(db: u64, stmt: u64, key: str) -> str needs { Sql } fails { Error } {
+    db_bind(db, stmt, 1, key)?
+    let project = if db_next(db, stmt)? { db_column(stmt, 0) } else { "" }
+    if Sql.reset(stmt) != 0 { fail db_error(db) }
+    project
+}
+
+// A session may return long after its channel expired. Store its first
+// project in file-backed temporary SQLite pages, outside the channel cache.
+priv fn monitor_read(db: u64, mut m: Monitor, fd: std.os.Fd, size: u64, start: u64, opts: WatchOptions, seed: bool) -> u64
+    needs { Sql, std.sys.Fs } fails { std.sys.IoError, Error } {
+    db_exec(db, "BEGIN")?
+    errdefer { let _ = try db_exec(db, "ROLLBACK") }
+    let save = db_prepare(db, "INSERT OR IGNORE INTO monitor_projects VALUES (?,?)")?
+    defer Sql.finish(save)
+    let lookup = db_prepare(db, "SELECT project FROM monitor_projects WHERE key=?")?
+    defer Sql.finish(lookup)
+    let learn_in_tail = seed && opts.project.is_empty()
+    let previous = ""
+    if !learn_in_tail {
+        let _ = watch_events(fd, size, start, opts.tool) { move event =>
+            monitor_learn(db, save, mut previous, event)?
+        }?
+    }
+    let tail: Vec<MonitorEntry> = []
+    let oldest: u64 = 0
+    let cursor = watch_events(fd, size, start, opts.tool) { move event =>
+        if learn_in_tail { monitor_learn(db, save, mut previous, event)? }
+        if !opts.since.is_empty() && std.text.cmp(event.ts, opts.since) == .Less { return }
+        let .Some(entry) = monitor_entry(event, event_project(event)) else { return }
+        if !learn_in_tail && entry.hit.project.is_empty() {
+            entry.hit.project = monitor_lookup(db, lookup, entry.key)?
+        }
+        if !opts.project.is_empty() && entry.hit.project != opts.project { return }
+        if !seed { monitor_record(mut m, move entry) }
+        else if tail.len() < opts.tail { tail.push(move entry) }
+        else if opts.tail > 0 {
+            tail[oldest] = move entry
+            oldest = (oldest + 1) % opts.tail
+        }
+    }?
+    for i in 0..tail.len() {
+        let entry = tail[(oldest + i) % tail.len()].clone()
+        if learn_in_tail && entry.hit.project.is_empty() {
+            entry.hit.project = monitor_lookup(db, lookup, entry.key)?
+        }
+        monitor_record(mut m, move entry)
+    }
+    db_exec(db, "COMMIT")?
+    cursor
+}
+
+priv fn monitor_learn(db: u64, save: u64, mut previous: str, event: Event) needs { Sql } fails { Error } {
+    let project = event_project(event)
+    if project.is_empty() { return }
+    let key = watch_key(event)
+    if previous == key { return }
+    db_bind(db, save, 1, key)?
+    db_bind(db, save, 2, project)?
+    db_run(db, save)?
+    previous = move key
+}

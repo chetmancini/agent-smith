@@ -214,7 +214,14 @@ function checkIncrementalAggregates() {
 function checkRollback() {
   for (const system of systems) {
     database(system, (db) =>
-      db.exec(`CREATE TRIGGER reject_end BEFORE INSERT ON sessions WHEN NEW.ended_at IS NOT NULL
+      // Upgrade the previous layout in the same transaction as the failing batch.
+      db.exec(`
+      DROP VIEW event_fields;
+      DROP INDEX idx_events_session_id;
+      CREATE INDEX idx_events_session_id ON events(session_id);
+      CREATE INDEX idx_events_bucket ON events(substr(ts,1,10),tool,event_type,session_id);
+      PRAGMA user_version=1;
+      CREATE TRIGGER reject_end BEFORE INSERT ON sessions WHEN NEW.ended_at IS NOT NULL
       BEGIN SELECT RAISE(ABORT, 'test insert failure'); END;`),
     );
     for (const type of ["tool_attempt", "session_end"]) {
@@ -230,13 +237,26 @@ function checkRollback() {
       assert.equal(db.query("SELECT 1 FROM events WHERE session_id='retry'").get(), null);
       assert.equal(db.query("SELECT 1 FROM sessions WHERE session_id='retry'").get(), null);
       assert.equal(db.query("SELECT 1 FROM daily_rollup WHERE date='2026-01-01'").get(), null);
+      assert.deepEqual(db.query("PRAGMA user_version").values(), [[1]]);
+      assert.equal(db.query("SELECT 1 FROM sqlite_master WHERE name='event_fields'").get(), null);
       db.exec("DROP TRIGGER reject_end");
     });
   }
   compareRows();
   assert.equal(compare("rollup", "--json").ingestedEvents, 2);
   compareRows();
-  for (const system of systems) writeFileSync(log(system), "bad\n");
+  for (const system of systems) {
+    database(system, (db) => {
+      assert.deepEqual(db.query("PRAGMA user_version").values(), [[2]]);
+      assert.deepEqual(
+        db.query("SELECT count(*) FROM event_fields").values(),
+        db.query("SELECT count(*) FROM events").values(),
+      );
+      assert.equal(db.query("SELECT 1 FROM sqlite_master WHERE name='idx_events_bucket'").get(), null);
+      assert.deepEqual(db.query("PRAGMA integrity_check").values(), [["ok"]]);
+    });
+    writeFileSync(log(system), "bad\n");
+  }
   assert.deepEqual(compare("rollup", "--json"), { ingestedEvents: 0, skippedLines: 1, nextOffset: 4 });
   console.log("✓ failed insert rolled back, retry inserted exactly once, truncation reset the cursor");
 }

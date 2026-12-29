@@ -54,6 +54,10 @@ Use `agent-smith open --live` for a temporary URL with optional tool, project an
 
 Each live server keeps temporary SQLite summaries by session, project and day. A refresh recalculates sessions with new events, including late project assignments and out-of-order failures. Opening a replay reads only the selected session up to the published snapshot. Restarting the server rebuilds the summaries from `rollup.db`.
 
+The native [monitor](dashboard_monitor.blood) keeps the last 2,048 display events. A channel expires with its last event. If that session returns, it gets a fresh channel number and can still inherit its original project. Project names and historical summaries use temporary SQLite tables on disk.
+
+The server targets 1 MiB each for the main and temporary SQLite page caches. It keeps one snapshot up to 4 MiB in memory and stores larger snapshots in 64 KiB chunks in the temporary database. These budgets cover retained caches. Building a report, serving a response or replaying a large session can use additional memory.
+
 Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot includes its own replay data and remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
 
 ## Select a checkout runtime
@@ -94,6 +98,8 @@ The host must be using this checkout's adapters. Pi uses its extension to invoke
 The CLI uses a small [C bridge](sqlite.c) to the system SQLite and POSIX APIs. Bun generates the shared offline browser UI and fonts [at build time](build-assets.ts). The executable runs without Bun, including HTML output and the demo. A checkout build uses the source integrations by default for `doctor` and `install-<tool>`. Use `doctor --repo-root PATH` to inspect a specific source tree or bundle.
 
 A poll reads a fixed snapshot in 64 KiB blocks, keeping at most a block and the current record for framing. Only a newline advances the committed cursor. Shorter files restart at zero. Both writers use a connection-local SQLite trigger to maintain session and daily totals on event insertion. These updates commit with the cursor. The trigger never persists in the database. `rollup --drain` also claims complete logs and processes transcript costs. If a claim fails, the next run picks it up. A marker protects committed claims until cleanup. Both runtimes check file identity and hash up to 128 bytes at each end of the committed range. An unchanged legacy cursor is trusted once on upgrade. Use the same spelling of `METRICS_DIR` across invocations, since path aliases have separate rollup cursors. In-place rewrites matching both sampled regions and intermediate rotations between polls can still go undetected.
+
+The first rollup upgrades older databases to schema version 2 in the same transaction as ingestion. The [shared schema](../agent-smith-app/src/lib/storage-sql.ts) combines the session and daily bucket indexes. Its `event_fields` view exposes the event identifiers, timestamp, project, kind, operation and failure call ID from the index. Dashboard details can still fetch the original JSON from `events`. The upgrade reads existing rows once and can increase database size. It preserves raw metadata, event IDs and log offsets.
 
 ## Validation and limits
 

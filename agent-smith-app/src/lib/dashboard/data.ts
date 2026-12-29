@@ -56,11 +56,10 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
   const rows = db
     .query(`
     SELECT s.id, ${projection.format === "live" ? "s.session_id" : "''"} AS session_id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
-      CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_name') END AS operation,
-      CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.tool_use_id') END AS invocation,
-      CASE WHEN ? AND json_valid(e.metadata) THEN COALESCE(json_extract(e.metadata,'$.error'),
-        json_extract(e.metadata,'$.stderr_snippet'),e.snippet) END AS detail
-    FROM events e JOIN sessions s ON s.tool=e.tool AND s.session_id=e.session_id
+      e.operation, e.call_id AS invocation,
+      CASE WHEN ? THEN (SELECT COALESCE(json_extract(metadata,'$.error'),
+        json_extract(metadata,'$.stderr_snippet'),snippet) FROM events WHERE id=e.id AND json_valid(metadata)) END AS detail
+    FROM event_fields e JOIN sessions s ON s.tool=e.tool AND s.session_id=e.session_id
     ${where} ORDER BY e.ts, e.id
   `)
     .iterate(Number(details), ...params) as Iterable<EventRow>;
@@ -151,7 +150,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
            COALESCE(s.estimated_cost_usd,0) AS cost
     FROM sessions s
     WHERE (s.assistant_turns > 0 OR s.input_tokens > 0 OR s.output_tokens > 0 OR s.estimated_cost_usd > 0)
-      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.tool=s.tool AND e.session_id=s.session_id
+      AND NOT EXISTS (SELECT 1 FROM event_fields e WHERE e.tool=s.tool AND e.session_id=s.session_id
                       AND e.project IS NOT s.project)
   `)
     .iterate() as Iterable<{ id: number } & NonNullable<Activity["usage"]>>;

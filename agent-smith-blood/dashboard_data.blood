@@ -15,19 +15,12 @@ priv fn dashboard_selection(opts: ReportOptions) -> str {
     "WHERE e.event_type NOT IN ('demo_note','analysis_run') $tool $project ORDER BY e.ts,e.id"
 }
 
-priv fn dashboard_call_id() -> str {
-    """
-        CASE WHEN e.event_type IN ('command_failure','tool_failure') AND json_valid(e.metadata)
-          THEN json_extract(e.metadata,'$.tool_use_id') END
-        """
-}
-
 priv fn dashboard_raw(db: u64, source: str, selection: str) needs { Sql } fails { Error } {
     db_exec(db, """
         CREATE TEMP TABLE raw(seq INTEGER PRIMARY KEY,eid INTEGER,sid INTEGER,project TEXT,call_id,
           tool TEXT,at TEXT,kind TEXT,signal,issue,operation,detail);
         INSERT INTO raw(eid,sid,project,call_id,tool,at,kind,signal,issue,operation,detail)
-          SELECT e.id,s.id,e.project,${dashboard_call_id()},${dashboard_event_fields()}
+          SELECT e.id,s.id,e.project,e.call_id,${dashboard_event_fields()}
           FROM $source
           LEFT JOIN metrics m ON m.key=e.event_type, scope c $selection;
         CREATE TEMP VIEW timeline AS SELECT seq,sid,project,at,call_id FROM raw;
@@ -37,9 +30,9 @@ priv fn dashboard_raw(db: u64, source: str, selection: str) needs { Sql } fails 
 priv fn dashboard_timeline(db: u64, source: str, selection: str) needs { Sql } fails { Error } {
     // Preserve all session numbers and call identities, deferring details until we know the cutoff.
     db_exec(db, """
-        CREATE TEMP TABLE timeline(seq INTEGER PRIMARY KEY, eid INTEGER, sid INTEGER, project TEXT, at TEXT, call_id);
-        INSERT INTO timeline(eid,sid,project,at,call_id)
-          SELECT e.id,s.id,e.project,e.ts,${dashboard_call_id()}
+        CREATE TEMP TABLE timeline(seq INTEGER PRIMARY KEY, eid INTEGER, sid INTEGER, project TEXT, at TEXT, call_id, tool, event_type, operation);
+        INSERT INTO timeline(eid,sid,project,at,call_id,tool,event_type,operation)
+          SELECT e.id,s.id,e.project,e.ts,e.call_id,e.tool,e.event_type,e.operation
           FROM $source $selection;
         """)?
 }
@@ -49,9 +42,9 @@ priv fn dashboard_events(db: u64, opts: ReportOptions) needs { Sql } fails { Err
     dashboard_scope(db, opts)?
     let selection = dashboard_selection(opts)
     if opts.days > 0 {
-        dashboard_timeline(db, "events e JOIN sessions s USING(tool,session_id)", selection)?
+        dashboard_timeline(db, "event_fields e JOIN sessions s USING(tool,session_id)", selection)?
     } else {
-        dashboard_raw(db, "events e JOIN sessions s USING(tool,session_id)", selection)?
+        dashboard_raw(db, "event_fields e JOIN sessions s USING(tool,session_id)", selection)?
     }
     dashboard_ids(db, "SELECT sid,seq FROM timeline ORDER BY seq")?
 }
@@ -103,11 +96,10 @@ priv fn dashboard_fixes(db: u64) needs { Sql } fails { Error } {
 
 priv fn dashboard_event_fields() -> str {
     """
-        e.tool,e.ts AS at,e.event_type AS kind,m.signal,m.issue,
-        CASE WHEN json_valid(e.metadata) AND json_type(e.metadata,'$.tool_name')='text'
-          THEN nullif(substr(trim(json_extract(e.metadata,'$.tool_name')),1,80),'') END AS operation,
-        CASE WHEN c.details AND m.issue IS NOT NULL AND json_valid(e.metadata)
-          THEN coalesce(json_extract(e.metadata,'$.error'),json_extract(e.metadata,'$.stderr_snippet'),e.snippet) END AS detail
+        e.tool,e.ts AS at,e.event_type AS kind,m.signal,m.issue,e.operation,
+        CASE WHEN c.details AND m.issue IS NOT NULL THEN (
+          SELECT coalesce(json_extract(metadata,'$.error'),json_extract(metadata,'$.stderr_snippet'),snippet)
+          FROM events WHERE id=e.id AND json_valid(metadata)) END AS detail
         """
 }
 
@@ -165,9 +157,10 @@ priv fn dashboard_labels(db: u64) needs { Sql } fails { Error } {
 priv fn dashboard_window_rows(db: u64, cutoff: str) needs { Sql } fails { Error } {
     db_exec(db, """
         CREATE TEMP TABLE raw AS
-          SELECT t.seq,t.eid,t.sid,t.project,${dashboard_event_fields()}
-          FROM timeline t JOIN events e ON e.id=t.eid LEFT JOIN metrics m ON m.key=e.event_type, scope c
-          WHERE t.at>=($cutoff);
+          SELECT e.seq,e.id AS eid,e.sid,e.project,${dashboard_event_fields()}
+          FROM (SELECT seq,eid AS id,sid,project,at AS ts,tool,event_type,operation FROM timeline) e
+          LEFT JOIN metrics m ON m.key=e.event_type, scope c
+          WHERE e.ts>=($cutoff);
         """)?
 }
 
@@ -199,7 +192,7 @@ priv fn dashboard_usage(db: u64) needs { Sql } fails { Error } {
     db_exec(db, """
         INSERT INTO usage_scope
           SELECT s.id,NOT EXISTS (
-            SELECT 1 FROM events e WHERE e.tool=s.tool AND e.session_id=s.session_id AND e.project IS NOT s.project)
+            SELECT 1 FROM event_fields e WHERE e.tool=s.tool AND e.session_id=s.session_id AND e.project IS NOT s.project)
           FROM sessions s JOIN activity a ON a.sid=s.id WHERE a.initial
             AND (assistant_turns>0 OR input_tokens>0 OR output_tokens>0 OR estimated_cost_usd>0)
             AND NOT EXISTS (SELECT 1 FROM usage_scope u WHERE u.sid=s.id);

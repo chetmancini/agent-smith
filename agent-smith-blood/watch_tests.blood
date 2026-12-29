@@ -1,7 +1,7 @@
 namespace smith
 
 test "watch scopes state by host and keeps inherited metadata out of JSONL" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Sql, std.sys.MemFs, std.sys.Stdio.Capture } {
         let start = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/tmp/red"}}"#
         let end = r#"{"ts":"2026-01-01T00:00:01.000Z","tool":"pi","session_id":"s","event_type":"session_end","metadata":{}}"#
         let opts = watch_options(["watch", "--json", "--project", "red"], false)?
@@ -21,7 +21,7 @@ test "watch scopes state by host and keeps inherited metadata out of JSONL" {
 }
 
 test "watch wraps the filtered tail in order and discovers projects before selecting" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Sql, std.sys.MemFs, std.sys.Stdio.Capture } {
         let a = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"tool_attempt","metadata":{}}"#
         let b = a.replace("tool_attempt","tool_failure")
         let c = a.replace("tool_attempt","permission_denied")
@@ -42,7 +42,7 @@ test "watch wraps the filtered tail in order and discovers projects before selec
 }
 
 test "JSON tail counts valid tool matches across blocks and resumes at the last LF" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Sql, std.sys.MemFs, std.sys.Stdio.Capture } {
         let a = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{}}"#
         let b = a.replace("session_start","tool_attempt")
         let other = a.replace("pi","codex")
@@ -67,21 +67,30 @@ test "JSON tail counts valid tool matches across blocks and resumes at the last 
 }
 
 test "watch labels the bounded monitor tail from earlier and late starts outside its date window" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Sql, std.sys.MemFs, std.sys.Stdio.Capture } {
         let start = r#"{"ts":"2026-01-01T00:00:00Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
         let hit = r#"{"ts":"2026-01-02T00:00:00Z","tool":"pi","session_id":"s","event_type":"tool_attempt","metadata":{}}"#
         let late = start.replace("pi", "codex").replace("red", "blue")
         let other = hit.replace("pi", "codex")
-        let opts = WatchOptions { mode: .Monitor, tail: 2, since: "2026-01-02" }
+        let db = db_open(":memory:")?
+        defer db_close(db)
+        live_cache_open(db, ReportOptions { live: true })?
+        let opts = WatchOptions { mode: .Monitor(db), tail: 2, since: "2026-01-02" }
         let state = WatchState {}
         let held: Option<std.os.Fd> = .None
         defer watch_close(move held)
         std.sys.write_text("log", "$start\n$hit\n$hit\n$other\n$late\n")?
         watch_poll(mut state, mut held, "log", opts, true)?
         assert state.monitor.ring.len() == 2
-        assert state.monitor.ring[0].project == "red"
-        assert state.monitor.ring[1].project == "blue"
-        assert state.monitor.ring[1].kind == "tool_attempt"
+        assert state.monitor.ring[0].hit.project == "red"
+        assert state.monitor.ring[1].hit.project == "blue"
+        assert state.monitor.ring[1].hit.kind == "tool_attempt"
+        assert state.projects.len() == 0
+        let writer = std.sys.Fs.open("log", .Append)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.write_all(writer, "$hit\n")?
+        watch_poll(mut state, mut held, "log", opts, false)?
+        assert state.monitor.ring[2].hit.project == "red"
     }
 }
 
@@ -128,7 +137,7 @@ test "terminal keeps every section after resize and expires old rate buckets" {
 }
 
 test "watch reads pending records before switching to a larger replacement" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Sql, std.sys.MemFs, std.sys.Stdio.Capture } {
         let a = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
         let b = r#"{"ts":"2026-01-01T00:00:01.000Z","tool":"pi","session_id":"s","event_type":"tool_failure","metadata":{}}"#
         let c = b.replace("tool_failure", "session_stop")
@@ -151,7 +160,7 @@ test "watch reads pending records before switching to a larger replacement" {
 }
 
 test "raw JSON follows from the last newline without indexing old projects" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { Sql, std.sys.MemFs, std.sys.Stdio.Capture } {
         let row = r#"{"ts":"2026-01-01T00:00:00.000Z","tool":"pi","session_id":"s","event_type":"session_start","metadata":{"cwd":"/work/red"}}"#
         let opts = watch_options(["watch", "--json"], true)?
         assert opts.mode == .Json
@@ -185,9 +194,9 @@ test "monitor bounds replay, drops command metadata and only returns new events"
     let m = Monitor {}
     let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "codex", session_id: "hidden-key",
         event_type: "tool_attempt", metadata: std.json.Value.parse(r#"{"tool_name":"Edit","command":"private"}"#)? }
-    for _ in 0..2050 { monitor_record(mut m, event, "project") }
+    for _ in 0..2050 { monitor_record(mut m, monitor_entry(event, "project") ?? fail Error { message: "bad event" }) }
     assert m.ring.len() == 2048
-    assert m.ring[0].seq == 2049
+    assert m.ring[0].hit.seq == 2049
     assert monitor_events(m, 2050) == "[]"
     let latest = monitor_events(m, 2049)
     assert latest.contains("Edit")
@@ -195,6 +204,30 @@ test "monitor bounds replay, drops command metadata and only returns new events"
     assert !latest.contains("hidden-key")
     assert !latest.contains("2049")
     event.tool = "claude"
-    monitor_record(mut m, event, "project")
-    assert m.ring[2].id == 2
+    monitor_record(mut m, monitor_entry(event, "project") ?? fail Error { message: "bad event" })
+    assert m.ring[2].hit.id == 2
+}
+
+test "channel eviction keeps active identities and never reuses expired ids" {
+    let m = Monitor {}
+    let event = Event { ts: "2026-01-01T00:00:00Z", tool: "pi", session_id: "active",
+        event_type: "session_start", metadata: std.json.Value.parse("{}")? }
+    let active = monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" }
+    monitor_record(mut m, active.clone())
+    for i in 1..monitor_capacity() {
+        event.session_id = "s-$i"
+        monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    }
+    assert m.ids.len() == monitor_capacity()
+    monitor_record(mut m, active.clone())
+    assert m.ring[0].hit.id == 1
+    for i in 0..monitor_capacity() {
+        event.session_id = "next-$i"
+        monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    }
+    assert m.ids.len() == monitor_capacity()
+    assert !m.ids.contains(active.key)
+    monitor_record(mut m, move active)
+    assert m.ring[1].hit.id > 2 * monitor_capacity()
+    assert m.ids.len() == monitor_capacity()
 }

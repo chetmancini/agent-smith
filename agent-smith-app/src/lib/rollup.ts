@@ -89,6 +89,7 @@ function initializeSchema(db: Database): void {
     db.exec("PRAGMA user_version = 1");
   }
   if (migrate || version.user_version < 1) db.exec(storageSql.inherit_projects);
+  if (version.user_version < 2) db.exec(storageSql.compact_events);
 }
 
 function storedCursor(db: Database, eventsFile: string): LogCursor {

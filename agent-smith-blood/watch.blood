@@ -1,7 +1,7 @@
 namespace smith
 
 @derive(Copy, Eq)
-priv enum WatchMode { Json, Events, Sessions, Tui, Monitor }
+priv enum WatchMode { Json, Events, Sessions, Tui, Monitor(u64) }
 
 priv struct WatchOptions {
     tool: str = "",
@@ -213,7 +213,6 @@ priv fn watch_show(mut state: WatchState, event: Event, mode: WatchMode)
         return
     }
     let project = watch_project(state, event)
-    if mode == .Monitor { monitor_record(mut state.monitor, event, move project); return }
     if project.is_empty() { project = "-" }
     let line = if mode == .Events { watch_event_line(event, project) }
         else { watch_update(mut state, event, project) }
@@ -230,7 +229,7 @@ priv fn watch_close(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
 // Retain one open descriptor between polls. Rollup can rename and unlink the
 // log before the next poll, including records appended since our last read.
 priv fn watch_poll(mut state: WatchState, mut held: Option<std.os.Fd>, file: str, opts: WatchOptions, seed: bool)
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { Sql, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
     let next = std.sys.Fs.open(file, .Read) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             if held is .Some(old) {
@@ -321,11 +320,17 @@ priv fn watch_json_range(fd: std.os.Fd, size: u64, opts: WatchOptions) -> Option
 }
 
 priv fn watch_read(mut state: WatchState, fd: std.os.Fd, file: str, opts: WatchOptions, seed: bool)
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { Sql, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
     let size = std.sys.Fs.size(fd)?
     let start = state.offset
     if size < start || log_checkpoint(fd, start)? != state.anchor { start = 0 }
     if !seed && start == size { state.offset = size; return }
+    if opts.mode is .Monitor(db) {
+        let cursor = monitor_read(db, mut state.monitor, fd, size, start, opts, seed)?
+        state.offset = cursor
+        state.anchor = log_checkpoint(fd, cursor)?
+        return
+    }
     let seed_only = seed && opts.tail == 0 && opts.mode != .Tui
     let limit = if seed { opts.tail } else { 0 }
     let needs_projects = opts.mode != .Json || !opts.project.is_empty()
@@ -486,7 +491,7 @@ priv fn watch_frame(state: WatchState, cols: u64, rows: u64, minute: i64) -> str
 }
 
 priv fn watch_terminal(file: str, opts: WatchOptions, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    needs { Sql, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError, Error } {
     let tty = std.sys.Fs.open("/dev/tty", .ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move tty)
     let mode = std.sys.Tty.raw_mode(tty)?

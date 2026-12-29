@@ -161,7 +161,7 @@ describe("dashboard", () => {
       const html = await cli("dashboard", "--format", "html");
       expect(json + html).not.toMatch(/private-user|private-host/);
       expect(db.query("SELECT cwd,project FROM sessions WHERE tool='claude'").get()).toEqual({ cwd, project: "site" });
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
     } finally {
       db.close();
     }
