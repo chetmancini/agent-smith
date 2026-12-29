@@ -1,3 +1,4 @@
+import type { ReplayStep } from "./model";
 import type { createReplay } from "./replay";
 import type { channels, createFeed, MonitorEvent } from "./feed";
 
@@ -36,7 +37,8 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
   <div class="routes" aria-hidden="true"><svg preserveAspectRatio="none"></svg></div>
   <section class="tape"><div class="rain" aria-hidden="true">${rain}</div><div class="feed" aria-hidden="true"><div class="brackets"></div></div>
   <div class="tape-head"><button class="source"></button><button class="replay-link" hidden>▶ Replay</button><button class="camera" aria-pressed="false" title="Toggle camera artwork">CAM</button></div>
-  <div class="stream"></div></section></div>`;
+  <div class="stream"></div></section></div>
+  <section class="incidents" aria-label="Live incidents" hidden><div class="alerts"></div></section>`;
   function get<T extends Element = HTMLElement>(selector: string, root: Element = panel): T {
     const element = root.querySelector<T>(selector);
     if (!element) throw Error(`Missing monitor element ${selector}`);
@@ -47,20 +49,30 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
   const source = get<HTMLButtonElement>(".source");
   const stream = get(".stream");
   const replay = get<HTMLButtonElement>(".replay-link");
-  replay.onclick = () => {
-    const events = feed.selectedEvents();
+  const incidents = get(".incidents");
+  const alerts = get(".alerts");
+  replay.onclick = () => replayChannel();
+  function replayChannel(trigger?: MonitorEvent) {
+    const events = feed.selectedEvents(trigger?.id);
     if (!events.length || !instance) return;
+    const step = (hit: MonitorEvent): ReplayStep => [
+      new Date(hit.at).toISOString(),
+      hit.project,
+      hit.kind,
+      hit.operation,
+    ];
     void openReplay({
+      trigger: trigger && step(trigger),
       title: `${name(events[0].agent)} / CH ${events[0].id}`,
       source: {
         kind: "channel",
         channel: events[0].id,
         instance,
         sequence: Math.max(...events.map((hit) => hit.seq)),
-        buffer: events.map((hit) => [new Date(hit.at).toISOString(), hit.project, hit.kind, hit.operation]),
+        buffer: events.map(step),
       },
     });
-  };
+  }
   const setCam = (on: boolean) => {
     camera.setAttribute("aria-pressed", String(on));
     get(".tape").classList.toggle("portrait", on);
@@ -220,6 +232,8 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
       source.disabled = true;
       setText(stations, "Watcher unavailable. Retrying…");
       stream.replaceChildren();
+      incidents.hidden = true;
+      alerts.replaceChildren();
       wires.replaceChildren();
       source.textContent = "Event tape";
       return;
@@ -247,8 +261,37 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
     setText(source, selected === undefined ? "Event tape" : `← Tape / ${id(selected)}`);
     showStations(data, moving, fresh);
     showTape(data.tape, moving, fresh);
+    showIncidents(data.incidents, moving, fresh);
     if (data.tape.length) connect(fresh);
     else wires.replaceChildren();
+  }
+
+  function showIncidents(items: Reading["incidents"], moving: boolean, fresh: Set<number>) {
+    incidents.hidden = !items.length;
+    const buttons = reconcile(
+      alerts,
+      items.map(({ trigger }) => trigger.seq),
+      (i) => {
+        const { trigger } = items[i];
+        const el = document.createElement("button");
+        el.dataset.key = String(trigger.seq);
+        el.dataset.channel = String(trigger.id);
+        el.innerHTML = `<b>◆ ${id(trigger.id)}</b><span></span><time>${clock(trigger.at)}</time><strong>▶ Replay</strong>`;
+        el.onclick = () => replayChannel(trigger);
+        if (fresh.has(trigger.seq))
+          get("b", el).animate([{ opacity: 0.25 }, { opacity: 1 }], { duration: 420, iterations: 3 });
+        return el;
+      },
+      moving,
+    );
+    items.forEach(({ reason, stalled }, i) => {
+      setText(get("span", buttons[i]), stalled ? `${reason} · no activity for 2m+` : reason);
+      buttons[i].title =
+        "Replay incident · " +
+        (stalled
+          ? "Possible stall after repeated failures. Telemetry may be incomplete."
+          : "Observed within two minutes");
+    });
   }
 
   function showStations({ rows, selected, now }: Reading, moving: boolean, fresh: Set<number>) {
@@ -273,18 +316,21 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
       const { last, state, marks } = row;
       const delta = Math.floor((now - last.at) / 1000);
       button.classList.toggle("active", row.active);
+      button.classList.toggle("warning", !!row.incident);
       button.setAttribute("aria-pressed", String(row.id === selected));
       const project = last.project || "Unassigned";
       button.title = `${project} · ${clock(last.at)} UTC`;
       setText(get(".station-name span", button), project);
       const label = get(".state", button);
       setText(label, state);
-      label.title = state;
+      label.title = row.incident?.reason ?? state;
       setText(get(".age", button), delta < 0 ? "Future" : age(delta));
       const track = get(".track", button);
+      const incidentBin = row.incident ? Math.floor((now - row.incident.trigger.at) / 10000) : -1;
       const ticks = Array.from(
         marks,
-        ([bin, n]) => `<i style="right:${(bin / 90) * 100}%;height:${Math.min(100, 38 + n * 11)}%"></i>`,
+        ([bin, n]) =>
+          `<i${bin === incidentBin ? ' class="fault"' : ""} style="right:${(bin / 90) * 100}%;height:${Math.min(100, 38 + n * 11)}%"></i>`,
       ).join("");
       if (track.innerHTML !== ticks) track.innerHTML = ticks;
       if (fresh.has(last.seq)) {

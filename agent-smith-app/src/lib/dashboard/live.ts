@@ -14,6 +14,7 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
   const path = `/${randomUUID()}/`;
   const events: MonitorEvent[] = [];
   const ids = new Map<string, number>();
+  const calls = new Map<string, { first: number; last: number }>();
   let seq = 0;
   const refresh = () => ({ ...collectLiveDashboard(scope, details, ids), revision: seq });
   let report = refresh();
@@ -88,12 +89,31 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
       const key = sessionKey(event);
       const id = ids.get(key) ?? ids.size + 1;
       ids.set(key, id);
+      const project = watchProject(event) ?? "";
+      const raw = event.metadata.tool_use_id;
+      const failure = event.event_type === "tool_failure" || event.event_type === "command_failure";
+      let call = 0;
+      if (failure && typeof raw === "string" && raw) {
+        const key = JSON.stringify([id, project, raw]);
+        call = calls.get(key)?.first ?? seq + 1;
+        calls.delete(key);
+        calls.set(key, { first: call, last: seq + 1 });
+      }
+      // Insertion order tracks the last reference. One event leaves per append.
+      const oldest = calls.entries().next().value;
+      if (oldest && oldest[1].last <= seq + 1 - monitorCapacity) calls.delete(oldest[0]);
       events.push({
         seq: ++seq,
+        call,
+        compactionStart:
+          (event.tool === "opencode" &&
+            event.event_type === "context_compression" &&
+            event.metadata.trigger === "compacting") ||
+          undefined,
         id,
         at,
         agent: event.tool,
-        project: watchProject(event) ?? "",
+        project,
         kind: event.event_type,
         operation: safeLabel(event.metadata.tool_name),
       });

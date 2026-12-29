@@ -5,15 +5,26 @@ interface ReplayWindow {
   from?: string;
   // Issues are displayed newest first. Event timestamps need not be unique.
   issueFromEnd?: number;
+  trigger?: ReplayStep;
 }
 
 // Embedded in HTML. Never infer success from silence, a stop, or a later call.
 export function replayFrames(steps: ReplayStep[], issues: ReadonlySet<string>, view: ReplayWindow = {}) {
   const failed = new Set<string>();
   const positions: number[] = [];
+  let anchor = -1;
   const frames = steps
     .filter(([at, project]) => (!view.project || project === view.project) && (!view.from || at >= view.from))
     .map(([at, project, kind, operation], index) => {
+      const target = view.trigger;
+      if (
+        target &&
+        kind === target[2] &&
+        operation === target[3] &&
+        (project ?? "") === (target[1] ?? "") &&
+        Date.parse(at) === Date.parse(target[0])
+      )
+        anchor = index;
       const key = JSON.stringify([project, operation]);
       const issue = issues.has(kind);
       if (issue) positions.push(index);
@@ -28,7 +39,11 @@ export function replayFrames(steps: ReplayStep[], issues: ReadonlySet<string>, v
           : kind.replaceAll("_", " ");
       return { at, project, label, operation, tone, issue };
     });
-  const start = view.issueFromEnd === undefined ? 0 : (positions.at(-1 - view.issueFromEnd) ?? 0);
+  const start = view.trigger
+    ? anchor
+    : view.issueFromEnd === undefined
+      ? 0
+      : (positions.at(-1 - view.issueFromEnd) ?? 0);
   return { frames, start, count: positions.length };
 }
 
@@ -214,10 +229,16 @@ export function createReplay(prepare: typeof replayFrames, issues: ReadonlySet<s
       status.textContent = tape?.error ?? "Replay unavailable.";
       return;
     }
-    if ("buffered" in tape && tape.buffered) get("#replay-title").textContent = `${title} · Live buffer`;
-    const prepared = prepare(tape.steps, issues, view);
+    let prepared = prepare(tape.steps, issues, view);
+    let buffered = "buffered" in tape && tape.buffered;
+    // A rolled-up session may have clipped or deduplicated the trigger.
+    if (prepared.start < 0 && source.kind === "channel") {
+      prepared = prepare(source.buffer, issues, view);
+      buffered = true;
+    }
+    if (buffered) get("#replay-title").textContent = `${title} · Live buffer`;
     frames = prepared.frames;
-    if (!frames.length) {
+    if (!frames.length || prepared.start < 0) {
       status.textContent = "No events recorded in this view.";
       return;
     }

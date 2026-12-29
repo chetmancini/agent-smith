@@ -108,3 +108,14 @@ test "paired command failures inherit the normalized error and identifiers" {
     assert command.metadata.get_view("file_path").is_none()
     assert hook_command_failure(command).is_none()
 }
+
+test "Codex attempts record the operation and correlation ID without arguments" {
+    let payload = std.json.Value.parse(r#"{"tool_name":"Bash","tool_use_id":"call","tool_input":{"command":"private","file_path":"secret"}}"#)?
+    let meta = std.json.object()
+    assert hook_tool(mut meta, payload, "codex", "tool_attempt")
+    let fields = meta.finish()
+    assert live_text(fields, "tool_name") == "Bash"
+    assert live_text(fields, "tool_use_id") == "call"
+    assert fields.get_view("command").is_none()
+    assert fields.get_view("file_path").is_none()
+}

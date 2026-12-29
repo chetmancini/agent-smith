@@ -1,11 +1,14 @@
 namespace smith
 
-// The monitor retains only the public fields and a private routing key.
+// The monitor retains only the public fields and private routing and call keys.
 // Never encode the routing key as part of the browser feed.
 @derive(std.Json)
 priv struct MonitorEvent {
     seq: u64 = 0,
     id: u64 = 0,
+    call: u64 = 0,
+    @std.Json(omit_empty)
+    compactionStart: Option<bool> = .None,
     at: i64,
     agent: str,
     project: str,
@@ -15,17 +18,19 @@ priv struct MonitorEvent {
 
 priv struct MonitorEntry {
     key: str,
+    call_key: str,
     hit: MonitorEvent,
 }
 
 @derive(Copy)
-priv struct Channel {
+priv struct MonitorRef {
     id: u64,
     last: u64,
 }
 
 priv struct Monitor {
-    ids: Map<str, Channel> = Map.new(),
+    ids: Map<str, MonitorRef> = Map.new(),
+    calls: Map<str, MonitorRef> = Map.new(),
     next_id: u64 = 0,
     sequence: u64 = 0,
     ring: Vec<MonitorEntry> = [],
@@ -45,7 +50,13 @@ priv fn monitor_entry(event: Event, move project: str) -> Option<MonitorEntry> {
     let instant = std.time.parse_rfc3339(event.ts) catch { std.Malformed { .. } => return .None }
     let hit = MonitorEvent { at: instant.ns / 1000000, agent: event.tool.clone(),
         project: move project, kind: event.event_type.clone(), operation: monitor_tool(event) }
-    .Some(MonitorEntry { key: watch_key(event), hit: move hit })
+    if hit.agent == "opencode" && hit.kind == "context_compression" && (event_field(event, "trigger") ?? "") == "compacting" {
+        hit.compactionStart = .Some(true)
+    }
+    let call_key = if hit.kind == "command_failure" || hit.kind == "tool_failure" {
+        event_field(event, "tool_use_id") ?? ""
+    } else { "" }
+    .Some(MonitorEntry { key: watch_key(event), call_key, hit: move hit })
 }
 
 priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
@@ -57,13 +68,25 @@ priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
     }
     entry.hit.id = id
     entry.hit.seq = m.sequence
-    m.ids.insert(entry.key.clone(), Channel { id, last: m.sequence })
+    m.ids.insert(entry.key.clone(), MonitorRef { id, last: m.sequence })
+    // Paired command and tool failures share the first sequence number.
+    if !entry.call_key.is_empty() {
+        entry.call_key = "$id:${entry.hit.project.len()}:${entry.hit.project}${entry.call_key}"
+        let call = if m.calls.lookup(entry.call_key) is .Some(prev) { prev.id } else { m.sequence }
+        entry.hit.call = call
+        m.calls.insert(entry.call_key.clone(), MonitorRef { id: call, last: m.sequence })
+    }
     if m.ring.len() < monitor_capacity() { m.ring.push(move entry); return }
     // Evict a channel only as its last event leaves the ring. Never recycle
     // channel numbers, even if the same session later returns.
     let old = m.ring[index]
     if m.ids.lookup(old.key) is .Some(channel) {
         if channel.last == old.hit.seq { let _ = m.ids.remove(old.key) }
+    }
+    if old.hit.call != 0 {
+        if m.calls.lookup(old.call_key) is .Some(call) {
+            if call.last == old.hit.seq { let _ = m.calls.remove(old.call_key) }
+        }
     }
     m.ring[index] = move entry
 }

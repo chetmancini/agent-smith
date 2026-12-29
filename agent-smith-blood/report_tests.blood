@@ -69,7 +69,7 @@ test "dashboard hides ids and details, marks clipped sessions and separates miss
         assert dashboard_len(doc,"buckets")? == 2
         assert doc.field("usage")?.u64_or("input",0)? == 1000
         assert coverage_matches(doc, "tool_attempt", "claude", .Some(1))?
-        assert coverage_matches(doc, "tool_attempt", "codex", .None)?
+        assert coverage_matches(doc, "tool_attempt", "codex", .Some(0))?
         assert coverage_matches(doc, "stop_failure", "claude", .None)?
         assert coverage_matches(doc, "test_failure_loop", "claude", .Some(0))?
     }

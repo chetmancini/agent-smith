@@ -1,3 +1,6 @@
+.replay-link[hidden] {
+  display: none;
+}
 .replay-link {
   color: var(--amber);
   white-space: nowrap;

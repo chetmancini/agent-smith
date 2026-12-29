@@ -11,6 +11,7 @@
 import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 import {
+  emitMetric,
   metricsOnSessionStart,
   metricsOnSessionStop,
   metricsOnSessionError,
@@ -317,6 +318,10 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
     /**
      * Tool execution hooks — track failures and run tests
      */
+    "tool.execute.before": async ({ tool, sessionID }) => {
+      if (sessionID) emitMetric("tool_attempt", { tool_name: tool }, sessionID)
+    },
+
     "tool.execute.after": async (input, output) => {
       const toolName = input.tool ?? "unknown"
       const args = input.args as Record<string, unknown> | undefined
@@ -462,12 +467,9 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
     /**
      * Compaction hook — inject custom context for session continuity
      */
-    "experimental.session.compacting": async (_input, output) => {
-      const sessionState = getSessionState(_input.sessionID, false)
-      // Track that compaction is happening
-      metricsOnContextCompression("compacting", undefined, _input.sessionID)
-
-      // Inject agent-smith context into compaction prompt
+    "experimental.session.compacting": async ({ sessionID }, output) => {
+      const sessionState = getSessionState(sessionID, false)
+      // Count only completed compactions in session.compacted.
       output.context.push(`## Agent Smith Session Context
 
 This session is instrumented by Agent Smith for metrics collection.

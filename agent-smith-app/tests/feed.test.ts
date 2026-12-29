@@ -102,3 +102,103 @@ test("selection scopes the tape until its last retained event is evicted", () =>
   expect(next.data.selected).toBeUndefined();
   expect(next.data.tape.map((e) => e.seq)).toEqual([4, 3, 2]);
 });
+
+function observed(seq: number, kind = "tool_failure", at = seq * 1000) {
+  return { seq, id: 1, agent: "claude", project: "site", at, kind, operation: "Bash" };
+}
+
+test("a burst counts invocations, anchors the retained failure and respects the two-minute boundary", () => {
+  const paired = [
+    { ...observed(1), call: 1 },
+    { ...observed(2, "command_failure"), call: 1, operation: "" },
+    observed(3),
+  ];
+  expect(channels(paired, 4000).incidents).toEqual([]);
+  const last = observed(4, "tool_failure", 121000);
+  const data = channels([last, ...paired], 121001);
+  expect(data.rows[0].state).toBe("Struggling");
+  expect(data.incidents).toEqual([{ trigger: last, reason: "3 Bash failures", stalled: false }]);
+  expect(channels([observed(1), observed(2), { ...last, at: 121001 }], 121001).incidents).toEqual([]);
+  expect(channels([...paired, last], 120999).incidents).toEqual([]);
+});
+
+test("silence only suggests a stall after observed attempts and unresolved failures, and expires", () => {
+  const burst = [observed(2), observed(3), observed(4)];
+  const attempt = observed(1, "tool_attempt");
+  const run = [attempt, ...burst];
+  for (const sparse of [[attempt], [observed(1, "session_start")], burst]) {
+    expect(channels(sparse, 124000).rows[0].state).toBe("Idle");
+  }
+  expect(channels(run, 123999).rows[0].state).toBe("Struggling");
+  expect(channels(run, 124000).rows[0].state).toBe("Stalled?");
+  expect(channels(run, 124000).count).toBe(0);
+  expect(channels(run, 904000).incidents).toEqual([]);
+  for (const kind of ["tool_success", "session_stop", "session_end", "session_start", "test_recovered"]) {
+    expect(channels([...run, observed(5, kind)], 6000).incidents).toEqual([]);
+  }
+  expect(channels([...run, observed(5, "tool_attempt")], 125000).incidents).toEqual([]);
+});
+
+test("incidents stay within a single project, channel and run, including across delayed arrivals", () => {
+  const pair = [observed(1), observed(2)];
+  for (const extra of [
+    { ...observed(3), id: 2 },
+    { ...observed(3), project: "other" },
+  ]) {
+    expect(channels([...pair, extra], 4000).incidents).toEqual([]);
+  }
+  expect(channels([...pair, observed(3), observed(4, "session_stop", 2500)], 4000).incidents).toEqual([]);
+  const feed = createFeed(channels, 5);
+  feed.receive([...pair, observed(3)], 4000);
+  expect(feed.receive([observed(9)], 5000).data.incidents).toEqual([]);
+});
+
+test("denials, test loops and compactions use recorded evidence and clear on recovery", () => {
+  const denial = observed(1, "permission_denied");
+  const denied = [denial, observed(2, "permission_auto_denied")];
+  expect(channels([denial], 3000).incidents).toEqual([]);
+  expect(channels(denied, 3000).incidents[0].reason).toBe("2 permission denials");
+  expect(channels([...denied, observed(3, "permission_granted")], 3000).incidents).toEqual([]);
+  const compact = [observed(1, "context_compression"), observed(2, "context_compression")];
+  expect(channels(compact, 3000).incidents[0].reason).toBe("2 context compactions");
+  expect(channels(compact, 122000).incidents).toEqual([]);
+  const loop = observed(1, "test_failure_loop");
+  expect(channels([loop], 2000).incidents[0].trigger).toEqual(loop);
+  expect(channels([loop, observed(2, "test_recovered")], 3000).incidents).toEqual([]);
+  expect(
+    channels(
+      [1, 2, 3, 4].map((seq) => observed(seq, "tool_attempt")),
+      5000,
+    ).incidents,
+  ).toEqual([]);
+});
+
+test("legacy OpenCode compaction starts do not count toward the two-completion threshold", () => {
+  const event = (seq: number) => ({ ...observed(seq, "context_compression"), agent: "opencode" });
+  const first = [{ ...event(1), compactionStart: true }, event(2)];
+  expect(channels(first, 2000).incidents).toEqual([]);
+  const pending = [...first, { ...event(3), compactionStart: true }];
+  expect(channels(pending, 3000).incidents).toEqual([]);
+  const second = event(4);
+  expect(channels([...pending, second], 4000).incidents).toEqual([
+    { trigger: second, reason: "2 context compactions", stalled: false },
+  ]);
+});
+
+test("adjacent anonymous Bash projections from a single hook count once", () => {
+  const hits = [observed(1), observed(2, "command_failure", 1000), observed(3)];
+  expect(channels(hits, 4000).incidents).toEqual([]);
+  expect(channels([...hits, observed(4)], 4000).incidents).toHaveLength(1);
+});
+
+test("a permission grant does not erase evidence of unrelated tool failures", () => {
+  const events = [observed(1), observed(2), observed(3), observed(4, "permission_granted")];
+  expect(channels(events, 5000).incidents[0].trigger.seq).toBe(3);
+});
+
+test("possible retries require another attempt of the failing operation between failures", () => {
+  const burst = [observed(1), observed(2), observed(4)];
+  const attempt = observed(3, "tool_attempt");
+  expect(channels([...burst, attempt], 4000).incidents[0].reason).toContain("possible retries");
+  expect(channels([...burst, { ...attempt, operation: "Edit" }], 4000).incidents[0].reason).toBe("3 Bash failures");
+});

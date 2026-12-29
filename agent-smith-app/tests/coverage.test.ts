@@ -58,6 +58,7 @@ test("native integrations distinguish attempts, failures, decisions and session 
       "opencode",
       [
         "session_start",
+        "tool_attempt",
         "command_failure",
         "tool_failure",
         "session_error",

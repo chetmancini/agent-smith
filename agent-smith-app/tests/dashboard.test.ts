@@ -96,14 +96,14 @@ describe("dashboard", () => {
     expect(metric("tool_attempt", "custom")).toMatchObject({ support: "unknown", count: 1 });
     expect(metric("test_failure_loop", "custom")).toMatchObject({ support: "unknown", count: null });
     expect(all.issues).toHaveLength(2);
-    expect(summarize(data, { project: "new" }).callsAvailable).toBe(false);
+    expect(summarize(data, { project: "new" }).callsAvailable).toBe(true);
     expect(summarize(data, { project: "old" }).callsAvailable).toBe(true);
     const filtered = collectDashboard(resolvePaths(), { days: 1 });
     expect(JSON.stringify(filtered)).not.toContain("claude");
     expect(summarize(filtered).coverage).toEqual(summarize(data, { days: 1 }).coverage);
     const text = await cli("dashboard", "--tool", "codex");
     expect(text).toContain("Telemetry coverage");
-    expect(text).toMatch(/Tool calls\s+—/);
+    expect(text).toMatch(/Tool calls\s+0†/);
     expect(text).toMatch(/Tool failures\s+1†/);
     const json = JSON.parse(await cli("dashboard", "--tool", "opencode", "--format", "json"));
     expect(
@@ -111,7 +111,7 @@ describe("dashboard", () => {
         (row: { hosts: { tool: string }[] }) => row.hosts.length === 1 && row.hosts[0].tool === "opencode",
       ),
     ).toBe(true);
-    expect(json.coverage.find((row: { key: string }) => row.key === "tool_attempt").total).toBeNull();
+    expect(json.coverage.find((row: { key: string }) => row.key === "tool_attempt").total).toBe(0);
   });
 
   test("uses a fixed UTC window, includes quiet days and removes older rows before embedding", () => {

@@ -107,17 +107,27 @@ Switch the activity trace between sessions, tool calls and issues. Move over the
 
 Reports include project names, tools, timestamps and recommendation titles. Session numbers are local to the snapshot. By default the CLI omits commands, prompt text, raw errors and evaluation summaries. `--include-details` adds short issue and fix excerpts that may contain sensitive data. Browser filters only change what is visible. Use CLI filters to limit what goes into a file before sharing it.
 
+### Live incidents
+
+The monitor shows the latest warning per channel. Select its **Replay** button to open the triggering event without changing the pinned channel. Detection runs locally over the monitor buffer, within a single session, project and run.
+
+- **Struggling** flags three failed calls, two permission denials or two compactions within two minutes, or a reported test failure loop. Matching tool and command failures with a shared call ID count once. Another attempt of the same operation between failures suggests a possible retry. The commands may differ.
+- **Stalled?** means the monitor saw a tool attempt, then a failure burst or test loop, followed by at least two quiet minutes. The agent might still be working. This warning expires after 15 minutes. Silence alone leaves a channel **Idle**.
+- A stop, end or new session clears the warning. Recorded recovery also clears the corresponding warning. Missing history, unreported events and disconnected monitors limit what the dashboard can infer.
+
 ### Session replay
 
 Select an agent in the monitor and choose **Replay**. For older sessions, open **Sessions** and choose a numbered ▶ button. Choose the session number beside an issue in **Issues** to start at that exact event. Drag the timeline or use the arrow keys to step through the frozen recording. **Play** advances by event, skipping idle time. The speed selector sets events per second. **Next issue** cycles through failures and denials. Press **Esc** to return to the dashboard.
 
 - **Possible retry** marks the next recorded attempt with the same tool and project after a failure. The command may differ. A subsequent attempt alone cannot establish success.
 - **Tests passed after loop** marks the first passing post-edit test run after three or more consecutive failures in a session. The hook records the previous failure count. The passing run may cover a different file or test. Older logs have no recovery markers.
-- **Live buffer** means the latest report is behind or unavailable. Replay uses the selected channel’s share of the last 2,048 monitor events. Open it again after the next refresh for the stored history, which merges paired command and tool failures by call ID.
+- **Live buffer** means the latest report is behind, unavailable or missing the incident trigger. Replay uses the selected channel’s share of the last 2,048 monitor events. Open it again after the next refresh for the stored history, which merges paired command and tool failures by call ID.
 
 The Sessions table respects browser filters. The live monitor uses the scope chosen at launch. Live dashboards request one session when you open replay. Saved HTML includes the scoped timelines for offline playback. Each step contains a timestamp, project label, event type and optional tool name. Replay never runs the recorded tools.
 
 ### Telemetry coverage
+
+Codex records Bash attempts through `PreToolUse`. OpenCode records attempts when the SDK invokes `tool.execute.before`. Adapters that only forward completed calls cannot report attempts. Neither of these attempt hooks records tool arguments.
 
 Open **Coverage** in an offline report or run `agent-smith dashboard --tool codex` for a single host. The table compares the events recorded in the selected sessions with the default hooks and plugins in this version. Run `agent-smith doctor` to check the local installation.
 

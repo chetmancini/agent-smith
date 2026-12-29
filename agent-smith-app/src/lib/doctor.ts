@@ -553,6 +553,27 @@ function detectGrok(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult 
   };
 }
 
+function openCodeAdapter(home: string, root: string, adapter: string) {
+  try {
+    const lines = new Set(
+      readText(adapter)
+        ?.split("\n")
+        .map((line) => line.trim()),
+    );
+    const entry = join(root, "opencode-plugin/dist/index.js");
+    return (
+      lines.has('id: "agent-smith",') &&
+      lines.has("const { AgentSmithPlugin } = await import(pathToFileURL(entry).href)") &&
+      (lines.has(`const entry = "${entry}"`) ||
+        (entry.startsWith(`${home}/`) &&
+          lines.has(`const entry = join(homedir(), "${entry.slice(home.length + 1)}")`))) &&
+      existsSync(entry)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
   const binary = "opencode";
   const binaryPath = findBinary(binary, env);
@@ -565,12 +586,23 @@ function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostRes
   const config = readJson(configPath) as { plugin?: unknown } | null;
   const repoPackagePath = join(repoRoot, "opencode-plugin", "package.json");
   const repoPackage = readJson(repoPackagePath) as { name?: unknown } | null;
-  const pluginCheck = config
-    ? opencodePluginConfigured(configPath, config.plugin, env, repoRoot)
-    : {
-        status: "fail" as const,
-        detail: `${configPath} is missing or invalid JSON`,
-      };
+  const adapter = join(home, ".config/opencode/plugins/agent-smith/index.js");
+  const discovered = openCodeAdapter(home, repoRoot, adapter);
+  const optional = discovered && !existsSync(configPath);
+  const valid =
+    config &&
+    typeof config === "object" &&
+    !Array.isArray(config) &&
+    (config.plugin == null || Array.isArray(config.plugin));
+  const pluginCheck =
+    discovered && (optional || valid)
+      ? { status: "pass" as const, detail: `OpenCode discovers the local Agent Smith adapter at ${adapter}` }
+      : config
+        ? opencodePluginConfigured(configPath, config.plugin, env, repoRoot)
+        : {
+            status: "fail" as const,
+            detail: `${configPath} is missing or invalid JSON`,
+          };
 
   const checks: DoctorCheck[] = [
     makeCheck(
@@ -583,8 +615,8 @@ function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostRes
     makeCheck(
       "opencode_config_present",
       "OpenCode user config",
-      Boolean(config),
-      `${configPath} exists`,
+      optional || Boolean(config),
+      optional ? "Local adapter requires no opencode.json" : `${configPath} exists`,
       `${configPath} is missing or invalid JSON`,
     ),
     {

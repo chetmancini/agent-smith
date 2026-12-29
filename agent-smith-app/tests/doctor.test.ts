@@ -359,6 +359,43 @@ trust_level = "trusted"
     expect(codex?.checks.find((check) => check.id === "codex_hooks_enabled")?.status).toBe("fail");
   });
 
+  test("OpenCode discovers a release adapter only while its entry resolves to this installation", () => {
+    writeExecutable(join(binDir, "opencode"));
+    const dir = join(home, ".config/opencode/plugins/agent-smith");
+    const dist = join(repoRoot, "opencode-plugin/dist");
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(dist);
+    const status = () => runDoctor({ repoRoot, env }).hosts.find((host) => host.host === "opencode")?.status;
+    const entry = join(dist, "index.js");
+    const source = `const entry = "${entry}"
+      export default {
+        id: "agent-smith",
+        async setup() {
+          const { AgentSmithPlugin } = await import(pathToFileURL(entry).href)
+          return AgentSmithPlugin()
+        }
+      }`;
+    const adapter = join(dir, "index.js");
+    writeFileSync(adapter, source);
+    expect(status()).toBe("fail");
+    writeFileSync(entry, "throw Error('doctor must not load plugins')");
+    expect(status()).toBe("pass");
+    writeJson(join(home, ".config/opencode/opencode.json"), { plugins: [] });
+    expect(status()).toBe("pass");
+    writeJson(join(home, ".config/opencode/opencode.json"), { plugin: ["other"] });
+    expect(status()).toBe("pass");
+    writeFileSync(adapter, source.replace(entry, "/stale/index.js"));
+    expect(status()).toBe("fail");
+    writeFileSync(
+      adapter,
+      source
+        .split("\n")
+        .map((line) => `// ${line}`)
+        .join("\n"),
+    );
+    expect(status()).toBe("fail");
+  });
+
   test("detects OpenCode plugin from a configured plugin root directory", () => {
     writeExecutable(join(binDir, "opencode"));
     const pluginRoot = join(home, ".config", "opencode", "plugins");

@@ -80,6 +80,7 @@ const integrations: Record<SupportedAgentTool, Integration> = {
   },
   codex: {
     ...common,
+    tool_attempt: "Bash only",
     tool_failure: "Bash only",
     context_compression: true,
     subagent_start: true,
@@ -87,6 +88,7 @@ const integrations: Record<SupportedAgentTool, Integration> = {
   },
   opencode: {
     ...common,
+    tool_attempt: "Requires the SDK before-execution hook",
     tool_failure: true,
     session_error: true,
     test_failure_loop: true,

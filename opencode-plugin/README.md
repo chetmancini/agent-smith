@@ -40,6 +40,7 @@ This plugin provides the supported OpenCode integration for Agent Smith:
 | `session.compacted` | `context_compression` | Context compression events |
 | `permission.replied` | `permission_denied/granted` | Permission tracking |
 | `file.edited` | `file_edited` | **OpenCode-only**: all file edits |
+| `tool.execute.before` | `tool_attempt` | Tool name and session only, without arguments |
 | `tool.execute.after` | `tool_failure` | Tool failure tracking |
 | `tool.execute.after` | `test_failure_loop` | Auto-test runner after edits |
 | `chat.message` | `clarifying_question` | Vague prompt detection |

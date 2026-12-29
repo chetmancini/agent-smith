@@ -231,3 +231,45 @@ test "channel eviction keeps active identities and never reuses expired ids" {
     assert m.ring[1].hit.id > 2 * monitor_capacity()
     assert m.ids.len() == monitor_capacity()
 }
+
+test "monitor marks only legacy OpenCode compaction starts without forwarding metadata" {
+    let m = Monitor {}
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "opencode", session_id: "one",
+        event_type: "context_compression", metadata: std.json.Value.parse(r#"{"trigger":"compacting"}"#)? }
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    let start = monitor_events(m, 0)
+    assert start.contains("compactionStart")
+    assert !start.contains("compacting")
+    event.tool = "pi"
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    event.tool = "opencode"
+    event.metadata = std.json.Value.parse(r#"{"trigger":"auto"}"#)?
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    assert !monitor_events(m, 1).contains("compactionStart")
+}
+
+test "monitor keeps paired failures private and evicts their references with the last occurrence" {
+    let m = Monitor {}
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "codex", session_id: "one",
+        event_type: "tool_failure", metadata: std.json.Value.parse(r#"{"tool_use_id":"secret"}"#)? }
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    event.event_type = "command_failure"
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    monitor_record(mut m, monitor_entry(event, "other") ?? fail Error { message: "invalid fixture" })
+    event.session_id = "two"
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    assert m.ring[0].hit.call == 1
+    assert m.ring[1].hit.call == 1
+    assert m.ring[2].hit.call == 3
+    assert m.ring[3].hit.call == 4
+    assert !monitor_events(m, 0).contains("secret")
+    event.event_type = "tool_attempt"
+    for _ in 3..monitor_capacity() {
+        monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    }
+    assert m.calls.len() == 3
+    for _ in 0..3 {
+        monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    }
+    assert m.calls.len() == 0
+}
