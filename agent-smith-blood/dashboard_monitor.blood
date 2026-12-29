@@ -7,6 +7,8 @@ priv struct MonitorEvent {
     seq: u64 = 0,
     id: u64 = 0,
     call: u64 = 0,
+    @std.Json(omit_empty)
+    compactionStart: Option<bool> = .None,
     at: i64,
     agent: str,
     project: str,
@@ -48,6 +50,9 @@ priv fn monitor_entry(event: Event, move project: str) -> Option<MonitorEntry> {
     let instant = std.time.parse_rfc3339(event.ts) catch { std.Malformed { .. } => return .None }
     let hit = MonitorEvent { at: instant.ns / 1000000, agent: event.tool.clone(),
         project: move project, kind: event.event_type.clone(), operation: monitor_tool(event) }
+    if hit.agent == "opencode" && hit.kind == "context_compression" && (event_field(event, "trigger") ?? "") == "compacting" {
+        hit.compactionStart = .Some(true)
+    }
     let call_key = if hit.kind == "command_failure" || hit.kind == "tool_failure" {
         event_field(event, "tool_use_id") ?? ""
     } else { "" }

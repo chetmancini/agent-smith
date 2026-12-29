@@ -105,6 +105,11 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
       events.push({
         seq: ++seq,
         call,
+        compactionStart:
+          (event.tool === "opencode" &&
+            event.event_type === "context_compression" &&
+            event.metadata.trigger === "compacting") ||
+          undefined,
         id,
         at,
         agent: event.tool,

@@ -3,6 +3,7 @@ export const monitorCapacity = 2048;
 export interface MonitorEvent {
   seq: number;
   call?: number; // Opaque first sequence of a failed invocation, zero when unknown.
+  compactionStart?: boolean; // Older OpenCode plugins recorded both lifecycle phases.
   id: number;
   agent: string;
   project: string;
@@ -80,7 +81,7 @@ export function channels(history: MonitorEvent[], now: number, selected?: number
           if (!recovered) loop ??= event;
           break;
         case "context_compression":
-          compactions.push(event);
+          if (!event.compactionStart) compactions.push(event);
           break;
       }
     }

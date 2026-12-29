@@ -173,6 +173,18 @@ test("denials, test loops and compactions use recorded evidence and clear on rec
   ).toEqual([]);
 });
 
+test("legacy OpenCode compaction starts do not count toward the two-completion threshold", () => {
+  const event = (seq: number) => ({ ...observed(seq, "context_compression"), agent: "opencode" });
+  const first = [{ ...event(1), compactionStart: true }, event(2)];
+  expect(channels(first, 2000).incidents).toEqual([]);
+  const pending = [...first, { ...event(3), compactionStart: true }];
+  expect(channels(pending, 3000).incidents).toEqual([]);
+  const second = event(4);
+  expect(channels([...pending, second], 4000).incidents).toEqual([
+    { trigger: second, reason: "2 context compactions", stalled: false },
+  ]);
+});
+
 test("adjacent anonymous Bash projections from a single hook count once", () => {
   const hits = [observed(1), observed(2, "command_failure", 1000), observed(3)];
   expect(channels(hits, 4000).incidents).toEqual([]);

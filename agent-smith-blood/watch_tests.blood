@@ -232,6 +232,22 @@ test "channel eviction keeps active identities and never reuses expired ids" {
     assert m.ids.len() == monitor_capacity()
 }
 
+test "monitor marks only legacy OpenCode compaction starts without forwarding metadata" {
+    let m = Monitor {}
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "opencode", session_id: "one",
+        event_type: "context_compression", metadata: std.json.Value.parse(r#"{"trigger":"compacting"}"#)? }
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    let start = monitor_events(m, 0)
+    assert start.contains("compactionStart")
+    assert !start.contains("compacting")
+    event.tool = "pi"
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    event.tool = "opencode"
+    event.metadata = std.json.Value.parse(r#"{"trigger":"auto"}"#)?
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
+    assert !monitor_events(m, 1).contains("compactionStart")
+}
+
 test "monitor keeps paired failures private and evicts their references with the last occurrence" {
     let m = Monitor {}
     let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "codex", session_id: "one",

@@ -142,6 +142,18 @@ describe("AgentSmithPlugin", () => {
     expect(readFileSync(metricsFile, "utf8")).not.toMatch(/secret|private/)
   })
 
+  test("injects context at compaction start and records the compaction only on completion", async () => {
+    const { hooks } = await createPluginHarness(tempDir)
+    const sessionID = "compaction-session"
+    const output = { context: [] as string[] }
+    await hooks["experimental.session.compacting"]?.({ sessionID }, output)
+    expect(output.context[0]).toContain("Agent Smith Session Context")
+    await hooks.event?.({ event: { type: "session.compacted", properties: { sessionID } } })
+    const events = readEvents(metricsFile).filter((event) => event.event_type === "context_compression")
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ session_id: deriveSessionId(sessionID), metadata: { trigger: "auto" } })
+  })
+
   test("records SDK session errors, stops the original session and clears pending state", async () => {
     const { hooks, logs } = await createPluginHarness(tempDir)
     const sessionID = "failed-session"

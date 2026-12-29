@@ -467,12 +467,9 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
     /**
      * Compaction hook — inject custom context for session continuity
      */
-    "experimental.session.compacting": async (_input, output) => {
-      const sessionState = getSessionState(_input.sessionID, false)
-      // Track that compaction is happening
-      metricsOnContextCompression("compacting", undefined, _input.sessionID)
-
-      // Inject agent-smith context into compaction prompt
+    "experimental.session.compacting": async ({ sessionID }, output) => {
+      const sessionState = getSessionState(sessionID, false)
+      // Count only completed compactions in session.compacted.
       output.context.push(`## Agent Smith Session Context
 
 This session is instrumented by Agent Smith for metrics collection.
