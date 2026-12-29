@@ -111,6 +111,20 @@ try {
   write(join(home, ".config/opencode/opencode.json"), JSON.stringify({ plugin: [join(root, "opencode-plugin")] }));
   assert.equal(run("doctor").overallStatus, "pass");
   assert.equal(run("doctor", "--repo-root", root).overallStatus, "pass");
+  const adapter = join(home, ".config/opencode/plugins/agent-smith/index.js");
+  write(join(home, ".config/opencode/opencode.json"), '{"plugins":[]}');
+  write(
+    adapter,
+    `const entry = join(homedir(), "${root.slice(home.length + 1)}/opencode-plugin/dist/index.js")
+    export default {
+      id: "agent-smith",
+      async setup(ctx) {
+        const { AgentSmithPlugin } = await import(pathToFileURL(entry).href)
+        return AgentSmithPlugin(ctx)
+      }
+    }`,
+  );
+  assert.equal(run("doctor").overallStatus, "pass");
 
   for (const path of [
     "hooks/hooks.json",

@@ -29,3 +29,11 @@ setup() {
     done
     jq -es 'length == 6 and (map(.tool) | unique == ["codex"]) and (map(.session_id) | unique | length == 1) and .[1].metadata.trigger == "manual" and .[-1].event_type == "session_end"' "$METRICS_DIR/events.jsonl"
 }
+
+@test "Codex tool attempts record the session and operation without command or path" {
+    export PLUGIN_ROOT="$PROJECT_ROOT" METRICS_DIR="$BATS_TEST_TMPDIR/metrics"
+    local command
+    command=$(jq -er '.hooks.PreToolUse[0].hooks[0].command' "$PROJECT_ROOT/.codex/hooks.json")
+    echo '{"session_id":"demo","tool_name":"Bash","tool_input":{"command":"secret","file_path":"private"}}' | bash -c "$command"
+    jq -es 'length == 1 and .[0].tool == "codex" and .[0].event_type == "tool_attempt" and .[0].metadata.tool_name == "Bash" and (tostring | test("secret|private") | not)' "$METRICS_DIR/events.jsonl"
+}

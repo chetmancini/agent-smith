@@ -56,7 +56,7 @@ The launcher, checkout hooks and local OpenCode plugin prefer the built executab
 
 ## Activity dashboard
 
-Run `agent-smith up` to open the live dashboard. The native CLI starts it in the background and prints a private loopback URL. Bookmark it or run `agent-smith up` again to reopen the same dashboard. Select a session to isolate its event tape. Historical totals refresh as new events arrive.
+Run `agent-smith up` to open the live dashboard. The native CLI starts it in the background and prints a private loopback URL. Bookmark it or run `agent-smith up` again to reopen the same dashboard. Select a session to isolate its event tape. Amber [live incidents](agent-smith-app/README.md#live-incidents) flag repeated failures, permission denials and compactions. Choose **Replay** on a warning to jump to the triggering event. Historical totals refresh as new events arrive.
 
 - `agent-smith up --no-open` starts the dashboard without opening a browser.
 - `agent-smith down` stops it. Your bookmark works again after the next start.
@@ -169,6 +169,8 @@ This reuses the shared repo-root shell hooks and scripts.
 
 ### OpenCode
 
+If you already use the local OpenCode adapter at `~/.config/opencode/plugins/agent-smith/index.js`, run `agent-smith doctor` before adding another registration. It recognizes the adapter that imports the current installation’s bundled plugin. It checks the file without running it.
+
 Add Agent Smith to `opencode.json`:
 
 ```json
@@ -260,7 +262,7 @@ The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for
 | Vague prompt guidance | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |  |
 | Rollup and analysis | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Schema validation | ✓ | ✓ | ✓ | ✓ | ✓ | (stub) | ✓ |
-| Tool attempts | Selected | Selected |  |  | Selected | Selected | Selected |
+| Tool attempts | Selected | Selected | Bash | SDK before hook | Selected | Selected | Selected |
 | Tool failures | ✓ | Shell | Bash | ✓ | Bash, edit, write | ✓ | Runtime and shell |
 | Permission requests | ✓ | ✓ |  |  |  |  |  |
 | Permission denials |  |  |  | ✓ |  |  |  |
@@ -273,7 +275,7 @@ The repo also provides `.grok/hooks/hooks.json` and `.grok/skills/` directly for
 
 Blank cells indicate events that the shipped integration does not register. Selected tools vary by host. See the [dashboard coverage guide](agent-smith-app/README.md#telemetry-coverage) for the limits and the meaning of each symbol.
 
-The Codex hooks capture session and subagent lifecycle, compaction, vague prompts and Bash failures. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories. Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split supported by the shared hook. Only the Gemini manifest registers both triggers. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
+The Codex hooks capture session and subagent lifecycle, compaction, vague prompts, Bash attempts and Bash failures. Gemini is supported for install, doctor, and the shared shell workflow through the hook extension, but slash-command parity is still pending. OpenCode reaches its richer telemetry surface through the native TypeScript plugin. Pi support installs this checkout as a Pi package, which exposes the repo extension, bundled schema validation, and slash-command aliases across working directories. Pi currently records context compression without the Claude/Gemini auto-vs-manual trigger split supported by the shared hook. Only the Gemini manifest registers both triggers. Grok uses native .grok/hooks/ (or plugin hooks) with direct support for SessionStart/End, Pre/PostToolUse*, UserPromptSubmit, Stop, PreCompact, Subagent*; project hooks require one-time trust. Grok config is TOML and schema validation uses a permissive stub until an official schema is published.
 
 ## Using Agent Smith
 

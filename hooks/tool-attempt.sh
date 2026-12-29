@@ -23,8 +23,12 @@ esac
 session_id=$(echo "$input" | jq -r '.session_id // .sessionId // empty')
 tool_use_id=$(echo "$input" | jq -r '.tool_use_id // .toolUseId // empty')
 turn_id=$(echo "$input" | jq -r '.turn_id // .turnId // empty')
-command=$(echo "$input" | jq -r '.tool_input.command // empty')
-file_path=$(echo "$input" | jq -r '.tool_input.file_path // .tool_input.filePath // empty')
+command=""
+file_path=""
+if [[ "${AGENT_SMITH_TOOL:-}" != "codex" ]]; then
+	command=$(echo "$input" | jq -r '.tool_input.command // empty')
+	file_path=$(echo "$input" | jq -r '.tool_input.file_path // .tool_input.filePath // empty')
+fi
 
 restore_metrics_session_id "$session_id" || true
 

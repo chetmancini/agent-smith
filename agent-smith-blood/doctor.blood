@@ -151,16 +151,43 @@ priv fn doctor_open_source(cfg: std.json.Value, home: str, root: str, path: str)
     (false, "opencode.json does not point to \"agent-smith-opencode\" or a plugin source containing it")
 }
 
+// OpenCode also discovers local plugins without a plugin array. Recognize
+// the release adapter statically and reject stale paths after an upgrade.
+priv fn doctor_open_adapter(home: str, root: str, adapter: str) -> bool needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text(adapter) ?? ""
+    let entry = "$root/opencode-plugin/dist/index.js"
+    if source.is_empty() || !host_exists(entry) { return false }
+    let relative = std.text.strip_prefix(entry, "$home/") ?? ""
+    let linked = false
+    let identified = false
+    let loaded = false
+    for raw in source.split("\n") {
+        let line = raw.trim()
+        if line == "id: \"agent-smith\"," { identified = true }
+        if line == "const { AgentSmithPlugin } = await import(pathToFileURL(entry).href)" { loaded = true }
+        if line == "const entry = \"$entry\"" ||
+            (!relative.is_empty() && line == "const entry = join(homedir(), \"$relative\")") { linked = true }
+    }
+    linked && identified && loaded
+}
+
 priv fn doctor_opencode(home: str, root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
     let pkg = "$root/opencode-plugin/package.json"
     let path = "$home/.config/opencode/opencode.json"
     let cfg = host_read(path)
-    let (ok, detail) = doctor_open_source(cfg, home, root, path)
+    let adapter = "$home/.config/opencode/plugins/agent-smith/index.js"
+    let discovered = doctor_open_adapter(home, root, adapter)
+    let optional = discovered && !host_exists(path)
+    let plugins = host_get(cfg, "plugin")
+    let valid = cfg.is_object() && (plugins.is_null() || plugins.is_array())
+    let (ok, detail) = if discovered && (optional || valid) {
+        (true, "OpenCode discovers the local Agent Smith adapter at $adapter")
+    } else { doctor_open_source(cfg, home, root, path) }
     [
         doctor_check("opencode_repo_package", "Repo OpenCode package", host_str(host_read(pkg), "name") == "agent-smith-opencode",
             "$pkg exposes agent-smith-opencode", "$pkg is missing or does not declare agent-smith-opencode"),
-        doctor_check("opencode_config_present", "OpenCode user config", !cfg.is_null(),
-            "$path exists", "$path is missing or invalid JSON"),
+        doctor_check("opencode_config_present", "OpenCode user config", optional || !cfg.is_null(),
+            if optional { "Local adapter requires no opencode.json" } else { "$path exists" }, "$path is missing or invalid JSON"),
         doctor_check("opencode_plugin_configured", "OpenCode plugin configuration", ok, detail, detail),
     ]
 }

@@ -11,6 +11,7 @@
 import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 import {
+  emitMetric,
   metricsOnSessionStart,
   metricsOnSessionStop,
   metricsOnSessionError,
@@ -317,6 +318,10 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
     /**
      * Tool execution hooks — track failures and run tests
      */
+    "tool.execute.before": async ({ tool, sessionID }) => {
+      if (sessionID) emitMetric("tool_attempt", { tool_name: tool }, sessionID)
+    },
+
     "tool.execute.after": async (input, output) => {
       const toolName = input.tool ?? "unknown"
       const args = input.args as Record<string, unknown> | undefined

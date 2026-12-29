@@ -88,3 +88,16 @@ test("historical replay rejects stale and malformed responses without displaying
   const invalid = await loadReplay(source, signal, async () => Response.json([["01", null, "tool_failure", {}]]));
   expect(invalid).toEqual({ error: expect.stringContaining("unavailable") });
 });
+
+test("incident replay matches the recorded operation, project and instant or requests the live buffer", () => {
+  const ts = "2026-01-01T00:00:00Z";
+  const steps: ReplayStep[] = [
+    [ts, "site", "tool_attempt", "Edit"],
+    [ts, "site", "tool_failure", "Edit"],
+    [ts, "site", "tool_failure", "Bash"],
+    [ts, "other", "tool_failure", "Edit"],
+  ];
+  const trigger: ReplayStep = [new Date(ts).toISOString(), "site", "tool_failure", "Edit"];
+  expect(replayFrames(steps, kinds, { trigger }).start).toBe(1);
+  expect(replayFrames(steps.slice(2), kinds, { trigger }).start).toBe(-1);
+});

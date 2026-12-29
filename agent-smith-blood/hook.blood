@@ -208,6 +208,11 @@ priv fn hook_tool(mut meta: std.json.ObjectBuilder, payload: std.json.Value, hos
     let name = hook_name(payload)
     let attempt = kind == "tool_attempt"
     if attempt && name != "Bash" && name != "Write" && name != "Edit" && name != "Agent" { return false }
+    if attempt && host == "codex" {
+        meta.push("tool_name", .Str(name.clone()))
+        hook_ids(mut meta, payload)
+        return true
+    }
     let input = hook_input(payload)
     let command = hook_command(input)
     let file = hook_path(input, payload)

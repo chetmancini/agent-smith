@@ -210,6 +210,10 @@
   background: var(--key);
   box-shadow: 0 0 8px var(--key);
 }
+.station .track i.fault {
+  background: var(--amber);
+  box-shadow: 0 0 8px var(--amber);
+}
 .time-axis {
   display: flex;
   justify-content: space-between;
@@ -323,7 +327,7 @@
 @media (max-width: 1100px) {
   .channel {
     gap: 9px;
-    grid-template-columns: 42px minmax(0, 1.6fr) minmax(0, 1fr) 72px 36px;
+    grid-template-columns: 42px minmax(0, 1.6fr) minmax(0, 1fr) 90px 36px;
     font-size: 12px;
   }
   .receivers {
@@ -345,7 +349,7 @@
     grid-template-columns: minmax(0, 1fr) 260px;
   }
   .channel {
-    grid-template-columns: 40px minmax(0, 1fr) 70px 36px;
+    grid-template-columns: 40px minmax(0, 1fr) 90px 36px;
   }
   .track,
   .time-axis {
@@ -391,7 +395,7 @@
   }
   .channel {
     gap: 5px;
-    grid-template-columns: 33px minmax(0, 1fr) 65px 32px;
+    grid-template-columns: 33px minmax(0, 1fr) 82px 32px;
     font-size: 11px;
   }
   .station {
@@ -576,5 +580,55 @@
     to {
       transform: translateY(60px);
     }
+  }
+}
+
+.station.warning .state,
+.incidents button {
+  color: var(--amber);
+}
+.station.warning .state:before {
+  border-color: currentColor;
+  transform: rotate(45deg);
+  border-radius: 0;
+}
+.incidents {
+  max-height: 112px;
+  overflow-y: auto;
+  background: linear-gradient(90deg, #ffb04c13, #ffb04c05 65%, transparent);
+  border-top: 1px solid #ffb04c55;
+}
+.incidents button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 16px;
+  width: 100%;
+  padding: 9px 14px;
+  font-size: 12px;
+  text-align: left;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.incidents button:hover,
+.incidents button.linked {
+  background: #ffb04c14;
+}
+.incidents button:focus-visible {
+  outline-offset: -2px;
+}
+.incidents b {
+  text-shadow: 0 0 8px #ffb04c80;
+}
+.incidents time {
+  color: var(--muted);
+}
+@media (max-width: 720px) {
+  .incidents button {
+    font-size: 11px;
+    gap: 8px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .incidents time {
+    display: none;
   }
 }

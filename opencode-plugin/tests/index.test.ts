@@ -130,6 +130,18 @@ describe("AgentSmithPlugin", () => {
     }
   })
 
+  test("tool attempts retain the invoking session without recording inputs", async () => {
+    const { hooks } = await createPluginHarness(tempDir)
+    await hooks["tool.execute.before"]?.(
+      { tool: "bash", sessionID: "active", callID: "private" },
+      { args: { command: "secret" } },
+    )
+    expect(readEvents(metricsFile)).toMatchObject([
+      { session_id: deriveSessionId("active"), event_type: "tool_attempt", metadata: { tool_name: "bash" } },
+    ])
+    expect(readFileSync(metricsFile, "utf8")).not.toMatch(/secret|private/)
+  })
+
   test("records SDK session errors, stops the original session and clears pending state", async () => {
     const { hooks, logs } = await createPluginHarness(tempDir)
     const sessionID = "failed-session"
