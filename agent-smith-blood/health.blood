@@ -1,0 +1,104 @@
+namespace smith
+
+@derive(std.Json)
+priv struct TelemetryHealth {
+    tool: str,
+    registration: str,
+    lastEvent: Option<str> = .None,
+    lastCall: Option<str> = .None,
+    observed: u64 = 0,
+    supported: u64 = 0,
+}
+
+// Health checks must never install or repoint a host bundle.
+priv fn health_root(home: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    host_checkout()? ?? "$home/.local/share/agent-smith/${host_asset_version()}"
+}
+
+priv fn health_registration(host: HostDiagnosis, home: str, root: str) -> str needs { std.sys.Fs } {
+    if host.status != "pass" { return host.status.clone() }
+    if host.host == "grok" {
+        if grok_plugin_source(home) == "$root/grok-plugin" { return "pass" }
+        return "unverified"
+    }
+    if host.host == "codex" {
+        let cfg = host_read("$home/.codex/config.toml")
+        if !codex_plugin_enabled(cfg) { return "fail" }
+        let state = host_get(host_get(cfg, "hooks"), "state")
+        let pre = host_get(state, "agent-smith@local-personal-plugins:.codex/hooks.json:pre_tool_use:0:0")
+        if host_str(pre, "trusted_hash").is_empty() && host_str(pre, "trusted_content_hash").is_empty() {
+            return "review-hooks"
+        }
+    }
+    "pass"
+}
+
+priv fn health_rows(db: u64, home: str, root: str, live: bool) -> Vec<TelemetryHealth>
+    needs { Sql, std.sys.Fs, std.sys.Env } fails { Error } {
+    let observations = if live {
+        """
+        SELECT d.tool,j.key AS kind,max(d.at) AS at,max(d.lastCall) AS lastCall
+          FROM days d LEFT JOIN json_each(d.recorded) j
+          WHERE d.firstAt >= (SELECT first FROM period) GROUP BY d.tool,j.key
+        """
+    } else {
+        """
+        SELECT tool,event_type AS kind,max(ts) AS at,
+          max(CASE WHEN event_type='tool_attempt' THEN ts END) AS lastCall
+          FROM event_fields WHERE event_type NOT IN ('analysis_run','demo_note') GROUP BY tool,event_type
+        """
+    }
+    let stmt = db_prepare(db, """
+        WITH seen AS ($observations), eligible AS (
+          SELECT json_extract(value,'$.tool') AS tool,m.key FROM metrics m,json_each(m.hosts)
+          WHERE m.key!='usage' AND json_extract(value,'$.support') IN ('limited','supported')
+        ), summary AS (SELECT tool,max(at) AS at,max(lastCall) AS lastCall FROM seen GROUP BY tool)
+        SELECT e.tool,s.at,s.lastCall,count(o.kind),count(*)
+        FROM eligible e LEFT JOIN summary s USING(tool) LEFT JOIN seen o ON o.tool=e.tool AND o.kind=e.key
+        WHERE ((SELECT tool FROM scope)='' OR e.tool=(SELECT tool FROM scope))
+          AND ((SELECT project FROM scope)='' OR s.at IS NOT NULL)
+        GROUP BY e.tool ORDER BY e.tool
+        """)?
+    defer Sql.finish(stmt)
+    let rows: Vec<TelemetryHealth> = []
+    while db_next(db,stmt)? {
+        let tool = db_column(stmt,0)
+        let host = doctor_host(tool,root,home)
+        rows.push(TelemetryHealth {
+            tool: move tool, registration: health_registration(host,home,root),
+            lastEvent: nonempty(db_column(stmt,1)), lastCall: nonempty(db_column(stmt,2)),
+            observed: Sql.integer(stmt,3).to_u64(), supported: Sql.integer(stmt,4).to_u64(),
+        })
+    }
+    rows
+}
+
+priv fn health_cli(args: Vec<str>, dir: str) -> u8
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, Error } {
+    for i in 1..args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.write_out("Usage: agent-smith health [--json]\n")?
+            return 0
+        }
+        if args[i] != "--json" { fail Error { message: "Unknown health argument: ${args[i]}" } }
+    }
+    let _ = rollup(dir,false)?
+    let db = db_open(std.path.join(dir, "rollup.db"))?
+    defer db_close(db)
+    dashboard_scope(db,ReportOptions {})?
+    let home = host_home()?
+    let rows = health_rows(db,home,health_root(home)?,false)?
+    if args.contains("--json") { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+    else {
+        for row in rows {
+            let status = match row.registration {
+                "skip" => "CLI not found",
+                "review-hooks" => "review /hooks",
+                _ => row.registration.clone(),
+            }
+            std.sys.Stdio.write_out("${host_label(row.tool)}  $status  ${row.observed}/${row.supported} hook types seen\n  Last event  ${row.lastEvent ?? "none"}  Last tool call  ${row.lastCall ?? "none"}\n")?
+        }
+    }
+    0
+}

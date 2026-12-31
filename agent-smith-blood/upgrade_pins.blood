@@ -1,0 +1,81 @@
+namespace smith
+
+// Only replace a unique, quoted path we actually found in a package list
+// or recognized adapter. Preserve comments, formatting and dotfile symlinks.
+priv struct BundlePin {
+    path: str,
+    root: str,
+    literal: str,
+    text: str,
+}
+
+priv enum PackageHost { Pi, OpenCode }
+
+priv fn package_pin(home: str, roots: Vec<str>, host: PackageHost) -> Option<BundlePin> needs { std.sys.Fs } {
+    let (path,field) = match host {
+        .Pi => ("$home/.pi/agent/settings.json","packages"),
+        .OpenCode => ("$home/.config/opencode/opencode.json","plugin"),
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let cursor = std.json.Cursor.new(text)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    let packages = doc.field(field) catch { std.json.Bad { .. } => return .None }
+    let found: Option<BundlePin> = .None
+    while (packages.next_elem() ?? .None) is .Some(item) {
+        let source = item.as_str() catch { std.json.Bad { .. } => continue }
+        let root = match host {
+            .Pi => host_resolve(std.path.parent(path) ?? ".",source),
+            .OpenCode => {
+                let plugin = open_plugin_path(home,path,source)
+                if !plugin.ends_with("/opencode-plugin") { continue }
+                std.path.parent(plugin) ?? ""
+            },
+        }
+        if !roots.contains(root) { continue }
+        // Preserve the original JSON spelling. Re-encoding the decoded path
+        // could match a different setting when the package uses escaped slashes.
+        if found.is_some() { return .None }
+        let bytes = item.raw() catch { std.json.Bad { .. } => return .None }
+        let literal = std.text.from_utf8_slice(bytes) ?? ""
+        found = .Some(BundlePin { path: path.clone(), root, literal, text: text.clone() })
+    }
+    if cursor.at_end() { found } else { .None }
+}
+
+priv fn update_pin(home: str, root: str, pin: BundlePin) -> InstallEdit
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let path = std.sys.Fs.resolve(pin.path)?
+    if !path.starts_with("${std.sys.Fs.resolve(home)?}/") || std.sys.Fs.stat(path)?.kind != .File {
+        fail Error { message: "Unsafe settings path" }
+    }
+    let base = "$home/.local/share/agent-smith"
+    let before = std.path.relative(base,pin.root)
+    let after = std.path.relative(base,root)
+    let from = pin.literal.clone()
+    if from.split(before).len() != 2 || pin.text.split(from).len() != 2 { fail Error { message: "Ambiguous package reference" } }
+    let next = pin.text.replace(from,from.replace(before,after))
+    if (std.sys.Fs.read_text(path) ?? "") != pin.text { fail Error { message: "Settings changed during upgrade" } }
+    let edit = install_publish(path,pin.text,next)?
+    if edit.changed && (std.sys.Fs.read_text(edit.backup) ?? "") != pin.text {
+        install_revert(edit)
+        fail Error { message: "Settings changed during upgrade" }
+    }
+    edit
+}
+
+priv fn update_pins(home: str, root: str, pins: Vec<BundlePin>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let edits: Vec<InstallEdit> = []
+    for pin in pins {
+        let edit = update_pin(home,root,pin) catch {
+            _ => {
+                for previous in edits { install_revert(previous) }
+                fail Error { message: "Could not safely update package paths. Check for changed or ambiguous settings." }
+            }
+        }
+        edits.push(move edit)
+    }
+    for edit in edits {
+        if !edit.backup.is_empty() { std.sys.Fs.remove(edit.backup)? }
+    }
+}

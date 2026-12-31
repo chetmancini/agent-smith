@@ -39,7 +39,11 @@ agent-smith install
 
 `agent-smith install` prepares the bundled integrations and prints the steps for all seven hosts. It leaves your host settings alone. Choose a host to connect, for example `agent-smith install --tool pi`. Codex, Grok and Antigravity also accept `--tool`. For Claude Code, Gemini CLI and OpenCode, follow the printed instructions. Restart the host and run `agent-smith doctor` to check its registration.
 
-Keep the executable in place. After an upgrade, rerun `agent-smith install` and reconnect the hosts you use to the new [versioned integration directory](agent-smith-blood/README.md#standalone-integrations). Your telemetry stays in `~/.config/agent-smith` or `METRICS_DIR`.
+### Upgrade the standalone CLI
+
+Run `agent-smith upgrade --check` to preview the latest stable release. Run `agent-smith upgrade` to download it, verify the archive, replace the executable in place and reconnect [managed integrations](agent-smith-blood/README.md#standalone-integrations). A running `agent-smith up` dashboard restarts at its existing address. A stopped dashboard stays stopped. Telemetry stays in `~/.config/agent-smith` or `METRICS_DIR`.
+
+Run `agent-smith upgrade --repair` to retry host setup with the installed version. Start fresh agent sessions and review any hook approvals. For older releases without `upgrade`, install the new executable at the same path first, then run `upgrade --repair`.
 
 ## Run from a checkout
 
@@ -62,6 +66,8 @@ Run `agent-smith up` to open the live dashboard. The native CLI starts it in the
 - `agent-smith down` stops it. Your bookmark works again after the next start.
 - On macOS, `agent-smith up --login` also enables startup at login. Use `agent-smith down --login` to stop it and disable login startup.
 - For a temporary, filtered dashboard, use `agent-smith open --live --tool codex` and press Ctrl+C to stop it.
+
+Expand **Telemetry health** under the live monitor to check registration, the latest event and tool call in UTC, and how many supported hook types have fired. It follows the scope passed to the dashboard at startup and refreshes every 30 seconds while open. Run `agent-smith health` or `agent-smith health --json` for all local history. A quiet host can be registered correctly. For example, a failure hook only fires if a call fails. Use `agent-smith doctor` for setup details and Codex `/hooks` to review pending approvals.
 
 Select an agent in the live monitor and choose **Replay**, or click a session number under **Sessions** in a live or saved dashboard. Scrub through recorded events, jump to the next issue or play at up to eight events per second. See [session replay](agent-smith-app/README.md#session-replay) for what the timeline can tell you.
 

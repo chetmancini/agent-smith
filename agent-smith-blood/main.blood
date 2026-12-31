@@ -21,7 +21,9 @@ priv fn usage() -> str {
         loop also accepts [--iterations N] [--include-unsafe]
       review [list [--all] | show ID | dismiss ID | approve ID | reopen ID | recover ID --inspected]
              [--tool HOST] [--repo-root PATH] [--format text|json]
+      upgrade [--check | --repair]  Update the native CLI and reconnect managed hosts
       install [--tool codex|pi|grok|antigravity] [--json]
+      health [--json]  Show registration and observed telemetry per host
       doctor [--repo-root PATH] [--json]
       refresh-schemas [--tool HOST] [--json]
       validate-agent-config | validate-schemas [--tool HOST] [--refresh] [--json]
@@ -114,6 +116,8 @@ priv fn run_cli(args: Vec<str>) -> u8
     let dir = if std.sys.Env.var("METRICS_DIR") is .Some(override_dir) { override_dir }
         else { std.path.join(host_home()?, ".config/agent-smith") }
     if dir.is_empty() { fail Error { message: "empty METRICS_DIR" } }
+    if command == "upgrade" { return upgrade_cli(args,dir)? }
+    if command == "health" { return health_cli(args, dir)? }
     if command == "up" || command == "down" { return dashboard_service(args, dir)? }
     if command == "emit" { return emit_cli(args, dir)? }
     if command == "paths" || command == "rollup" {

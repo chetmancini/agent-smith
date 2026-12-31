@@ -1,0 +1,124 @@
+namespace smith
+
+priv enum UpgradeHost {
+    Codex(str), Claude, Gemini, Grok(str), Antigravity(str), Pi(BundlePin), OpenCode(Vec<BundlePin>),
+}
+
+priv fn upgrade_label(host: UpgradeHost) -> str {
+    host_label(match host {
+        .Codex(_) => "codex", .Claude => "claude", .Gemini => "gemini", .Grok(_) => "grok",
+        .Antigravity(_) => "antigravity", .Pi(_) => "pi", .OpenCode(_) => "opencode",
+    })
+}
+
+priv fn upgrade_bundle(home: str, root: str, binary: str) -> bool needs { std.sys.Fs } {
+    let base = "$home/.local/share/agent-smith"
+    if (std.path.parent(root) ?? "") != base { return false }
+    native_dir(root,true) catch { Error { .. } | std.sys.IoError { .. } => return false }
+    let version = std.sys.Fs.read_text("$root/.agent-smith-bundle") ?? ""
+    (try release_version(version)).is_ok() && root.starts_with("$base/$version-") &&
+        (std.sys.Fs.read_link("$root/agent-smith-blood/agent-smith") ?? "") == binary
+}
+
+priv fn upgrade_codex(home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let link = std.sys.Fs.read_link("$home/.codex/plugins/agent-smith") ?? ""
+    if link.is_empty() || host_env("CODEX_HOME","$home/.codex") != "$home/.codex" { return "" }
+    let path = "$home/.codex/config.toml"
+    let cfg = host_read(path)
+    if cfg.is_null() && host_exists(path) { return "" }
+    if !codex_hooks_enabled(cfg) || !codex_plugin_enabled(cfg) { return "" }
+    link
+}
+
+priv fn upgrade_plan(home: str, binary: str) -> Vec<UpgradeHost> needs { std.sys.Fs, std.sys.Env } {
+    let plan: Vec<UpgradeHost> = []
+    let base = "$home/.local/share/agent-smith"
+    native_dir(base,true) catch { Error { .. } | std.sys.IoError { .. } => return plan }
+    let roots: Vec<str> = []
+    for entry in std.sys.Fs.list(base) ?? [] {
+        let root = "$base/${entry.name}"
+        if upgrade_bundle(home,root,binary) { roots.push(move root) }
+    }
+    if roots.is_empty() { return plan }
+
+    let codex = upgrade_codex(home)
+    if roots.contains(codex) { plan.push(.Codex(move codex)) }
+    let claude = "$home/.claude/plugins"
+    let market = host_get(host_get(host_read("$claude/known_marketplaces.json"),"agent-smith"),"source")
+    let plugins = host_get(host_read("$claude/installed_plugins.json"),"plugins")
+    let enabled = host_get(host_read("$home/.claude/settings.json"),"enabledPlugins")
+    if host_str(market,"source") == "directory" && roots.contains(host_str(market,"path")) &&
+        !host_get(plugins,"agent-smith@agent-smith").is_null() &&
+        (host_get(enabled,"agent-smith@agent-smith").as_bool() ?? true) { plan.push(.Claude) }
+
+    let gemini = host_read("${host_env("GEMINI_CLI_HOME","$home/.gemini")}/extensions/agent-smith/.gemini-extension-install.json")
+    let extension = host_str(gemini,"source")
+    if host_str(gemini,"type") == "link" && extension.ends_with("/gemini-extension") &&
+        roots.contains(std.path.parent(extension) ?? "") { plan.push(.Gemini) }
+    let grok = grok_plugin_source(home)
+    if grok.ends_with("/grok-plugin") && roots.contains(std.path.parent(grok) ?? "") { plan.push(.Grok(move grok)) }
+
+    let hooks = host_get(host_read("$home/.gemini/config/hooks.json"),"agent-smith")
+    if hooks.is_object() {
+        for root in roots {
+            if hooks == host_read("$root/antigravity/hooks.json") { plan.push(.Antigravity(root.clone())); break }
+        }
+    }
+    if package_pin(home,roots,.Pi) is .Some(pin) { plan.push(.Pi(move pin)) }
+    let pins: Vec<BundlePin> = []
+    let adapter = "$home/.config/opencode/plugins/agent-smith/index.js"
+    let text = std.sys.Fs.read_text(adapter) ?? ""
+    for root in roots {
+        if open_adapter_entry(home,root,text) is .Some(source) {
+            pins.push(BundlePin { path: adapter.clone(), root: root.clone(), literal: std.json.encode(source), text: text.clone() })
+            break
+        }
+    }
+    if package_pin(home,roots,.OpenCode) is .Some(pin) { pins.push(move pin) }
+    if !pins.is_empty() { plan.push(.OpenCode(move pins)) }
+    plan
+}
+
+// Grok keys local installations by path, but uninstalls by plugin name.
+// Installing the new path first would duplicate every hook.
+priv fn upgrade_grok(home: str, old: str, root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    if old == "$root/grok-plugin" { return }
+    if grok_plugin_source(home) != old { fail Error { message: "Grok registry changed" } }
+    let _ = upgrade_run(["grok","plugin","uninstall","agent-smith","--keep-data"],root)?
+    let _ = upgrade_run(["grok","plugin","install","$root/grok-plugin","--trust"],root) catch {
+        _ => {
+            let _ = upgrade_run(["grok","plugin","install",old.clone(),"--trust"],root) catch {
+                _ => fail Error { message: "Grok restore failed. Run agent-smith install --tool grok." }
+            }
+            fail Error { message: "Restored previous Grok plugin" }
+        }
+    }
+}
+
+priv fn upgrade_connect(host: UpgradeHost, home: str, root: str, binary: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    match host {
+        .Pi(pin) => update_pins(home,root,[pin.clone()])?,
+        .OpenCode(pins) => {
+            update_pins(home,root,pins)?
+            if std.sys.which("opencode",.BinaryOnly).is_some() { let _ = upgrade_run(["opencode","reload"],root)? }
+        },
+        .Codex(old) => {
+            if upgrade_codex(home) != old { fail Error { message: "Codex settings changed" } }
+            let _ = upgrade_run([binary.clone(),"install","--tool","codex","--json"],root)?
+            let _ = upgrade_run(["codex","plugin","add","agent-smith@local-personal-plugins","--json"],root)?
+        },
+        .Antigravity(old) => {
+            if host_get(host_read("$home/.gemini/config/hooks.json"),"agent-smith") != host_read("$old/antigravity/hooks.json") {
+                fail Error { message: "Antigravity hooks changed" }
+            }
+            let _ = upgrade_run([binary.clone(),"install","--tool","antigravity","--json"],root)?
+        },
+        .Claude => {
+            let _ = upgrade_run(["claude","plugin","marketplace","add",root.clone(),"--json"],root)?
+            let _ = upgrade_run(["claude","plugin","update","agent-smith@agent-smith","--json"],root)?
+        },
+        .Gemini => { let _ = upgrade_run(["gemini","extensions","link","$root/gemini-extension"],root)? },
+        .Grok(old) => upgrade_grok(home,old,root)?,
+    }
+}

@@ -11,6 +11,8 @@ priv struct DashboardReport {
 
 priv struct DashboardServer {
     db: u64,
+    root: str,
+    home: str,
     report: DashboardReport,
     boot: str,
     requested: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false),
@@ -19,7 +21,7 @@ priv struct DashboardServer {
     state: WatchState,
 }
 
-priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response needs { Sql } {
+priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]) -> http.Response needs { Sql, std.sys.Fs, std.sys.Env } {
     let origin = "http://${server.host}"
     if req.head.method != .Get || http.header_str_opt(req, rx, "host") != .Some(server.host.clone()) ||
         (http.header_str_opt(req, rx, "origin") ?? origin.clone()) != origin { return http.Response.status(403) }
@@ -32,6 +34,12 @@ priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]
         server.requested.store(true, .Relaxed)
         let page = dashboard_page(live_template(),snapshot)
         return http.Response.ok(move page).with_content_type("text/html; charset=utf-8")
+    }
+    if path == "${server.path}health" {
+        let rows = health_rows(server.db, server.home, server.root, true) catch {
+            Error { .. } => return http.Response.status(503)
+        }
+        return http.Response.ok(std.json.encode(rows)).with_content_type("application/json")
     }
     if path == "${server.path}replay" {
         let key = if http.header_str_opt(req, rx, "x-smith-channel") is .Some(channel) {
@@ -56,7 +64,7 @@ priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]
         .with_header("X-Smith-Revision", "${server.report.revision}")
 }
 
-priv layer DashboardHttp(server: DashboardServer): http.ConnHandler needs { Sql } {
+priv layer DashboardHttp(server: DashboardServer): http.ConnHandler needs { Sql, std.sys.Fs, std.sys.Env } {
     fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         let response = dashboard_reply(server, req, rx)
@@ -70,7 +78,7 @@ priv layer DashboardHttp(server: DashboardServer): http.ConnHandler needs { Sql 
 }
 
 priv fn dashboard_dispatch(server: DashboardServer, mut reactor: http.Reactor, transport: http.SocketTransport, now: http.Now)
-    needs { Sql, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     provide { DashboardHttp(server) } {
         http.Reactor.dispatch_handler_service_sockets(mut reactor, transport, now)?
     }
@@ -145,7 +153,9 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
     watch_poll(mut state, mut held, log, watch, true)?
     let _ = rollup(dir, false)?
     let report = dashboard_refresh(db, opts, state.monitor)?
+    let home = host_home()?
     let server = DashboardServer {
+        root: health_root(home)?, home: move home,
         db, report: move report, state: move state,
         boot: "${std.sys.Clock.wall().ns}", host: move host, path: move path,
     }

@@ -139,7 +139,7 @@ async function checkLive(program: Program) {
     file,
     `${[
       // Shift the public session number without allocating a channel in the live window.
-      event("session_start", "codex", "site", "2019-12-31T00:00:00Z").replace("private-session", "private-older"),
+      event("tool_attempt", "codex", "site", "2019-12-31T00:00:00Z").replace("private-session", "private-older"),
       event("session_start", "claude"),
       event("session_start", "codex", "other"),
       event("session_start"),
@@ -181,6 +181,10 @@ async function checkLive(program: Program) {
     assert.equal(initial.length, 1);
     assert.equal(initial[0].agent, "codex");
     assert.equal(initial[0].project, "site");
+    const initialHealth = await (await request("health")).json();
+    assert.equal(initialHealth.length, 1);
+    assert.equal(initialHealth[0].lastCall, null, "old calls must stay outside the dashboard window");
+    assert.equal(initialHealth[0].observed, 1);
     appendFileSync(file, event("tool_attempt"));
     await Bun.sleep(650);
     assert.deepEqual(await read(1), []);
@@ -206,6 +210,22 @@ async function checkLive(program: Program) {
     assert(!snapshotText.includes("private"));
     const fresh = JSON.parse(snapshotText);
     assert.deepEqual(fresh.scope, { tool: "codex", project: "site", days: 2 });
+    assert(html.includes("Telemetry health"));
+    assert.equal((await request("health", { Origin: "https://example.org" })).status, 403);
+    assert.equal((await request("../health")).status, 404);
+    const health = await request("health");
+    assert.equal(health.headers.get("cache-control"), "no-store");
+    const rows = await health.json();
+    assert.deepEqual(rows, [
+      {
+        tool: "codex",
+        registration: "skip",
+        lastEvent: fresh.activity[0].at,
+        lastCall: new Date(changes[0].at).toISOString(),
+        observed: 2,
+        supported: 7,
+      },
+    ]);
     assert.equal(fresh.activity.length, 1);
     assert.equal(fresh.activity[0].calls, 1);
     assert.equal(fresh.activity[0].events, 3);

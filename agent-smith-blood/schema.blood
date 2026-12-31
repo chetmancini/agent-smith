@@ -28,15 +28,6 @@ pub fn host_schema_path(tool: str) -> str needs { std.sys.Env } fails { Error } 
     schema_path(host_definition(tool)?)?
 }
 
-priv fn schema_download(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
-    let cmd = std.sys.command("curl")
-    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--max-time", "30", "--max-filesize", "16777216", url.clone()]
-    let result = std.sys.Process.run_status(cmd)?
-    if result.status != .Code(0) { fail Error { message: "failed to fetch $url: ${result.stderr.trim()}" } }
-    let _ = host_parse(result.stdout, false)?
-    result.stdout
-}
-
 @derive(std.Json)
 priv struct HostCache {
     tool: str,
@@ -62,10 +53,13 @@ priv fn schema_cache(tool: str, refresh: bool, full_refresh: bool, configs: Vec<
         let body = if host.remote.is_empty() {
             let raw = host_asset("schemas/$file")?
             std.json.encode_pretty(host_parse(raw, false)?)
-        } else { schema_download(url)? }
+        } else {
+            let (raw, _) = host_download_json(url)?
+            raw
+        }
         std.sys.Fs.make_dir_all(dir)?
         if models_needed {
-            let models = schema_download("https://models.dev/model-schema.json")?
+            let (models, _) = host_download_json("https://models.dev/model-schema.json")?
             std.sys.write_text(reference, models)?
         }
         let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")

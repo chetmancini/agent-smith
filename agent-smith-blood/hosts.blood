@@ -156,6 +156,15 @@ pub fn host_keys(v: std.json.Value) -> Vec<str> {
     out
 }
 
+priv fn host_download_json(url: str) -> (str, std.json.Value) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-fsSL", "--proto", "=https", "--max-time", "30", "--max-filesize", "16777216", url.clone()]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail Error { message: "failed to fetch $url: ${result.stderr.trim()}" } }
+    let parsed = host_parse(result.stdout, false)?
+    (result.stdout, parsed)
+}
+
 pub fn host_read(path: str) -> std.json.Value needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(path) catch { std.Malformed { .. } | std.sys.IoError { .. } => return .Null }
     host_parse(raw, path.ends_with(".toml")) ?? .Null

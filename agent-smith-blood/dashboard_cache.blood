@@ -14,7 +14,7 @@ priv fn live_cache_open(db: u64, opts: ReportOptions) needs { Sql } fails { Erro
         CREATE TEMP TABLE history(seq INTEGER PRIMARY KEY,sid,project,at);
         CREATE UNIQUE INDEX history_sid ON history(sid,coalesce(project,''),project IS NULL);
         CREATE TEMP TABLE days(seq INTEGER PRIMARY KEY,sid,tool,project,firstAt,at,events,calls,
-          issues,subagents,clarifications,compressions,signals,tools,recorded);
+          issues,subagents,clarifications,compressions,signals,tools,recorded,lastCall);
         CREATE INDEX days_sid ON days(sid);
         CREATE TEMP TABLE problems(seq INTEGER PRIMARY KEY,sid,tool,project,at,issue,operation,detail);
         CREATE INDEX problems_sid ON problems(sid);
@@ -68,7 +68,8 @@ priv fn live_cache_update(db: u64, opts: ReportOptions) needs { Sql } fails { Er
     }
     dashboard_index_rows(db, opts.days > 0)?
     db_exec(db, """
-        CREATE TEMP TABLE activity AS SELECT ${dashboard_day_fields()}
+        CREATE TEMP TABLE activity AS SELECT ${dashboard_day_fields()},
+          max(CASE WHEN r.kind='tool_attempt' THEN r.at END) AS lastCall
           FROM raw r GROUP BY r.sid,r.project,substr(r.at,1,10);
         CREATE UNIQUE INDEX activity_seq ON activity(seq);
         """)?
@@ -77,7 +78,7 @@ priv fn live_cache_update(db: u64, opts: ReportOptions) needs { Sql } fails { Er
     // id as the stable tie-breaker when merging batches into the next snapshot.
     db_exec(db, """
         INSERT INTO days SELECT r.eid,a.sid,a.tool,a.project,a.firstAt,a.at,a.events,a.calls,
-          a.issues,a.subagents,a.clarifications,a.compressions,a.signals,a.tools,a.recorded
+          a.issues,a.subagents,a.clarifications,a.compressions,a.signals,a.tools,a.recorded,a.lastCall
           FROM decorated a JOIN raw r ON r.seq=a.seq;
         INSERT INTO problems SELECT eid,sid,tool,project,at,issue,operation,detail
           FROM raw WHERE issue IS NOT NULL;

@@ -125,6 +125,8 @@ function parseCodexConfig(text: string) {
   try {
     return Bun.TOML.parse(text) as {
       features?: { hooks?: boolean; codex_hooks?: boolean };
+      plugins?: Record<string, { enabled?: boolean }>;
+      hooks?: { state?: Record<string, { trusted_hash?: string; trusted_content_hash?: string }> };
       projects?: Record<string, { trust_level?: string }>;
     };
   } catch {
@@ -736,6 +738,32 @@ export function runDoctor(options?: { repoRoot?: string; env?: NodeJS.ProcessEnv
     overallStatus,
     hosts,
   };
+}
+
+export function healthRegistration(host: DoctorHostResult, root: string) {
+  if (host.status !== "pass") return host.status;
+  const home = homeDir(process.env);
+  if (host.host === "codex") {
+    const cfg = parseCodexConfig(readText(join(home, ".codex/config.toml")) ?? "");
+    if (cfg?.plugins?.["agent-smith@local-personal-plugins"]?.enabled === false) return "fail";
+    const pre = cfg?.hooks?.state?.["agent-smith@local-personal-plugins:.codex/hooks.json:pre_tool_use:0:0"];
+    if (!pre?.trusted_hash && !pre?.trusted_content_hash) return "review-hooks";
+  }
+  if (host.host === "grok") {
+    const registry = readJson(join(home, ".grok/installed-plugins/registry.json")) as {
+      repos?: Record<string, { kind?: { type?: string; source_path?: string }; plugins?: Record<string, unknown> }>;
+    } | null;
+    const installed = Object.values(registry?.repos ?? {}).filter((repo) => repo?.plugins?.["agent-smith"] != null);
+    const [repo] = installed;
+    if (
+      installed.length !== 1 ||
+      repo.kind?.type !== "Local" ||
+      repo.kind.source_path !== join(root, "grok-plugin") ||
+      Object.keys(repo.plugins ?? {}).length !== 1
+    )
+      return "unverified";
+  }
+  return "pass";
 }
 
 function doctorStatusTone(status: DoctorStatus): "success" | "warning" | "danger" | "muted" {

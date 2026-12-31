@@ -1,0 +1,55 @@
+namespace smith
+
+// Registration readers shared by doctor, health and upgrade. Never load or
+// execute plugin code when discovering local registrations.
+priv fn codex_hooks_enabled(cfg: std.json.Value) -> bool {
+    let features = host_get(cfg, "features")
+    host_get(features, "hooks").as_bool() ?? (host_get(features, "codex_hooks").as_bool() ?? true)
+}
+
+priv fn codex_plugin_enabled(cfg: std.json.Value) -> bool {
+    let plugin = host_get(host_get(cfg,"plugins"),"agent-smith@local-personal-plugins")
+    host_get(plugin,"enabled").as_bool() ?? true
+}
+
+// Grok uninstalls by name. Ambiguous or shared repositories cannot be
+// attributed to a single standalone installation.
+priv fn grok_plugin_source(home: str) -> str needs { std.sys.Fs } {
+    let repos = host_get(host_read("$home/.grok/installed-plugins/registry.json"),"repos")
+    let source = ""
+    for key in host_keys(repos) {
+        let repo = host_get(repos,key)
+        let plugins = host_get(repo,"plugins")
+        if host_get(plugins,"agent-smith").is_null() { continue }
+        let kind = host_get(repo,"kind")
+        if !source.is_empty() || host_str(kind,"type") != "Local" || plugins.len() != 1 { return "" }
+        source = host_str(kind,"source_path")
+        if source.is_empty() { return "" }
+    }
+    source
+}
+
+priv fn open_plugin_path(home: str, config: str, name: str) -> str {
+    let raw = std.text.strip_prefix(name, "file:") ?? name.clone()
+    let expanded = if raw.starts_with("~/") { "$home/${raw[2..raw.len()]}" } else { raw }
+    if expanded == "~" { std.path.normalize(home) } else { host_resolve(std.path.parent(config) ?? ".", expanded) }
+}
+
+priv fn open_adapter_entry(home: str, root: str, source: str) -> Option<str> needs { std.sys.Fs } {
+    let entry = "$root/opencode-plugin/dist/index.js"
+    if source.is_empty() || !host_exists(entry) { return .None }
+    let relative = std.text.strip_prefix(entry, "$home/") ?? ""
+    let linked: Option<str> = .None
+    let identified = false
+    let loaded = false
+    for raw in source.split("\n") {
+        let line = raw.trim()
+        if line == "id: \"agent-smith\"," { identified = true }
+        if line == "const { AgentSmithPlugin } = await import(pathToFileURL(entry).href)" { loaded = true }
+        if line == "const entry = \"$entry\"" { linked = .Some(entry.clone()) }
+        if !relative.is_empty() && line == "const entry = join(homedir(), \"$relative\")" {
+            linked = .Some(relative.clone())
+        }
+    }
+    if identified && loaded { linked } else { .None }
+}

@@ -218,6 +218,7 @@ blood-test: blood-build
 	cd agent-smith-blood && $(APP_BUN) compare.ts && $(APP_BUN) dashboard-compare.ts
 	cd agent-smith-blood && $(APP_BUN) hosts-parity.ts && $(APP_BUN) automation-parity.ts
 	cd agent-smith-blood && $(APP_BUN) live-parity.ts && $(APP_BUN) standalone-parity.ts
+	cd agent-smith-blood && $(APP_BUN) upgrade-parity.ts
 	cd agent-smith-blood && $(APP_BUN) test native-hooks.test.ts
 	AGENT_SMITH_RUNTIME=blood AGENT_SMITH_BLOOD_BIN="$(CURDIR)/$(NATIVE_CLI)" $(BATS) --print-output-on-failure tests/hooks tests/scripts/schema_tools.bats tests/scripts/codex_hook_layout.bats
 	AGENT_SMITH_RUNTIME=auto AGENT_SMITH_BLOOD_BIN= $(BATS) --print-output-on-failure tests/scripts/runtime.bats

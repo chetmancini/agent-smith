@@ -68,6 +68,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
   const issues: Issue[] = [];
   const failures = new Set<string>();
   const sessions = new Map<number, number>();
+  const lastCalls = new Map<string, string>();
   const replay: NonNullable<Snapshot["replay"]> = {};
   const record = projection.format === "html" || projection.format === "live";
   for (const row of rows) {
@@ -113,6 +114,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
     const operation = typeof row.operation === "string" ? row.operation.trim().slice(0, 80) : "";
     if (kind === "tool_attempt") {
       item.calls++;
+      if (projection.format === "live") lastCalls.set(tool, at);
       const label = operation || "Unknown tool";
       item.tools[label] = (item.tools[label] ?? 0) + 1;
     }
@@ -172,12 +174,13 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
     capabilities: capabilitiesFor([...tools].sort()),
   };
   if ("from" in window) {
+    for (const [tool, at] of lastCalls) if (at < window.from) lastCalls.delete(tool);
     for (const id of Object.keys(replay).map(Number)) {
       replay[id] = replay[id].filter(([at]) => at >= window.from);
       if (!replay[id].length) delete replay[id];
     }
   }
-  return { snapshot, replay, sessions };
+  return { snapshot, replay, sessions, lastCalls };
 }
 
 function collectReport(paths: AgentSmithPaths, scope: Scope, details: boolean, projection: Projection) {

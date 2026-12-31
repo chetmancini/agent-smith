@@ -10,6 +10,8 @@ import monoLicense from "./fonts/ibm-plex-mono-OFL.txt" with { type: "text" };
 import portrait from "./intercept.jpg.base64" with { type: "text" };
 import { type Snapshot, selectWindow, summarizeWindow } from "./model";
 import { channels, createFeed, monitorCapacity } from "./feed";
+import { mountHealth } from "./health";
+import healthCss from "./health.css" with { type: "text" };
 import { monitor } from "./monitor";
 import monitorCss from "./monitor.css" with { type: "text" };
 import replayCss from "./replay.css" with { type: "text" };
@@ -29,7 +31,8 @@ export function dashboardDocument(serializedSnapshot: string, live = false): str
   const setup = live
     ? `
     const feed = (${createFeed.toString()})(${channels.toString()}, ${monitorCapacity});
-    const panel = (${monitor.toString()})(feed, replay);`
+    const panel = (${monitor.toString()})(feed, replay);
+    (${mountHealth.toString()})(panel);`
     : "";
   // Keep telemetry out of executable source and prevent a literal HTML end tag inside JSON.
   const payload = serializedSnapshot.replaceAll("<", "\\u003c");
@@ -44,7 +47,7 @@ ${reportCss}
 ${crtCss}
 ${css}
 ${replayCss}
-${live ? monitorCss.replace("PORTRAIT", portrait.trim()) : ""}</style></head>
+${live ? monitorCss.replace("PORTRAIT", portrait.trim()) + healthCss : ""}</style></head>
 <body class="intercept"><div class="glass" aria-hidden="true"></div>
 <header><div class="wrap">
   <div class="brand identity"><svg viewBox="0 0 42 40" fill="currentColor" aria-hidden="true"><path d="M0 1h42l-4 7H13l10 12-10 12h29l-4 7H0l15-19z"/><path d="M22 12h16l-3 5H26zm4 11h12l-3 5H22z"/></svg><strong data-text="Agent Smith">Agent Smith</strong></div>

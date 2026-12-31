@@ -1,0 +1,174 @@
+namespace smith
+
+priv fn release_version(version: str) -> Vec<u64> fails { Error } {
+    let numbers: Vec<u64> = []
+    for part in version.split(".") {
+        let n = std.num.parse_u64(part) ?? 0
+        if "$n" != part { fail Error { message: "Invalid release version" } }
+        numbers.push(n)
+    }
+    if numbers.len() != 3 { fail Error { message: "Expected a stable major.minor.patch release" } }
+    numbers
+}
+
+priv fn release_newer(version: str, installed: str) -> bool fails { Error } {
+    let target = release_version(version)?
+    let current = release_version(installed)?
+    for i in 0..3 {
+        if target[i] != current[i] { return target[i] > current[i] }
+    }
+    false
+}
+
+priv fn upgrade_run(argv: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 150000000000
+    cmd.cwd = cwd.clone()
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail Error { message: "${argv[0]} ${argv[1]} failed" } }
+    result.stdout.trim()
+}
+
+priv fn release_latest() -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let (_, release) = host_download_json("https://api.github.com/repos/chetmancini/agent-smith/releases/latest")?
+    let tag = host_str(release, "tag_name")
+    std.text.strip_prefix(tag,"v") ?? ""
+}
+
+priv fn release_download(stage: str, version: str, file: str, limit: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let url = "https://github.com/chetmancini/agent-smith/releases/download/v$version/$file"
+    let _ = upgrade_run(["curl","-q","-fsSL","--proto","=https","--proto-redir","=https","--max-time","120",
+        "--max-filesize",limit.clone(),"-o",file.clone(),url],stage) catch {
+        _ => fail Error { message: "Could not download $file. Check that release assets are available." }
+    }
+}
+
+priv fn release_stage(stage: str, version: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let platform = "${upgrade_run(["uname","-s"],stage)?}-${upgrade_run(["uname","-m"],stage)?}"
+    if platform != "Darwin-arm64" && platform != "Linux-x86_64" && platform != "Linux-aarch64" {
+        fail Error { message: "No native release for $platform" }
+    }
+    let file = "agent-smith-$version-$platform.tar.gz"
+    release_download(stage,version,"$file.sha256","1024")?
+    release_download(stage,version,file,"67108864")?
+    let digest = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read("$stage/$file")?))
+    let checksum = std.sys.Fs.read_text("$stage/$file.sha256") ?? ""
+    if checksum.trim() != "$digest  $file" { fail Error { message: "Release SHA-256 checksum mismatch" } }
+    let _ = upgrade_run(["tar","-xzf",file,"agent-smith"],stage)?
+    let candidate = "$stage/agent-smith"
+    if std.sys.Fs.stat(candidate)?.kind != .File ||
+        upgrade_run([candidate.clone(),"--version"],stage)? != "agent-smith $version (Blood)" {
+        fail Error { message: "Downloaded executable does not match the release" }
+    }
+    candidate
+}
+
+priv fn upgrade_prepare(binary: str, home: str, version: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let result = upgrade_run([binary.clone(),"install","--json"],home)?
+    let root = host_str(host_parse(result,false)?,"repoRoot")
+    if !upgrade_bundle(home,root,binary) || (std.sys.Fs.read_text("$root/.agent-smith-bundle") ?? "") != version {
+        fail Error { message: "Could not verify the installed host bundle" }
+    }
+    root
+}
+
+// Stage on the same filesystem. Keep the old executable until the new one
+// has prepared and validated its own versioned host assets.
+priv fn upgrade_swap(binary: str, home: str, version: str)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let parent = std.path.parent(binary) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed(binary)
+    let stage = "$parent/.agent-smith-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(stage,448)?
+    let cleanup = true
+    defer { if cleanup { let _ = try std.sys.Fs.remove_tree(stage) } }
+    let candidate = release_stage(stage,version)?
+    std.sys.Fs.exchange(candidate,binary)?
+    let root = upgrade_prepare(binary,home,version) catch {
+        _ => {
+            std.sys.Fs.exchange(candidate,binary) catch {
+                _ => {
+                    cleanup = false
+                    fail Error { message: "Rollback failed. Previous binary retained at $candidate" }
+                }
+            }
+            fail Error { message: "Bundle setup failed. Restored the previous executable." }
+        }
+    }
+    root
+}
+
+priv fn upgrade_reconnect(plan: Vec<UpgradeHost>, home: str, root: str, binary: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let ok = true
+    for host in plan {
+        let label = upgrade_label(host)
+        upgrade_connect(host,home,root,binary) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("$label could not reconnect. $message")
+                ok = false
+                continue
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("$label could not reconnect. Check its CLI and settings.")
+                ok = false
+                continue
+            }
+        }
+        std.sys.Stdio.write_out("$label reconnected.\n")?
+    }
+    ok
+}
+
+priv fn upgrade_cli(args: Vec<str>, dir: str) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("Usage: agent-smith upgrade [--check | --repair]\nCheck previews the latest stable release. Repair reconnects installed integrations without downloading Agent Smith.\n")?
+        return 0
+    }
+    let mode = args.get(1) ?? ""
+    if args.len() > 2 || (args.len() == 2 && mode != "--check" && mode != "--repair") {
+        fail Error { message: "Use upgrade [--check | --repair]" }
+    }
+    if mode != "--check" && host_checkout()?.is_some() { fail Error { message: "Run upgrade from the installed standalone binary outside checkout mode." } }
+    let home = host_home()?
+    let binary = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let version = if mode == "--repair" { smith_version() } else { release_latest()? }
+    if mode != "--repair" && !release_newer(version,smith_version())? {
+        std.sys.Stdio.write_out("Agent Smith ${smith_version()} is current or newer than $version.\n")?
+        return 0
+    }
+    if mode == "--check" {
+        std.sys.Stdio.write_out("Agent Smith ${smith_version()} → $version\n")?
+        for host in upgrade_plan(home,binary) { std.sys.Stdio.write_out("Reconnect ${upgrade_label(host)}\n")? }
+        if dashboard_active(dir)? { std.sys.Stdio.write_out("Restart dashboard\n")? }
+        return 0
+    }
+    let parent = std.path.parent(binary) ?? "."
+    native_dir(parent,false)?
+    std.sys.Fs.with_lock("$parent/.agent-smith-upgrade.lock", .ExclusiveNonBlocking) {
+        if upgrade_run([binary.clone(),"--version"],home)? != "agent-smith ${smith_version()} (Blood)" {
+            fail Error { message: "The installed version changed. Retry the upgrade." }
+        }
+        let plan = upgrade_plan(home,binary)
+        let root = if mode == "--repair" { upgrade_prepare(binary,home,version)? } else { upgrade_swap(binary,home,version)? }
+        std.sys.Stdio.write_out("Agent Smith $version installed.\n")?
+        let ok = upgrade_reconnect(plan,home,root,binary)?
+        if dashboard_restart(dir,binary)? { std.sys.Stdio.write_out("Dashboard restarted.\n")? }
+        if !ok { fail Error { message: "Upgrade partially complete. Run agent-smith doctor and retry with agent-smith upgrade --repair." } }
+        if !plan.is_empty() { std.sys.Stdio.write_out("Start new host sessions and review any pending hook approvals.\n")? }
+        0
+    }?
+}
+
+test "stable upgrades compare components numerically and reject malformed tags" {
+    assert release_newer("0.10.0","0.9.9")?
+    assert !release_newer("0.10.0","1.0.0")?
+    assert !release_newer("1.0.0","1.0.0")?
+    assert (try release_version("0.11.0-rc")).is_err()
+    assert (try release_version("0.11.0/other")).is_err()
+}

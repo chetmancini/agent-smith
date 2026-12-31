@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { telemetryHealth } from "./health";
 import { sessionKey, watchProject } from "../store";
 import { watchEvents } from "../watch";
 import type { Scope } from "./model";
@@ -49,6 +50,7 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
           ? Response.json(steps, { headers: { ...headers, "X-Smith-Revision": String(report.revision) } })
           : new Response(null, { status: 404 });
       }
+      if (url.pathname === `${path}health`) return Response.json(telemetryHealth(report), { headers });
       if (url.pathname === `${path}snapshot`) return Response.json(report.snapshot, { headers });
       if (url.pathname === path)
         return new Response(renderHtml(report.snapshot, true), {

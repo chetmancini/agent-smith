@@ -1,0 +1,86 @@
+.monitor .health {
+  border-top: 1px solid #456354;
+  color: #aac6b7;
+  font-size: 12px;
+  padding: 0 16px;
+}
+.health summary {
+  color: #bee2cd;
+  text-transform: uppercase;
+  cursor: pointer;
+  letter-spacing: 0.14em;
+  padding-block: 12px;
+}
+.health summary:hover,
+.health summary:focus-visible {
+  color: #ffcd8f;
+}
+.health-body {
+  overflow-x: auto;
+}
+.health-body table {
+  width: 100%;
+  white-space: nowrap;
+  border-collapse: collapse;
+  font: inherit;
+}
+.health-body th,
+.health-body td {
+  padding: 6px 14px 6px 0;
+  text-align: left;
+  border-bottom: 1px solid #233b31;
+}
+.health-body th {
+  color: #d6f2df;
+}
+.health-body [data-state] {
+  color: #ffbd7d;
+}
+.health-body [data-state="pass"] {
+  color: #88efb2;
+}
+.health-body [data-state="skip"] {
+  color: #9db1ac;
+}
+
+.monitor .health p {
+  padding: 10px 0 14px;
+  line-height: 1.6;
+}
+@media (max-width: 760px) {
+  .health-body thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    overflow: hidden;
+  }
+  .health-body tbody,
+  .health-body table {
+    display: block;
+  }
+  .health-body tbody tr {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    align-items: baseline;
+    gap: 5px 8px;
+    padding-block: 10px;
+    border-top: 1px solid #395748;
+  }
+  .health-body tbody :is(td, th) {
+    padding: 0;
+    border: 0;
+  }
+  .health-body td:last-child {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .health-body td[data-label] {
+    display: flex;
+    grid-column: 1 / -1;
+    justify-content: space-between;
+  }
+  .health-body td[data-label]::before {
+    content: attr(data-label);
+    color: #92ad9f;
+  }
+}
