@@ -111,9 +111,13 @@ Reports include project names, tools, timestamps and recommendation titles. Sess
 
 The monitor shows the latest warning per channel. Select its **Replay** button to open the triggering event without changing the pinned channel. Detection runs locally over the monitor buffer, within a single session, project and run.
 
-- **Struggling** flags three failed calls, two permission denials or two compactions within two minutes, or a reported test failure loop. Matching tool and command failures with a shared call ID count once. Another attempt of the same operation between failures suggests a possible retry. The commands may differ.
+- **Struggling** flags three failed calls in two minutes. Two failures are enough when the operation, recorded target and error evidence match. A tool failure and command failure with the same call ID count once. Two permission denials for the same operation or two completed compactions in two minutes also trigger a warning.
+- A test failure loop, session error or stop failure triggers an immediate warning. A stop normally ends live warnings. An explicit error remains visible for two minutes even when the host immediately reports a stop.
 - **Stalled?** means the monitor saw a tool attempt, then a failure burst or test loop, followed by at least two quiet minutes. The agent might still be working. This warning expires after 15 minutes. Silence alone leaves a channel **Idle**.
-- A stop, end or new session clears the warning. Recorded recovery also clears the corresponding warning. Missing history, unreported events and disconnected monitors limit what the dashboard can infer.
+
+Expand **Recovery watch** to see unresolved and recovered incidents, possible retries and elapsed time since the first failure. Select a row to replay the triggering event. The list shows up to 20 incidents, unresolved first, from the current run of each channel within the last 15 minutes and the 2,048-event buffer. Compaction warnings expire without a recovery record.
+
+A matching tool success, test recovery or permission grant closes the corresponding incident. Every affected target in a mixed burst needs a success. OpenCode reports a successful Bash retry when the same command and working directory produce an explicit zero exit after a recorded failure. The live feed uses opaque numbers to compare commands, paths, errors and call IDs. Some hosts omit targets or successful calls. **Unresolved** means the monitor has no matching recovery evidence. A retry, quiet period or stop alone cannot establish success.
 
 ### Session replay
 

@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { AgentSmithEvent } from "../events";
 import { telemetryHealth } from "./health";
 import { sessionKey, watchProject } from "../store";
 import { watchEvents } from "../watch";
@@ -6,6 +7,42 @@ import type { Scope } from "./model";
 import { collectLiveDashboard, safeLabel } from "./data";
 import { renderHtml } from "./html";
 import { monitorCapacity, type MonitorEvent } from "./feed";
+
+function monitorEvidence() {
+  const labels = new Map<string, { first: number; last: number }>();
+  const string = (value: unknown) => (typeof value === "string" ? value : "");
+  const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return (event: AgentSmithEvent, id: number, project: string, seq: number) => {
+    const meta = event.metadata;
+    const failure = event.event_type === "tool_failure" || event.event_type === "command_failure";
+    const toolEvent = failure || event.event_type === "tool_attempt" || event.event_type === "tool_success";
+    const raw = string(failure ? meta.tool_use_id : meta.retry_of);
+    const label = (field: string, value: string) => {
+      if (!value) return 0;
+      const key = JSON.stringify([id, project, field, value]);
+      const first = labels.get(key)?.first ?? seq;
+      labels.delete(key);
+      labels.set(key, { first, last: seq });
+      return first;
+    };
+    const call = toolEvent && raw ? label("call", hash(raw)) : 0;
+    const command = string(meta.command);
+    const path = string(meta.file_path);
+    const target = toolEvent && (command || path) ? label("target", hash(command, path)) : 0;
+    const error = string(meta.error);
+    const stderr = string(meta.stderr_snippet);
+    const code = typeof meta.exit_code === "number" ? String(meta.exit_code) : string(meta.exit_code);
+    const signature =
+      failure && (error || stderr || (code && target)) ? label("failure", hash(error, stderr, code)) : 0;
+    // Insertion order tracks last use. A single hit can own several labels.
+    for (const [key, ref] of labels) {
+      if (ref.last > seq - monitorCapacity) break;
+      labels.delete(key);
+    }
+
+    return { call, target, signature };
+  };
+}
 
 // The browser gets only projected events and a process-local channel number.
 // Scope the server before sending any data, even when the browser clears its filters.
@@ -15,7 +52,7 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
   const path = `/${randomUUID()}/`;
   const events: MonitorEvent[] = [];
   const ids = new Map<string, number>();
-  const calls = new Map<string, { first: number; last: number }>();
+  const evidence = monitorEvidence();
   let seq = 0;
   const refresh = () => ({ ...collectLiveDashboard(scope, details, ids), revision: seq });
   let report = refresh();
@@ -92,21 +129,10 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
       const id = ids.get(key) ?? ids.size + 1;
       ids.set(key, id);
       const project = watchProject(event) ?? "";
-      const raw = event.metadata.tool_use_id;
-      const failure = event.event_type === "tool_failure" || event.event_type === "command_failure";
-      let call = 0;
-      if (failure && typeof raw === "string" && raw) {
-        const key = JSON.stringify([id, project, raw]);
-        call = calls.get(key)?.first ?? seq + 1;
-        calls.delete(key);
-        calls.set(key, { first: call, last: seq + 1 });
-      }
-      // Insertion order tracks the last reference. One event leaves per append.
-      const oldest = calls.entries().next().value;
-      if (oldest && oldest[1].last <= seq + 1 - monitorCapacity) calls.delete(oldest[0]);
+      seq++;
       events.push({
-        seq: ++seq,
-        call,
+        seq,
+        ...evidence(event, id, project, seq),
         compactionStart:
           (event.tool === "opencode" &&
             event.event_type === "context_compression" &&

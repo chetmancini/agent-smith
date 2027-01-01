@@ -31,12 +31,15 @@ export function replayFrames(steps: ReplayStep[], issues: ReadonlySet<string>, v
       const retry = kind === "tool_attempt" && !!operation && failed.delete(key);
       if (operation && (kind === "tool_failure" || kind === "command_failure")) failed.add(key);
       if (kind === "tool_success") failed.delete(key);
-      const tone = issue ? "fault" : retry ? "retry" : kind === "test_recovered" ? "recovery" : "normal";
+      const recovery = kind === "test_recovered" || kind === "tool_success";
+      const tone = issue ? "fault" : retry ? "retry" : recovery ? "recovery" : "normal";
       const label = retry
         ? "Possible retry"
         : kind === "test_recovered"
           ? "Tests passed after loop"
-          : kind.replaceAll("_", " ");
+          : kind === "tool_success"
+            ? "Tool succeeded"
+            : kind.replaceAll("_", " ");
       return { at, project, label, operation, tone, issue };
     });
   const start = view.trigger

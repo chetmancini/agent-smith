@@ -251,7 +251,7 @@ test "monitor marks only legacy OpenCode compaction starts without forwarding me
 test "monitor keeps paired failures private and evicts their references with the last occurrence" {
     let m = Monitor {}
     let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "codex", session_id: "one",
-        event_type: "tool_failure", metadata: std.json.Value.parse(r#"{"tool_use_id":"secret"}"#)? }
+        event_type: "tool_failure", metadata: std.json.Value.parse(r#"{"tool_use_id":"secret","error":"secret error","command":"secret command"}"#)? }
     monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
     event.event_type = "command_failure"
     monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
@@ -262,14 +262,19 @@ test "monitor keeps paired failures private and evicts their references with the
     assert m.ring[1].hit.call == 1
     assert m.ring[2].hit.call == 3
     assert m.ring[3].hit.call == 4
+    assert m.ring[1].hit.signature == 1
+    assert m.ring[1].hit.target == 1
+    assert m.ring[2].hit.target == 3
+    assert m.ring[3].hit.signature == 4
+    event.metadata = std.json.Value.parse("{}")?
     assert !monitor_events(m, 0).contains("secret")
     event.event_type = "tool_attempt"
     for _ in 3..monitor_capacity() {
         monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
     }
-    assert m.calls.len() == 3
+    assert m.labels.len() == 9
     for _ in 0..3 {
         monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "invalid fixture" })
     }
-    assert m.calls.len() == 0
+    assert m.labels.len() == 0
 }

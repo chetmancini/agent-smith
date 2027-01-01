@@ -277,6 +277,42 @@ async function checkLive(program: Program) {
     }
     assert.deepEqual(await (await request("replay", headers)).json(), steps);
     assert.deepEqual(await (await request("replay", channel)).json(), steps);
+    const signal = (kind: string, fields: Record<string, string | number>) => {
+      const hit = JSON.parse(event(kind));
+      return JSON.stringify({ ...hit, metadata: { ...hit.metadata, ...fields } });
+    };
+    const failure = { command: "private failed", tool_use_id: "private-call", error: "private error", exit_code: 1 };
+    const evidence = [
+      signal("tool_failure", failure),
+      signal("command_failure", failure),
+      signal("tool_failure", { ...failure, tool_use_id: "private-retry" }),
+      signal("tool_attempt", { retry_of: "private-retry", command: "" }),
+      signal("tool_success", { retry_of: "private-retry", command: "" }),
+      signal("tool_failure", {
+        ...failure,
+        command: "private other",
+        error: "private different",
+        tool_use_id: "private-third",
+      }),
+    ];
+    appendFileSync(file, `${evidence.join("\n")}\n`);
+    for (let i = 0; i < 30 && (await read(3)).length < evidence.length; i++) await Bun.sleep(100);
+    const hits = await read(3);
+    assert.deepEqual(
+      hits.map(({ call, target, signature }: { call: number; target: number; signature: number }) => [
+        call,
+        target,
+        signature,
+      ]),
+      [
+        [4, 4, 4],
+        [4, 4, 4],
+        [6, 4, 4],
+        [6, 0, 0],
+        [6, 0, 0],
+        [9, 9, 9],
+      ],
+    );
   } finally {
     child.kill("SIGTERM");
     await child.exited;

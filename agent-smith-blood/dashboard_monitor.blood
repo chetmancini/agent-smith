@@ -1,12 +1,14 @@
 namespace smith
 
-// The monitor retains only the public fields and private routing and call keys.
+// The monitor retains only the public fields and private routing and correlation keys.
 // Never encode the routing key as part of the browser feed.
 @derive(std.Json)
 priv struct MonitorEvent {
     seq: u64 = 0,
     id: u64 = 0,
     call: u64 = 0,
+    target: u64 = 0,
+    signature: u64 = 0,
     @std.Json(omit_empty)
     compactionStart: Option<bool> = .None,
     at: i64,
@@ -18,7 +20,9 @@ priv struct MonitorEvent {
 
 priv struct MonitorEntry {
     key: str,
-    call_key: str,
+    call_key: str = "",
+    target_key: str = "",
+    failure_key: str = "",
     hit: MonitorEvent,
 }
 
@@ -30,7 +34,7 @@ priv struct MonitorRef {
 
 priv struct Monitor {
     ids: Map<str, MonitorRef> = Map.new(),
-    calls: Map<str, MonitorRef> = Map.new(),
+    labels: Map<str, MonitorRef> = Map.new(),
     next_id: u64 = 0,
     sequence: u64 = 0,
     ring: Vec<MonitorEntry> = [],
@@ -53,10 +57,38 @@ priv fn monitor_entry(event: Event, move project: str) -> Option<MonitorEntry> {
     if hit.agent == "opencode" && hit.kind == "context_compression" && (event_field(event, "trigger") ?? "") == "compacting" {
         hit.compactionStart = .Some(true)
     }
-    let call_key = if hit.kind == "command_failure" || hit.kind == "tool_failure" {
-        event_field(event, "tool_use_id") ?? ""
-    } else { "" }
-    .Some(MonitorEntry { key: watch_key(event), call_key, hit: move hit })
+    let entry = MonitorEntry { key: watch_key(event), hit: move hit }
+    let failure = event.event_type == "command_failure" || event.event_type == "tool_failure"
+    if failure || event.event_type == "tool_attempt" || event.event_type == "tool_success" {
+        let call = event_field(event, if failure { "tool_use_id" } else { "retry_of" }) ?? ""
+        if !call.is_empty() { entry.call_key = std.enc.hex_32(std.crypto.sha256(call)) }
+        let command = event_field(event, "command") ?? ""
+        let path = event_field(event, "file_path") ?? ""
+        if !command.is_empty() || !path.is_empty() {
+            let target: Vec<str> = [command, path]
+            entry.target_key = std.enc.hex_32(std.crypto.sha256(std.json.encode(target)))
+        }
+        if failure {
+            let error = event_field(event, "error") ?? ""
+            let stderr = event_field(event, "stderr_snippet") ?? ""
+            let code = hook_field(event.metadata, ["exit_code"], "")
+            if !error.is_empty() || !stderr.is_empty() || (!code.is_empty() && !entry.target_key.is_empty()) {
+                let evidence: Vec<str> = [error, stderr, code]
+                entry.failure_key = std.enc.hex_32(std.crypto.sha256(std.json.encode(evidence)))
+            }
+        }
+    }
+    .Some(move entry)
+}
+
+// Only opaque sequence numbers cross the wire. Scope equality to a channel
+// and project, and forget each label with its final reference in the ring.
+priv fn monitor_label(mut m: Monitor, scope: str, mut key: str) -> u64 {
+    if key.is_empty() { return 0 }
+    key = "$scope$key"
+    let id = if m.labels.lookup(key) is .Some(prev) { prev.id } else { m.sequence }
+    m.labels.insert(key.clone(), MonitorRef { id, last: m.sequence })
+    id
 }
 
 priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
@@ -69,13 +101,10 @@ priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
     entry.hit.id = id
     entry.hit.seq = m.sequence
     m.ids.insert(entry.key.clone(), MonitorRef { id, last: m.sequence })
-    // Paired command and tool failures share the first sequence number.
-    if !entry.call_key.is_empty() {
-        entry.call_key = "$id:${entry.hit.project.len()}:${entry.hit.project}${entry.call_key}"
-        let call = if m.calls.lookup(entry.call_key) is .Some(prev) { prev.id } else { m.sequence }
-        entry.hit.call = call
-        m.calls.insert(entry.call_key.clone(), MonitorRef { id: call, last: m.sequence })
-    }
+    let scope = "$id:${entry.hit.project.len()}:${entry.hit.project}"
+    entry.hit.call = monitor_label(mut m, "$scope:c:", mut entry.call_key)
+    entry.hit.target = monitor_label(mut m, "$scope:t:", mut entry.target_key)
+    entry.hit.signature = monitor_label(mut m, "$scope:f:", mut entry.failure_key)
     if m.ring.len() < monitor_capacity() { m.ring.push(move entry); return }
     // Evict a channel only as its last event leaves the ring. Never recycle
     // channel numbers, even if the same session later returns.
@@ -83,9 +112,9 @@ priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
     if m.ids.lookup(old.key) is .Some(channel) {
         if channel.last == old.hit.seq { let _ = m.ids.remove(old.key) }
     }
-    if old.hit.call != 0 {
-        if m.calls.lookup(old.call_key) is .Some(call) {
-            if call.last == old.hit.seq { let _ = m.calls.remove(old.call_key) }
+    for key in [old.call_key.clone(), old.target_key.clone(), old.failure_key.clone()] {
+        if m.labels.lookup(key) is .Some(label) {
+            if label.last == old.hit.seq { let _ = m.labels.remove(key) }
         }
     }
     m.ring[index] = move entry

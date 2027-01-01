@@ -38,7 +38,8 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
   <section class="tape"><div class="rain" aria-hidden="true">${rain}</div><div class="feed" aria-hidden="true"><div class="brackets"></div></div>
   <div class="tape-head"><button class="source"></button><button class="replay-link" hidden>▶ Replay</button><button class="camera" aria-pressed="false" title="Toggle camera artwork">CAM</button></div>
   <div class="stream"></div></section></div>
-  <section class="incidents" aria-label="Live incidents" hidden><div class="alerts"></div></section>`;
+  <section class="incidents" aria-label="Live incidents" hidden><div class="alerts"></div></section>
+  <details class="recoveries" hidden><summary></summary><div class="outcomes"></div></details>`;
   function get<T extends Element = HTMLElement>(selector: string, root: Element = panel): T {
     const element = root.querySelector<T>(selector);
     if (!element) throw Error(`Missing monitor element ${selector}`);
@@ -51,6 +52,8 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
   const replay = get<HTMLButtonElement>(".replay-link");
   const incidents = get(".incidents");
   const alerts = get(".alerts");
+  const recoveries = get<HTMLDetailsElement>(".recoveries");
+  const outcomes = get(".outcomes");
   replay.onclick = () => replayChannel();
   function replayChannel(trigger?: MonitorEvent) {
     const events = feed.selectedEvents(trigger?.id);
@@ -234,6 +237,8 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
       stream.replaceChildren();
       incidents.hidden = true;
       alerts.replaceChildren();
+      recoveries.hidden = true;
+      outcomes.replaceChildren();
       wires.replaceChildren();
       source.textContent = "Event tape";
       return;
@@ -262,6 +267,7 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
     showStations(data, moving, fresh);
     showTape(data.tape, moving, fresh);
     showIncidents(data.incidents, moving, fresh);
+    showRecoveries(data, moving);
     if (data.tape.length) connect(fresh);
     else wires.replaceChildren();
   }
@@ -291,6 +297,45 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
         (stalled
           ? "Possible stall after repeated failures. Telemetry may be incomplete."
           : "Observed within two minutes");
+    });
+  }
+
+  function showRecoveries({ outcomes: items, now }: Reading, moving: boolean) {
+    recoveries.hidden = !items.length;
+    const recovered = items.filter((item) => item.resolvedAt !== undefined).length;
+    const visible = items.slice(0, 20);
+    const limit = items.length > visible.length ? ` · showing ${visible.length} of ${items.length}` : "";
+    setText(
+      get("summary", recoveries),
+      `Recovery watch · ${items.length - recovered} unresolved · ${recovered} recovered${limit}`,
+    );
+    const buttons = reconcile(
+      outcomes,
+      visible.map(({ trigger }) => trigger.seq),
+      (i) => {
+        const { trigger } = visible[i];
+        const el = document.createElement("button");
+        el.dataset.key = String(trigger.seq);
+        el.dataset.channel = String(trigger.id);
+        el.innerHTML = `<b>${id(trigger.id)}</b><span></span><small></small><strong></strong>`;
+        el.title = "Replay triggering event";
+        el.onclick = () => replayChannel(trigger);
+        return el;
+      },
+      moving && recoveries.open,
+    );
+    visible.forEach(({ reason, startedAt, resolvedAt, retries }, i) => {
+      const button = buttons[i];
+      const elapsed = (resolvedAt ?? now) - startedAt;
+      const seconds = Math.floor(elapsed / 1000);
+      const duration = seconds === 0 ? "<1s" : seconds < 60 ? age(seconds) : `${age(seconds)} ${num(seconds % 60)}s`;
+      button.classList.toggle("resolved", resolvedAt !== undefined);
+      setText(get("span", button), reason);
+      setText(get("small", button), retries ? `${retries} possible ${retries === 1 ? "retry" : "retries"}` : "");
+      setText(
+        get("strong", button),
+        resolvedAt !== undefined ? `Recovered in ${duration}` : `Unresolved · ${duration}`,
+      );
     });
   }
 

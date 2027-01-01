@@ -133,7 +133,7 @@ test("silence only suggests a stall after observed attempts and unresolved failu
   expect(channels(run, 124000).rows[0].state).toBe("Stalled?");
   expect(channels(run, 124000).count).toBe(0);
   expect(channels(run, 904000).incidents).toEqual([]);
-  for (const kind of ["tool_success", "session_stop", "session_end", "session_start", "test_recovered"]) {
+  for (const kind of ["tool_success", "session_stop", "session_end", "session_start"]) {
     expect(channels([...run, observed(5, kind)], 6000).incidents).toEqual([]);
   }
   expect(channels([...run, observed(5, "tool_attempt")], 125000).incidents).toEqual([]);
@@ -201,4 +201,122 @@ test("possible retries require another attempt of the failing operation between 
   const attempt = observed(3, "tool_attempt");
   expect(channels([...burst, attempt], 4000).incidents[0].reason).toContain("possible retries");
   expect(channels([...burst, { ...attempt, operation: "Edit" }], 4000).incidents[0].reason).toBe("3 Bash failures");
+});
+
+test("success clears only its own failure, never a different operation, target, project or test loop", () => {
+  const failures = [observed(1), observed(2), observed(3)].map((e) => ({ ...e, target: 9 }));
+  const ok = { ...observed(4, "tool_success"), target: 9 };
+  for (const unrelated of [
+    { ...ok, operation: "Read" },
+    { ...ok, target: 10 },
+    { ...ok, project: "other" },
+    { ...ok, id: 2 },
+    observed(4, "test_recovered"),
+    observed(4, "tool_success"),
+  ]) {
+    const data = channels([...failures, unrelated], 5000);
+    expect(data.incidents[0]?.trigger.seq).toBe(3);
+    expect(data.outcomes[0]?.resolvedAt).toBeUndefined();
+  }
+  expect(channels([...failures, ok], 5000).incidents).toEqual([]);
+  const loop = observed(1, "test_failure_loop");
+  expect(channels([loop, ok], 5000).incidents[0]?.reason).toBe("Test failure loop");
+});
+
+test("identical failures open early, track possible retries, and resolve only on evidence", () => {
+  const first = { ...observed(1), signature: 1, target: 1, call: 1 };
+  const same = { ...observed(4), signature: 1, target: 1, call: 4 };
+  const attempt = { ...observed(3, "tool_attempt"), target: 1 };
+  const run = [first, { ...first, seq: 2, kind: "command_failure" }, attempt, same];
+  expect(channels([first, { ...same, signature: 4 }], 5000).incidents).toHaveLength(0);
+  expect(channels([first, { ...same, call: 1 }], 5000).incidents).toHaveLength(0);
+  expect(channels(run, 5000).incidents[0].reason).toContain("identical");
+  const retried = [...run, { ...attempt, seq: 5, at: 5100 }, { ...attempt, seq: 6, at: 5200, target: 2 }];
+  const open = channels(retried, 6000);
+  expect(open.outcomes[0]).toMatchObject({ startedAt: 1000, retries: 2, trigger: same });
+  expect(open.outcomes[0].resolvedAt).toBeUndefined();
+  const closed = channels([...retried, { ...observed(7, "tool_success", 131000), target: 1 }], 132000);
+  expect(closed.incidents).toHaveLength(0);
+  expect(closed.outcomes[0]).toMatchObject({ startedAt: 1000, resolvedAt: 131000, retries: 2 });
+});
+
+test("explicit errors alert immediately even when OpenCode stops the session", () => {
+  for (const kind of ["session_error", "stop_failure"]) {
+    const error = observed(1, kind);
+    const data = channels([error, observed(2, "session_stop")], 3000);
+    expect(data.incidents[0].trigger).toBe(error);
+    expect(data.count).toBe(0);
+    expect(data.outcomes[0].resolvedAt).toBeUndefined();
+    expect(channels([error, observed(2, "session_start")], 3000).incidents).toHaveLength(0);
+    expect(channels([error], 121000).incidents).toHaveLength(0);
+  }
+});
+
+test("ending a run or losing the buffer never manufactures a recovery", () => {
+  const loop = observed(1, "test_failure_loop");
+  const passed = observed(3, "test_recovered");
+  expect(channels([loop, passed], 4000).outcomes[0]).toMatchObject({ resolvedAt: 3000, startedAt: 1000 });
+  expect(channels([loop, observed(2, "session_end"), passed], 4000).outcomes[0]?.resolvedAt).toBeUndefined();
+  expect(channels([loop], 901000).outcomes).toHaveLength(0);
+  const feed = createFeed(channels, 4);
+  feed.receive([loop], 1000);
+  expect(feed.receive([passed], 4000).data.outcomes).toHaveLength(0);
+});
+
+test("linked attempts count once and a late result cannot clear a newer failure", () => {
+  const failure = { ...observed(1), signature: 1, target: 1, call: 1 };
+  const again = { ...failure, seq: 3, at: 3000, call: 3 };
+  const run = [failure, { ...observed(2, "tool_attempt"), call: 1 }, again];
+  const success = { ...observed(4, "tool_success"), call: 3 };
+  for (const result of [
+    { ...success, call: 1 },
+    { ...success, target: 2 },
+    { ...success, operation: "" },
+    { ...success, call: 10 },
+  ]) {
+    expect(channels([...run, result], 5000).incidents).toHaveLength(1);
+  }
+  expect(channels([...run, success], 5000).outcomes[0]).toMatchObject({ retries: 1, resolvedAt: 4000 });
+});
+
+test("a mixed burst requires each affected operation to recover", () => {
+  const run = [observed(1), observed(2), { ...observed(3), operation: "Edit" }, observed(4, "tool_success")];
+  expect(channels(run, 5000).incidents).toHaveLength(1);
+  const result = channels([...run, { ...observed(5, "tool_success"), operation: "Edit" }], 6000);
+  expect(result.incidents).toHaveLength(0);
+  expect(result.outcomes[0].resolvedAt).toBe(5000);
+});
+
+test("a grant applies to the denied operation only", () => {
+  const run = [
+    observed(1, "permission_denied"),
+    observed(2, "permission_denied"),
+    { ...observed(3, "permission_granted"), operation: "Edit" },
+  ];
+  expect(channels(run, 4000).incidents).toHaveLength(1);
+  expect(channels([...run, observed(4, "permission_granted")], 5000).outcomes[0].resolvedAt).toBe(4000);
+});
+
+test("a single late failure cannot revive an expired burst", () => {
+  const old = [observed(1), observed(2), observed(3)];
+  const next = observed(4, "tool_failure", 130000);
+  const data = channels([...old, next], 131000);
+  expect(data.incidents).toHaveLength(0);
+  expect(data.outcomes).toHaveLength(1);
+  expect(data.outcomes[0].resolvedAt).toBeUndefined();
+});
+
+test("a targetless Codex attempt can suggest a retry only for one outstanding command", () => {
+  const failure = { ...observed(1), agent: "codex", target: 1, signature: 1 };
+  const next = { ...failure, seq: 2, at: 2000 };
+  const attempt = { ...observed(4, "tool_attempt"), agent: "codex" };
+  expect(channels([failure, next, attempt], 5000).outcomes[0].retries).toBe(1);
+  const other = { ...failure, target: 3, seq: 3, at: 3000 };
+  expect(channels([failure, next, other, attempt], 5000).outcomes[0].retries).toBe(0);
+});
+
+test("duplicate stop notices after an error preserve the immediate warning", () => {
+  const error = observed(1, "session_error");
+  const data = channels([error, observed(2, "session_stop"), observed(3, "session_stop")], 4000);
+  expect(data.incidents[0].trigger).toBe(error);
 });

@@ -101,3 +101,8 @@ test("incident replay matches the recorded operation, project and instant or req
   expect(replayFrames(steps, kinds, { trigger }).start).toBe(1);
   expect(replayFrames(steps.slice(2), kinds, { trigger }).start).toBe(-1);
 });
+
+test("replay distinguishes a reported tool success from a possible retry", () => {
+  const { frames } = replayFrames([["01", "site", "tool_success", "bash"]], kinds);
+  expect(frames[0]).toMatchObject({ tone: "recovery", label: "Tool succeeded", issue: false });
+});

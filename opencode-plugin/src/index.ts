@@ -8,6 +8,7 @@
  * native event system for Agent Smith's OpenCode integration.
  */
 
+import { createHash } from "node:crypto"
 import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 import {
@@ -22,6 +23,7 @@ import {
   metricsOnContextCompression,
   metricsOnTestResult,
   metricsOnFileEdited,
+  normalizeExitCode,
   setSessionId,
 } from "./lib/metrics.js"
 import { findTestForFile } from "./lib/test-runner.js"
@@ -135,7 +137,20 @@ type PendingPermission = {
   timestamp: number
 }
 
+// Correlate only explicit Bash retries. Keep command contents out of attempt
+// and recovery records. A concurrent call started before failure cannot clear it.
+function shellKey(tool: string, args?: Record<string, unknown>): string | undefined {
+  if (tool.toLowerCase() !== "bash" || typeof args?.command !== "string" || !args.command) return
+  const cwd = typeof args.workdir === "string" ? args.workdir : ""
+  return createHash("sha256").update(JSON.stringify([cwd, args.command])).digest("hex")
+}
+
+function sessionState(): SessionState {
+  return { pendingPermissions: new Map(), editedFiles: new Set(), failedCommands: new Map() }
+}
+
 type SessionState = {
+  failedCommands: Map<string, { failed: string; retry?: string }>
   pendingPermissions: Map<string, PendingPermission>
   editedFiles: Set<string>
 }
@@ -165,10 +180,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
       return existing
     }
 
-    const created: SessionState = {
-      pendingPermissions: new Map<string, PendingPermission>(),
-      editedFiles: new Set<string>(),
-    }
+    const created = sessionState()
     sessionStates.set(sessionId, created)
     return created
   }
@@ -190,10 +202,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           const info = props?.info as Record<string, unknown> | undefined
           const sessionId = (info?.id as string) ?? eventSessionId ?? ""
           if (sessionId) {
-            sessionStates.set(sessionId, {
-              pendingPermissions: new Map<string, PendingPermission>(),
-              editedFiles: new Set<string>(),
-            })
+            sessionStates.set(sessionId, sessionState())
           }
           setSessionId(sessionId)
           metricsOnSessionStart(directory, projectId, sessionId)
@@ -210,6 +219,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
         }
 
         case "session.idle": {
+          if (eventSessionId) sessionStates.get(eventSessionId)?.failedCommands.clear()
           metricsOnSessionStop("idle", eventSessionId)
           break
         }
@@ -318,8 +328,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
     /**
      * Tool execution hooks — track failures and run tests
      */
-    "tool.execute.before": async ({ tool, sessionID }) => {
-      if (sessionID) emitMetric("tool_attempt", { tool_name: tool }, sessionID)
+    "tool.execute.before": async ({ tool, sessionID, callID }, output) => {
+      if (!sessionID) return
+      const key = shellKey(tool, output?.args)
+      const pending = key && callID ? sessionStates.get(sessionID)?.failedCommands.get(key) : undefined
+      if (pending && pending.failed !== callID) {
+        pending.retry = callID
+        emitMetric("tool_attempt", { tool_name: tool, retry_of: pending.failed }, sessionID)
+      } else emitMetric("tool_attempt", { tool_name: tool }, sessionID)
     },
 
     "tool.execute.after": async (input, output) => {
@@ -328,26 +344,16 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
       const editedFilePaths = extractEditedFilePaths(args)
       const sessionId = input.sessionID
 
-      // Parse exit code from output.output or metadata
-      // The output format is { title, output, metadata }
-      let exitCode = 0
-      let errorMessage = ""
-      const command = input.args?.command as string ?? ""
-
-      // Try to extract exit code from metadata or output
+      const command = typeof args?.command === "string" ? args.command : ""
       const metadata = output.metadata as Record<string, unknown> | undefined
-      if (metadata) {
-        exitCode = (metadata.exitCode as number) ?? (metadata.exit_code as number) ?? 0
-        errorMessage = (metadata.stderr as string) ?? (metadata.error as string) ?? ""
-      }
+      const reportedExit = normalizeExitCode(metadata?.exitCode ?? metadata?.exit_code ?? metadata?.exit)
+      let exitCode = reportedExit ?? 0
+      let errorMessage = firstNonemptyString(metadata?.stderr, metadata?.error) ?? ""
 
-      // Also check if output.output contains error indicators
-      if (exitCode === 0 && output.output) {
-        // Check for common error patterns in output
-        if (output.output.includes("Error:") || output.output.includes("FAILED")) {
-          exitCode = 1
-          errorMessage = output.output.slice(0, 500)
-        }
+      // Keep the fallback for older tools that only report a text result.
+      if (reportedExit === undefined && (output.output?.includes("Error:") || output.output?.includes("FAILED"))) {
+        exitCode = 1
+        errorMessage = output.output.slice(0, 500)
       }
 
       // Track failures
@@ -377,6 +383,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
         if (!errorMessage) {
           errorMessage = `exit ${exitCode}`
         }
+        const key = shellKey(toolName, args)
+        const failed = key && toolUseId && sessionId && getSessionState(sessionId)?.failedCommands
+        if (failed) {
+          failed.delete(key)
+          failed.set(key, { failed: toolUseId })
+          const oldest = failed.keys().next().value
+          if (failed.size > 64 && oldest) failed.delete(oldest)
+        }
         metricsOnToolFailure(toolName, errorMessage, command, {
           exitCode,
           stderrText: errorMessage,
@@ -385,6 +399,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           turnId,
           toolUseId,
         }, sessionId)
+      } else if (reportedExit === 0 && !errorMessage && !metadata?.signal && !metadata?.timeout && input.callID) {
+        const key = shellKey(toolName, args)
+        const failed = sessionStates.get(sessionId)?.failedCommands
+        const pending = key ? failed?.get(key) : undefined
+        if (key && pending?.retry === input.callID) {
+          failed?.delete(key)
+          emitMetric("tool_success", { tool_name: toolName, retry_of: pending.failed }, sessionId)
+        }
       }
 
       // Run tests after file edits (Edit, Write, Patch, MultiEdit, apply_patch)

@@ -9,7 +9,8 @@ import mono from "./fonts/ibm-plex-mono-latin-500-normal.woff2.base64" with { ty
 import monoLicense from "./fonts/ibm-plex-mono-OFL.txt" with { type: "text" };
 import portrait from "./intercept.jpg.base64" with { type: "text" };
 import { type Snapshot, selectWindow, summarizeWindow } from "./model";
-import { channels, createFeed, monitorCapacity } from "./feed";
+import { analyzeIncidents } from "./incidents";
+import { createChannels, createFeed, monitorCapacity } from "./feed";
 import { mountHealth } from "./health";
 import healthCss from "./health.css" with { type: "text" };
 import { monitor } from "./monitor";
@@ -30,7 +31,7 @@ export function renderHtml(source: Snapshot, live = false): string {
 export function dashboardDocument(serializedSnapshot: string, live = false): string {
   const setup = live
     ? `
-    const feed = (${createFeed.toString()})(${channels.toString()}, ${monitorCapacity});
+    const feed = (${createFeed.toString()})((${createChannels.toString()})(${analyzeIncidents.toString()}), ${monitorCapacity});
     const panel = (${monitor.toString()})(feed, replay);
     (${mountHealth.toString()})(panel);`
     : "";

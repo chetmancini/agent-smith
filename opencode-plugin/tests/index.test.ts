@@ -200,6 +200,58 @@ describe("AgentSmithPlugin", () => {
     }
   })
 
+  test("only a confirmed retry of the same command in this run emits recovery", async () => {
+    const { hooks } = await createPluginHarness(tempDir)
+    const call = (callID: string, command = "bun test", workdir = "one", sessionID = "shell") =>
+      ({ tool: "bash", sessionID, callID, args: { command, workdir } })
+    const after = (exit?: number) => ({ title: "bash", output: "", metadata: { exit } })
+    await hooks["tool.execute.after"]?.(call("failure"), after(1))
+    await hooks["tool.execute.after"]?.(call("concurrent"), after(0))
+    for (const input of [
+      call("different", "ls"),
+      call("other", "bun test", "two"),
+      call("session", "bun test", "one", "other"),
+      call("unknown"),
+    ]) {
+      await hooks["tool.execute.before"]?.(input, { args: input.args })
+      await hooks["tool.execute.after"]?.(input, after(input.callID === "unknown" ? undefined : 0))
+    }
+    const retry = call("retry")
+    await hooks["tool.execute.before"]?.(retry, { args: retry.args })
+    await hooks["tool.execute.after"]?.(retry, after(0))
+    await hooks["tool.execute.after"]?.(retry, after(0))
+    const events = readEvents(metricsFile)
+    expect(events.filter(event => event.event_type === "tool_success")).toHaveLength(1)
+    expect(events.at(-1)).toMatchObject({
+      event_type: "tool_success",
+      session_id: deriveSessionId("shell"),
+      metadata: { tool_name: "bash", retry_of: "failure" },
+    })
+    expect(events.at(-2)?.metadata).toEqual({ tool_name: "bash", retry_of: "failure" })
+    expect(JSON.stringify(events.slice(2))).not.toContain("bun test")
+  })
+
+  test("a late Bash result or a new turn cannot resolve a newer failure", async () => {
+    const { hooks } = await createPluginHarness(tempDir)
+    const input = (callID: string) => ({ tool: "bash", callID, sessionID: "shell", args: { command: "bun test" } })
+    const before = (id: string) => hooks["tool.execute.before"]?.(input(id), { args: input(id).args })
+    const after = (id: string, exit: string) => hooks["tool.execute.after"]?.(
+      input(id), { title: "bash", output: "", metadata: { exit_code: exit } }
+    )
+    await after("first", "1")
+    await before("late")
+    await before("newer")
+    await after("newer", "1")
+    await after("late", "0")
+    await before("pending")
+    await hooks.event?.({ event: { type: "session.idle", properties: { sessionID: "shell" } } })
+    await after("pending", "0")
+    const events = readEvents(metricsFile)
+    expect(events.filter(event => event.event_type === "tool_failure")).toHaveLength(2)
+    expect(events.filter(event => event.event_type === "tool_success")).toHaveLength(0)
+    expect(events.filter(event => event.event_type === "tool_attempt").at(-1)?.metadata.retry_of).toBe("newer")
+  })
+
   test("tracks permission replies using permissionID and response", async () => {
     const { hooks } = await createPluginHarness(tempDir)
 

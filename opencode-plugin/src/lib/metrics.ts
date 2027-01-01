@@ -96,7 +96,7 @@ function sanitizeMetricValue(value: unknown): unknown {
   return value
 }
 
-function normalizeExitCode(exitCode?: number | string): number | undefined {
+export function normalizeExitCode(exitCode: unknown): number | undefined {
   if (typeof exitCode === "number" && Number.isInteger(exitCode)) {
     return exitCode
   }
