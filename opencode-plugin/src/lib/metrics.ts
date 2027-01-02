@@ -193,7 +193,7 @@ export function metricsOnSessionStart(
 ): void {
   if (!isMetricsEnabled()) return
 
-  if (sessionHint) {
+  if (sessionHint !== undefined) {
     setSessionId(sessionHint)
   }
 
@@ -237,6 +237,12 @@ export function metricsOnSessionStop(stopReason = "unknown", sessionHint?: strin
     stop_reason: stopReason,
     duration_seconds: durationSeconds,
   }, sessionHint)
+
+  if (resolvedSessionId && (stopReason === "deleted" || stopReason === "error")) {
+    sessionStartTsBySessionId.delete(resolvedSessionId)
+    testFailCounts.delete(resolvedSessionId)
+    if (metricsSessionId === resolvedSessionId) metricsSessionId = null
+  }
 }
 
 /**
@@ -263,71 +269,24 @@ export function metricsOnToolFailure(
 ): void {
   if (!isMetricsEnabled()) return
 
-  const escapedError = truncateStr(sanitizeMetricString(error), 500)
-  const toolFailureMetadata: Record<string, unknown> = {
-    tool_name: toolName,
-    error: escapedError,
+  const failure: Record<string, unknown> = {
+    error: truncateStr(sanitizeMetricString(error), 500),
   }
-
-  if (command) {
-    toolFailureMetadata.command = truncateStr(sanitizeMetricString(command), 300)
-  }
-
   const exitCode = normalizeExitCode(details.exitCode)
-  if (exitCode !== undefined) {
-    toolFailureMetadata.exit_code = exitCode
-  }
+  if (command) failure.command = truncateStr(sanitizeMetricString(command), 300)
+  if (exitCode !== undefined) failure.exit_code = exitCode
+  if (details.stderrText) failure.stderr_snippet = truncateStr(sanitizeMetricString(details.stderrText), 500)
+  if (details.stdoutText) failure.stdout_snippet = truncateStr(sanitizeMetricString(details.stdoutText), 500)
+  if (details.turnId) failure.turn_id = sanitizeMetricString(details.turnId)
+  if (details.toolUseId) failure.tool_use_id = sanitizeMetricString(details.toolUseId)
 
-  if (details.stderrText) {
-    toolFailureMetadata.stderr_snippet = truncateStr(sanitizeMetricString(details.stderrText), 500)
-  }
-
-  if (details.stdoutText) {
-    toolFailureMetadata.stdout_snippet = truncateStr(sanitizeMetricString(details.stdoutText), 500)
-  }
-
-  if (details.filePath) {
-    toolFailureMetadata.file_path = truncateStr(sanitizeMetricString(details.filePath), 300)
-  }
-
-  if (details.turnId) {
-    toolFailureMetadata.turn_id = sanitizeMetricString(details.turnId)
-  }
-
-  if (details.toolUseId) {
-    toolFailureMetadata.tool_use_id = sanitizeMetricString(details.toolUseId)
-  }
-
-  emitMetric("tool_failure", toolFailureMetadata, sessionHint)
+  const toolFailure: Record<string, unknown> = { tool_name: toolName, ...failure }
+  if (details.filePath) toolFailure.file_path = truncateStr(sanitizeMetricString(details.filePath), 300)
+  emitMetric("tool_failure", toolFailure, sessionHint)
 
   // For Bash tool failures, also emit command_failure
   if (toolName.toLowerCase() === "bash" && command) {
-    const commandFailureMetadata: Record<string, unknown> = {
-      command: truncateStr(sanitizeMetricString(command), 300),
-      error: escapedError,
-    }
-
-    if (exitCode !== undefined) {
-      commandFailureMetadata.exit_code = exitCode
-    }
-
-    if (details.stderrText) {
-      commandFailureMetadata.stderr_snippet = truncateStr(sanitizeMetricString(details.stderrText), 500)
-    }
-
-    if (details.stdoutText) {
-      commandFailureMetadata.stdout_snippet = truncateStr(sanitizeMetricString(details.stdoutText), 500)
-    }
-
-    if (details.turnId) {
-      commandFailureMetadata.turn_id = sanitizeMetricString(details.turnId)
-    }
-
-    if (details.toolUseId) {
-      commandFailureMetadata.tool_use_id = sanitizeMetricString(details.toolUseId)
-    }
-
-    emitMetric("command_failure", commandFailureMetadata, sessionHint)
+    emitMetric("command_failure", failure, sessionHint)
   }
 }
 

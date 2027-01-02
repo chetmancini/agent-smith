@@ -46,18 +46,14 @@ refresh_schema() {
 	fi
 	local schema_url schema_path metadata_path schema_dir models_dev_schema_path
 
-	schema_url="$(agent_smith_schema_url "$tool")"
+	schema_url="$(agent_smith_host_field "$tool" url)"
 	schema_path="$(agent_smith_schema_cache_path "$tool")"
-	metadata_path="$(agent_smith_schema_metadata_path "$tool")"
+	metadata_path="${schema_path%.json}.metadata.json"
 	schema_dir="$(dirname "$schema_path")"
 
 	mkdir -p "$schema_dir"
-	if [ "$tool" = "pi" ] || [ "$tool" = "grok" ]; then
-		src_schema="pi-settings.schema.json"
-		if [ "$tool" = "grok" ]; then
-			src_schema="grok-config.schema.json"
-		fi
-		cp "${SCRIPT_DIR}/../schemas/${src_schema}" "$schema_path"
+	if [[ "$schema_url" == bundled://* ]]; then
+		cp "${SCRIPT_DIR}/../${schema_url#bundled://}" "$schema_path"
 		chmod 600 "$schema_path" 2>/dev/null || true
 	else
 		TMP_SCHEMA="$(mktemp "${TMPDIR:-/tmp}/agent-smith-schema.XXXXXX")"

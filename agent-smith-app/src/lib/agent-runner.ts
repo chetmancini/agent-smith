@@ -84,3 +84,16 @@ export function extractJsonObject(output: string): Record<string, unknown> {
   }
   throw new Error("agent output did not include a valid JSON object");
 }
+
+const phaseLabels = { analysis: "reasoning engine", apply: "apply step", evaluation: "evaluation step" };
+
+export function runAgentChecked(runAgent: AgentRunner, input: AgentRunInput): string {
+  const result = runAgent(input);
+  if (result.exitCode !== 0) {
+    const label = phaseLabels[input.phase ?? "analysis"];
+    throw new Error(
+      `${label} failed for ${input.tool}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`,
+    );
+  }
+  return result.stdout;
+}

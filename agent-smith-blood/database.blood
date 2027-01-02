@@ -56,7 +56,7 @@ pub fn initialize_schema(db: u64) needs { Sql } fails { Error } {
     db_exec(db, schema_sessions_sql())?
     if migrate {
         // Only copy columns in the new schema. Keep existing views bound to sessions.
-        let cols = db_prepare(db, "SELECT group_concat(name) FROM pragma_table_info('sessions') WHERE name IN (SELECT name FROM pragma_table_info('legacy_sessions'))")?
+        let cols = db_prepare(db, legacy_session_columns_sql())?
         defer Sql.finish(cols)
         if !db_next(db, cols)? { fail db_error(db) }
         let keys = db_column(cols, 0)

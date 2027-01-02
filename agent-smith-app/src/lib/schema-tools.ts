@@ -11,6 +11,7 @@ import {
   modelsDevSchemaCachePath,
   readJsonFile,
   readSchemaMetadata,
+  schemaDraft,
   type SupportedAgentTool,
   toolLabel,
 } from "./agent-hosts";
@@ -102,26 +103,18 @@ export interface UpgradeSettingsReport {
   summary: string;
 }
 
-function ajvSchemaSpec(tool: SupportedAgentTool): "draft7" | "draft2020" {
-  switch (tool) {
-    case "codex":
-    case "antigravity":
-    case "gemini":
-      return "draft2020";
-    case "claude":
-    case "opencode":
-    case "pi":
-    case "grok":
-      return "draft7";
-  }
-}
+type SchemaProperties = Record<string, SchemaProperty>;
 
-function schemaProperties(schema: SchemaDocument): Record<string, SchemaProperty> {
+function schemaProperties(schema: SchemaDocument): SchemaProperties {
   if (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties)) {
     return {};
   }
 
-  return schema.properties as Record<string, SchemaProperty>;
+  return schema.properties as SchemaProperties;
+}
+
+function configMode(path: string): SchemaConfigParseMode {
+  return path.endsWith(".toml") ? "toml" : "json";
 }
 
 export function parseConfigFile(path: string): {
@@ -129,25 +122,14 @@ export function parseConfigFile(path: string): {
   value: Record<string, unknown>;
 } {
   const text = readFileSync(path, "utf8");
-  if (path.endsWith(".toml")) {
-    const parsed = Bun.TOML.parse(text) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`config root must be an object: ${path}`);
-    }
-
-    return {
-      parseMode: "toml",
-      value: parsed as Record<string, unknown>,
-    };
-  }
-
-  const parsed = JSON.parse(text) as unknown;
+  const parseMode = configMode(path);
+  const parsed: unknown = parseMode === "toml" ? Bun.TOML.parse(text) : JSON.parse(text);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`config root must be an object: ${path}`);
   }
 
   return {
-    parseMode: "json",
+    parseMode,
     value: parsed as Record<string, unknown>,
   };
 }
@@ -191,7 +173,7 @@ function validateWithAjv(
 ): { status: SchemaValidationStatus; details: string[] } {
   const runner = runtime.runAjv ?? defaultRunAjv;
   const env = runtime.env ?? process.env;
-  const args = ["validate", "-s", schemaPath, "-d", configPath, `--spec=${ajvSchemaSpec(tool)}`];
+  const args = ["validate", "-s", schemaPath, "-d", configPath, `--spec=${schemaDraft(tool)}`];
   if (tool === "opencode") {
     args.push("-r", modelsDevSchemaCachePath(env));
   }
@@ -218,7 +200,8 @@ function validateWithAjv(
 }
 
 function buildSchemaDiff(
-  schemaPath: string,
+  properties: SchemaProperties,
+  topLevelKeys: string[],
   config: Record<string, unknown>,
 ): {
   currentTopLevelKeys: string[];
@@ -226,40 +209,20 @@ function buildSchemaDiff(
   deprecatedTopLevelKeys: string[];
   availableTopLevelKeys: string[];
 } {
-  const schemaPayload = readJsonFile(schemaPath) as SchemaDocument | null;
-  if (!schemaPayload) {
-    throw new Error(`schema cache missing or invalid at ${schemaPath}`);
-  }
-
-  const properties = schemaProperties(schemaPayload);
   const currentTopLevelKeys = Object.keys(config).sort();
-  const topLevelKeys = Object.keys(properties).sort();
 
   return {
     currentTopLevelKeys,
-    unknownTopLevelKeys: topLevelKeys.length === 0 ? [] : currentTopLevelKeys.filter((key) => !(key in properties)),
+    unknownTopLevelKeys:
+      topLevelKeys.length === 0 ? [] : currentTopLevelKeys.filter((key) => !Object.hasOwn(properties, key)),
     deprecatedTopLevelKeys: currentTopLevelKeys.filter((key) => properties[key]?.deprecated === true),
-    availableTopLevelKeys: topLevelKeys.filter((key) => !(key in config)),
+    availableTopLevelKeys: topLevelKeys.filter((key) => !Object.hasOwn(config, key)),
   };
 }
 
-function propertyDescription(schemaPath: string, key: string): string | null {
-  const schemaPayload = readJsonFile(schemaPath) as SchemaDocument | null;
-  if (!schemaPayload) {
-    return null;
-  }
-
-  const description = schemaProperties(schemaPayload)[key]?.description;
+function propertyDescription(property: SchemaProperty | undefined): string | null {
+  const description = property?.description;
   return typeof description === "string" && description.trim().length > 0 ? description.trim() : null;
-}
-
-function propertyDefault(schemaPath: string, key: string): unknown {
-  const schemaPayload = readJsonFile(schemaPath) as SchemaDocument | null;
-  if (!schemaPayload) {
-    return null;
-  }
-
-  return schemaProperties(schemaPayload)[key]?.default ?? null;
 }
 
 export async function refreshSchemaCache(
@@ -289,6 +252,17 @@ export async function validateAgentConfig(
   explicitTool?: string,
   options: { refresh?: boolean } & SchemaToolRuntime = {},
 ): Promise<SchemaValidationReport> {
+  return (await inspectAgentConfigs(explicitTool, options)).validation;
+}
+
+export async function inspectAgentConfigs(
+  explicitTool: string | undefined,
+  options: { refresh?: boolean } & SchemaToolRuntime,
+): Promise<{
+  validation: SchemaValidationReport;
+  properties: SchemaProperties | null;
+  configValues: Map<string, Record<string, unknown>>;
+}> {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const tool = detectTool(explicitTool, env, cwd);
@@ -300,25 +274,19 @@ export async function validateAgentConfig(
   });
 
   const configs = existingToolConfigs(tool, env, cwd);
-  if (configs.length === 0) {
-    return {
-      tool,
-      toolLabel: toolLabel(tool),
-      schemaPath,
-      metadata: readSchemaMetadata(tool, env),
-      status: "no-configs",
-      configs: [],
-    };
-  }
-
+  const schema = readJsonFile(schemaPath) as SchemaDocument | null;
+  const properties = schema ? schemaProperties(schema) : {};
+  const topLevelKeys = Object.keys(properties).sort();
   const results: ConfigValidationResult[] = [];
+  const configValues = new Map<string, Record<string, unknown>>();
 
   for (const configPath of configs) {
     let tempDir: string | null = null;
 
     try {
       const parsed = parseConfigFile(configPath);
-      const diff = buildSchemaDiff(schemaPath, parsed.value);
+      if (!schema) throw new Error(`schema cache missing or invalid at ${schemaPath}`);
+      const diff = buildSchemaDiff(properties, topLevelKeys, parsed.value);
 
       let ajvConfigPath = configPath;
       if (parsed.parseMode === "toml") {
@@ -328,6 +296,7 @@ export async function validateAgentConfig(
       }
 
       const schemaCheck = validateWithAjv(schemaPath, ajvConfigPath, tool, options);
+      configValues.set(configPath, parsed.value);
       results.push({
         configPath,
         parseMode: parsed.parseMode,
@@ -336,15 +305,12 @@ export async function validateAgentConfig(
         schemaCheckStatus: schemaCheck.status,
         schemaCheckMode: schemaCheck.status === "skipped" ? "fallback" : "ajv",
         schemaCheckDetails: schemaCheck.details,
-        unknownTopLevelKeys: diff.unknownTopLevelKeys,
-        deprecatedTopLevelKeys: diff.deprecatedTopLevelKeys,
-        availableTopLevelKeys: diff.availableTopLevelKeys,
-        currentTopLevelKeys: diff.currentTopLevelKeys,
+        ...diff,
       });
     } catch (error) {
       results.push({
         configPath,
-        parseMode: configPath.endsWith(".toml") ? "toml" : "json",
+        parseMode: configMode(configPath),
         parseStatus: "invalid",
         parseError: (error as Error).message,
         schemaCheckStatus: "skipped",
@@ -367,77 +333,34 @@ export async function validateAgentConfig(
     : "valid";
 
   return {
-    tool,
-    toolLabel: toolLabel(tool),
-    schemaPath,
-    metadata: readSchemaMetadata(tool, env),
-    status,
-    configs: results,
+    properties: schema ? properties : null,
+    configValues,
+    validation: {
+      tool,
+      toolLabel: toolLabel(tool),
+      schemaPath,
+      metadata: readSchemaMetadata(tool, env),
+      status: results.length ? status : "no-configs",
+      configs: results,
+    },
   };
 }
 
-function summarizeAvailableFeatures(
-  schemaPath: string,
+function groupedKeys(
   configs: ConfigValidationResult[],
-): { newFeatures: UpgradeFeature[]; investigateLater: UpgradeFeature[] } {
-  const pathByKey = new Map<string, Set<string>>();
-
+  field: "availableTopLevelKeys" | "deprecatedTopLevelKeys" | "unknownTopLevelKeys",
+) {
+  const pathsByKey = new Map<string, Set<string>>();
   for (const config of configs) {
-    for (const key of config.availableTopLevelKeys) {
-      const entries = pathByKey.get(key) ?? new Set<string>();
-      entries.add(config.configPath);
-      pathByKey.set(key, entries);
+    for (const key of config[field]) {
+      const paths = pathsByKey.get(key) ?? new Set<string>();
+      paths.add(config.configPath);
+      pathsByKey.set(key, paths);
     }
   }
-
-  const allFeatures = [...pathByKey.entries()]
-    .map(([key, paths]) => ({
-      key,
-      configPaths: [...paths].sort(),
-      description: propertyDescription(schemaPath, key),
-      defaultValue: propertyDefault(schemaPath, key),
-    }))
+  return [...pathsByKey]
+    .map(([key, paths]) => ({ key, configPaths: [...paths].sort() }))
     .sort((left, right) => left.key.localeCompare(right.key));
-
-  return {
-    newFeatures: [],
-    investigateLater: allFeatures,
-  };
-}
-
-function summarizeIssues(schemaPath: string, configs: ConfigValidationResult[]): UpgradeIssue[] {
-  const issues = new Map<string, UpgradeIssue>();
-
-  for (const config of configs) {
-    for (const key of config.deprecatedTopLevelKeys) {
-      const current = issues.get(`deprecated:${key}`) ?? {
-        key,
-        kind: "deprecated" as const,
-        configPaths: [],
-        description: propertyDescription(schemaPath, key),
-      };
-      current.configPaths = [...new Set([...current.configPaths, config.configPath])].sort();
-      issues.set(`deprecated:${key}`, current);
-    }
-
-    for (const key of config.unknownTopLevelKeys) {
-      const current = issues.get(`unknown:${key}`) ?? {
-        key,
-        kind: "unknown" as const,
-        configPaths: [],
-        description: null,
-      };
-      current.configPaths = [...new Set([...current.configPaths, config.configPath])].sort();
-      issues.set(`unknown:${key}`, current);
-    }
-  }
-
-  return [...issues.values()].sort((left, right) => {
-    if (left.kind !== right.kind) {
-      return left.kind.localeCompare(right.kind);
-    }
-    return left.key.localeCompare(right.key);
-  });
 }
 
 function buildImplementationPlan(
@@ -478,12 +401,27 @@ export async function generateUpgradeSettingsReport(
   explicitTool?: string,
   options: { refresh?: boolean } & SchemaToolRuntime = {},
 ): Promise<UpgradeSettingsReport> {
-  const validation = await validateAgentConfig(explicitTool, {
+  const { validation, properties } = await inspectAgentConfigs(explicitTool, {
     ...options,
     refresh: options.refresh ?? true,
   });
-  const { newFeatures, investigateLater } = summarizeAvailableFeatures(validation.schemaPath, validation.configs);
-  const issues = summarizeIssues(validation.schemaPath, validation.configs);
+  const investigateLater = groupedKeys(validation.configs, "availableTopLevelKeys").map((entry) => ({
+    ...entry,
+    description: propertyDescription(properties?.[entry.key]),
+    defaultValue: properties?.[entry.key]?.default ?? null,
+  }));
+  const issues: UpgradeIssue[] = [
+    ...groupedKeys(validation.configs, "deprecatedTopLevelKeys").map((entry) => ({
+      ...entry,
+      kind: "deprecated" as const,
+      description: propertyDescription(properties?.[entry.key]),
+    })),
+    ...groupedKeys(validation.configs, "unknownTopLevelKeys").map((entry) => ({
+      ...entry,
+      kind: "unknown" as const,
+      description: null,
+    })),
+  ];
   const implementationPlan = buildImplementationPlan(validation, investigateLater, issues);
 
   const summaryParts = [
@@ -502,7 +440,7 @@ export async function generateUpgradeSettingsReport(
     schemaPath: validation.schemaPath,
     metadata: validation.metadata,
     validation,
-    newFeatures,
+    newFeatures: [],
     investigateLater,
     issues,
     implementationPlan,

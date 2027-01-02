@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
-import { homeDir, repoRootFromHere } from "./agent-hosts";
+import { findAgentSmithRepoRoot, repoRootFromHere, toolHome } from "./agent-hosts";
 
 const PI_EXTENSION_PATH = join(".pi", "extensions", "agent-smith", "index.ts");
 const AGENT_SMITH_APP_PATH = join("agent-smith-app", "package.json");
@@ -38,29 +38,14 @@ interface PiSettings {
   [key: string]: unknown;
 }
 
-function findPiRepoRoot(startDir: string): string | null {
-  let current = resolve(startDir);
-
-  while (true) {
-    if (existsSync(join(current, PI_EXTENSION_PATH)) && existsSync(join(current, AGENT_SMITH_APP_PATH))) {
-      return current;
-    }
-
-    const parent = dirname(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
-}
-
 export function resolvePiInstallPaths(
   options: { env?: NodeJS.ProcessEnv; cwd?: string; repoRoot?: string } = {},
 ): PiInstallPaths {
   const env = options.env ?? process.env;
   const cwd = resolve(options.cwd ?? process.cwd());
-  const repoRoot = resolve(options.repoRoot ?? findPiRepoRoot(cwd) ?? repoRootFromHere(env));
-  const home = homeDir(env);
+  const repoRoot = resolve(
+    options.repoRoot ?? findAgentSmithRepoRoot(cwd, [PI_EXTENSION_PATH, AGENT_SMITH_APP_PATH]) ?? repoRootFromHere(env),
+  );
 
   return {
     repoRoot,
@@ -68,7 +53,7 @@ export function resolvePiInstallPaths(
     repoCommandsPath: join(repoRoot, "commands"),
     repoSkillsPath: join(repoRoot, "skills"),
     repoSchemaPath: join(repoRoot, "schemas", "pi-settings.schema.json"),
-    piSettingsPath: join(home, ".pi", "agent", "settings.json"),
+    piSettingsPath: join(toolHome("pi", env), "settings.json"),
   };
 }
 
@@ -123,10 +108,7 @@ function looksLikeAgentSmithRepo(path: string): boolean {
   return existsSync(join(path, PI_EXTENSION_PATH)) && existsSync(join(path, AGENT_SMITH_APP_PATH));
 }
 
-export function inspectPiInstall(
-  options: { env?: NodeJS.ProcessEnv; cwd?: string; repoRoot?: string } = {},
-): PiInstallInspection {
-  const paths = resolvePiInstallPaths(options);
+export function inspectPiInstall(paths: PiInstallPaths): PiInstallInspection {
   if (!existsSync(paths.piSettingsPath)) {
     return {
       settingsPath: paths.piSettingsPath,

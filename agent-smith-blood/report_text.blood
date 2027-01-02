@@ -1,11 +1,7 @@
 namespace smith
 
 priv fn report_duration(n: u64) -> str {
-    if n < 60 { return "${n}s" }
-    if n < 3600 {
-        if n % 60 == 0 { return "${n/60}m" }
-        return "${n/60}m${n%60}s"
-    }
+    if n < 3600 { return minute_duration(n) }
     if n/60 % 60 == 0 { return "${n/3600}h" }
     "${n/3600}h${n/60%60}m"
 }

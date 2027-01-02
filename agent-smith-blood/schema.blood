@@ -83,7 +83,7 @@ priv fn schema_cache(tool: str, refresh: bool, full_refresh: bool, configs: Vec<
 }
 
 priv fn schema_ajv(cache: HostCache, value: std.json.Value, mut cfg: HostValidation)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Error } {
     let .Some(ajv) = std.sys.which("ajv", .BinaryOnly) else {
         cfg.schemaCheckDetails = ["Schema check: skipped (ajv not installed); using schema diff fallback"]
         return
@@ -92,7 +92,7 @@ priv fn schema_ajv(cache: HostCache, value: std.json.Value, mut cfg: HostValidat
     defer dir.close_quiet()
     let data = "${dir.path()}/config.json"
     std.sys.write_text(data, std.json.encode(value))?
-    let spec = if cache.tool == "antigravity" || cache.tool == "gemini" || cache.tool == "codex" { "draft2020" } else { "draft7" }
+    let spec = host_definition(cache.tool)?.draft
     let cmd = std.sys.command(ajv)
     cmd.args = ["validate", "-s", cache.schemaPath.clone(), "-d", data, "--spec=$spec"]
     if cache.tool == "opencode" {
@@ -114,7 +114,7 @@ priv fn schema_ajv(cache: HostCache, value: std.json.Value, mut cfg: HostValidat
 }
 
 priv fn schema_config(cache: HostCache, props: std.json.Value, path: str) -> (HostValidation, std.json.Value)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Error } {
     let is_toml = path.ends_with(".toml")
     let cfg = HostValidation { configPath: path.clone(), parseMode: if is_toml { "toml" } else { "json" } }
     let raw = std.sys.Fs.read_text(path) catch {

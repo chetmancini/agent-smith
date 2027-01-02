@@ -71,14 +71,14 @@ priv fn notice_tool(operation: str) -> str {
 
 priv fn notice_span(ms: i64) -> str {
     if ms < 1000 { return "under 1s" }
-    watch_duration((ms / 1000).to_u64())
+    minute_duration((ms / 1000).to_u64())
 }
 
 priv fn notice_delay(kind: str) -> i64 {
     match kind {
         "session_error" | "stop_failure" => 0,
         "test_failure_loop" | "permission_denied" | "permission_auto_denied" => 15000,
-        "tool_failure" | "command_failure" => 120000,
+        "tool_failure" | "command_failure" => incident_window_ms(),
         _ => -1,
     }
 }
@@ -176,7 +176,7 @@ priv fn notice_reason(m: Monitor, hit: MonitorEvent, now: i64) -> str {
             }
             continue
         }
-        if tests || hit.at - e.at > 120000 { continue }
+        if tests || hit.at - e.at > incident_window_ms() { continue }
         if e.kind == "session_start" || e.kind == "session_end" || e.kind == "session_stop" {
             failures = 0
             identical = false

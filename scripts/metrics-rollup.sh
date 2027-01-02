@@ -28,8 +28,8 @@ harden_private_file() {
 
 # A successful sqlite3 exit alone does not mean the session was ingested yet.
 persist_session_cost() {
-	local match=$1 input=$2 output=$3 cached=$4 created=$5 model=$6 turns=$7 cost=$8
-	local changed
+	local match=$1 input output cached created model turns cost changed
+	IFS=$'\t' read -r input output cached created model turns cost || return 1
 	changed=$(sqlite3 -batch -bail "$DB_FILE" "
 		UPDATE sessions SET
 			input_tokens = ${input},
@@ -107,8 +107,7 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ]; then
 			cursor="${METRICS_DIR}/.cost_cursor_${cost_key}"
 			if [ ! -f "$tp" ]; then
 				if [ -f "$snapshot" ]; then
-					if IFS=$'\t' read -r s_in s_out s_cr s_cc s_model s_turns s_cost <"$snapshot" &&
-						persist_session_cost "$session_match" "$s_in" "$s_out" "$s_cr" "$s_cc" "$s_model" "$s_turns" "$s_cost" >/dev/null; then
+					if persist_session_cost "$session_match" <"$snapshot" >/dev/null; then
 						rm -f "$snapshot" "$cursor" 2>/dev/null || true
 					else
 						printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
@@ -120,50 +119,11 @@ if [ -f "$TRANSCRIPT_PATHS_FILE" ]; then
 			fi
 
 			# Aggregate tokens and compute per-entry cost to handle mixed-model sessions.
-			# Each assistant turn's tokens are priced at its own model rate, then summed.
-			aggregated=$(jq -s '
-			[.[] | select(.type == "assistant" and .message.usage != null)] |
-			{
-				input_tokens: (map(.message.usage.input_tokens // 0) | add // 0),
-				output_tokens: (map(.message.usage.output_tokens // 0) | add // 0),
-				cache_read_input_tokens: (map(.message.usage.cache_read_input_tokens // 0) | add // 0),
-				cache_creation_input_tokens: (map(.message.usage.cache_creation_input_tokens // 0) | add // 0),
-				model: (last(.[].message.model) // "unknown"),
-				assistant_turns: length,
-				per_entry: [.[] | {
-					input: (.message.usage.input_tokens // 0),
-					output: (.message.usage.output_tokens // 0),
-					cache_read: (.message.usage.cache_read_input_tokens // 0),
-					cache_create: (.message.usage.cache_creation_input_tokens // 0),
-					model: (.message.model // "unknown")
-				}]
-			}
-		' "$tp" 2>/dev/null) || {
-				printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
-				continue
-			}
-
-			turns=$(printf '%s' "$aggregated" | jq -r '.assistant_turns')
-			if [ "$turns" -le 0 ] 2>/dev/null; then
-				# No assistant turns yet — keep entry for next rollup
+			if ! aggregated=$(_transcript_usage <"$tp" 2>/dev/null) || [ -z "$aggregated" ]; then
 				printf '%s\t%s\t%s\n' "$sid" "$tp" "$host" >>"$KEEP_FILE"
 				continue
 			fi
-
-			input_tok=$(printf '%s' "$aggregated" | jq -r '.input_tokens')
-			output_tok=$(printf '%s' "$aggregated" | jq -r '.output_tokens')
-			cache_read=$(printf '%s' "$aggregated" | jq -r '.cache_read_input_tokens')
-			cache_create=$(printf '%s' "$aggregated" | jq -r '.cache_creation_input_tokens')
-			model=$(printf '%s' "$aggregated" | jq -r '.model')
-
-			# Sum cost per entry so mixed-model sessions are priced correctly
-			cost=0
-			while IFS=$'\t' read -r e_in e_out e_cr e_cc e_model; do
-				entry_cost=$(_estimate_cost "$e_in" "$e_out" "$e_cr" "$e_cc" "$e_model")
-				cost=$(awk "BEGIN { printf \"%.6f\", $cost + $entry_cost }")
-			done < <(printf '%s' "$aggregated" | jq -r '.per_entry[] | [.input, .output, .cache_read, .cache_create, .model] | @tsv')
-
-			if ended=$(persist_session_cost "$session_match" "$input_tok" "$output_tok" "$cache_read" "$cache_create" "$model" "$turns" "$cost"); then
+			if ended=$(persist_session_cost "$session_match" <<<"$aggregated"); then
 				rm -f "$snapshot" "$cursor" 2>/dev/null || true
 				[ "$ended" = 1 ] && continue
 			fi

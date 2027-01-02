@@ -5,14 +5,19 @@ import type { channels, createFeed, MonitorEvent } from "./feed";
 type Reading = ReturnType<typeof channels>;
 
 // Embedded in the live page. Monitor events and report revisions share one poll.
-export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnType<typeof createReplay>) {
+export function monitor(
+  feed: ReturnType<typeof createFeed>,
+  openReplay: ReturnType<typeof createReplay>,
+  names: ReadonlyMap<string, string>,
+  windowMs: number,
+) {
   const panel = document.createElement("section");
   panel.className = "monitor";
   const esc = (s: string) =>
     s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
   const num = (n: number) => String(n).padStart(2, "0");
   const clock = (t: number) => new Date(t).toISOString().slice(11, 19);
-  const name = (t: string) => (t === "opencode" ? "OpenCode" : t.charAt(0).toUpperCase() + t.slice(1));
+  const name = (t: string) => names.get(t) ?? t.charAt(0).toUpperCase() + t.slice(1);
   const age = (seconds: number) =>
     seconds < 60
       ? `${seconds}s`
@@ -26,7 +31,7 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
     const column = Array.from({ length: 24 }, (_, j) => symbols[(i * 17 + j * 7 + i * j) % symbols.length]).join("");
     return `<i style="margin-top:${((i * 47) % 189) - 160}px;opacity:${0.21 + ((i * 31) % 10) / 13}">${esc(column)}</i>`;
   }).join("");
-  panel.innerHTML = `<div class="monitor-head"><h1>Agent monitor</h1><span class="count" title="Active sessions reported within two minutes, excluding stops and ends"></span>
+  panel.innerHTML = `<div class="monitor-head"><h1>Agent monitor</h1><span class="count" title="Active sessions reported within ${windowMs / 60000} minutes, excluding stops and ends"></span>
     <div class="rate" hidden title="Events by second over the last minute">
       <svg viewBox="0 0 600 32" preserveAspectRatio="none" aria-hidden="true"><path/></svg>
       <span class="rate-count"></span>
@@ -296,7 +301,7 @@ export function monitor(feed: ReturnType<typeof createFeed>, openReplay: ReturnT
         "Replay incident · " +
         (stalled
           ? "Possible stall after repeated failures. Telemetry may be incomplete."
-          : "Observed within two minutes");
+          : `Observed within ${windowMs / 60000} minutes`);
     });
   }
 

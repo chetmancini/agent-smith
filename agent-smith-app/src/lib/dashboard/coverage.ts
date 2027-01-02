@@ -1,25 +1,25 @@
 import { type SupportedAgentTool, validateToolName } from "../agent-hosts";
-import type { Signal } from "../recommendations";
+import { signalByEvent } from "../signals";
 
 // Describe the shipped integrations. A particular installation may be older,
 // customized or disabled, so recorded counts are kept separate from support.
 const metrics = {
-  session_start: "Session starts",
-  tool_attempt: "Tool calls",
-  command_failure: "Command failures",
-  tool_failure: "Tool failures",
-  session_error: "Session errors",
-  stop_failure: "Stop failures",
-  test_failure_loop: "Test loops",
-  permission_request: "Permission requests",
-  permission_denied: "Permission denials",
-  permission_auto_denied: "Auto-denials",
-  permission_granted: "Permission grants",
-  clarifying_question: "Clarifications",
-  context_compression: "Compactions",
-  subagent_start: "Subagent starts",
-  file_edited: "File edits",
-  usage: "Sessions with usage",
+  session_start: { label: "Session starts" },
+  tool_attempt: { label: "Tool calls" },
+  command_failure: { label: "Command failures", issue: "Command failure" },
+  tool_failure: { label: "Tool failures", issue: "Tool failure" },
+  session_error: { label: "Session errors", issue: "Session error" },
+  stop_failure: { label: "Stop failures", issue: "Stop failure" },
+  test_failure_loop: { label: "Test loops", issue: "Test loop" },
+  permission_request: { label: "Permission requests" },
+  permission_denied: { label: "Permission denials", issue: "Permission denied" },
+  permission_auto_denied: { label: "Auto-denials", issue: "Auto-denial" },
+  permission_granted: { label: "Permission grants" },
+  clarifying_question: { label: "Clarifications" },
+  context_compression: { label: "Compactions" },
+  subagent_start: { label: "Subagent starts" },
+  file_edited: { label: "File edits" },
+  usage: { label: "Sessions with usage" },
 };
 
 export type MetricKey = keyof typeof metrics;
@@ -29,27 +29,10 @@ export function isMetric(kind: string): kind is MetricKey {
   return Object.hasOwn(metrics, kind);
 }
 
-export const issueCategories = new Map([
-  ["tool_failure", "Tool failure"],
-  ["command_failure", "Command failure"],
-  ["session_error", "Session error"],
-  ["stop_failure", "Stop failure"],
-  ["test_failure_loop", "Test loop"],
-  ["permission_denied", "Permission denied"],
-  ["permission_auto_denied", "Auto-denial"],
-]);
-
-export const signalByEvent: Partial<Record<MetricKey, Signal>> = {
-  tool_failure: "failures",
-  command_failure: "failures",
-  session_error: "failures",
-  stop_failure: "failures",
-  permission_denied: "permissionDenials",
-  permission_auto_denied: "permissionDenials",
-  test_failure_loop: "testFailureLoops",
-  clarifying_question: "clarifications",
-  context_compression: "contextCompression",
-};
+export const issueCategories = new Map<string, string>();
+for (const [key, metric] of Object.entries(metrics)) {
+  if ("issue" in metric) issueCategories.set(key, metric.issue);
+}
 
 type Integration = Partial<Record<MetricKey, true | string>>;
 const common = { session_start: true, command_failure: true, clarifying_question: true } as const;
@@ -119,7 +102,7 @@ const integrations: Record<SupportedAgentTool, Integration> = {
 export function capabilitiesFor(tools: string[]) {
   return metricKeys.map((key) => ({
     key,
-    label: metrics[key],
+    label: metrics[key].label,
     signal: signalByEvent[key],
     hosts: tools.map((tool) => {
       const integration = validateToolName(tool) ? integrations[tool] : undefined;

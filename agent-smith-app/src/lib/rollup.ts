@@ -21,6 +21,11 @@ function openDatabase(paths: AgentSmithPaths): Database {
   return db;
 }
 
+function eventFields(event: AgentSmithEvent) {
+  const cwd = typeof event.metadata.cwd === "string" ? event.metadata.cwd : null;
+  return [cwd, projectFromEvent(event), eventSnippet(event) || null] as const;
+}
+
 function initializeSchema(db: Database): void {
   db.exec(storageSql.schema_events);
 
@@ -35,14 +40,16 @@ function initializeSchema(db: Database): void {
   }
   const oldColumns = columns("sessions");
   const migrate =
-    oldColumns.length > 0 && !db.query("SELECT 1 FROM sqlite_master WHERE name = 'idx_sessions_tool_id'").get();
+    oldColumns.includes("session_id") &&
+    !db.query("SELECT 1 FROM sqlite_master WHERE name = 'idx_sessions_tool_id'").get();
   if (migrate) {
     // Keep existing reporting views bound to the replacement table.
     db.exec("PRAGMA legacy_alter_table = ON; ALTER TABLE sessions RENAME TO legacy_sessions;");
   }
   db.exec(storageSql.schema_sessions);
   if (migrate) {
-    const keys = oldColumns.map((key) => `"${key.replaceAll('"', '""')}"`).join(",");
+    const keys = db.query<{ columns: string | null }, []>(storageSql.legacy_session_columns).get()?.columns;
+    if (!keys) throw new Error("No compatible session columns found for migration");
     db.exec(`INSERT INTO sessions (${keys}) SELECT ${keys} FROM legacy_sessions;
              DROP TABLE legacy_sessions;
              PRAGMA legacy_alter_table = OFF;`);
@@ -58,12 +65,7 @@ function initializeSchema(db: Database): void {
       }
       const event = parseEventLine(JSON.stringify({ ...row, metadata }));
       if (!event) continue;
-      backfill.run(
-        typeof event.metadata.cwd === "string" ? event.metadata.cwd : null,
-        projectFromEvent(event),
-        eventSnippet(event) || null,
-        row.id,
-      );
+      backfill.run(...eventFields(event), row.id);
     }
     db.exec(storageSql.schema_backfill);
   }
@@ -175,20 +177,13 @@ function prepareEventWriter(db: Database): (event: AgentSmithEvent) => void {
   const insertEvent = db.query(storageSql.insert_event);
 
   return (event) => {
-    const metadataJson = JSON.stringify(event.metadata);
-    const cwd = typeof event.metadata.cwd === "string" ? event.metadata.cwd : null;
-    const project = projectFromEvent(event);
-    const snippet = eventSnippet(event);
-
     insertEvent.run(
       event.ts,
       event.tool,
       event.session_id,
       event.event_type,
-      metadataJson,
-      cwd,
-      project,
-      snippet.length > 0 ? snippet : null,
+      JSON.stringify(event.metadata),
+      ...eventFields(event),
     );
   };
 }

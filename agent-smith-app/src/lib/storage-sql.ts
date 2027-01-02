@@ -1,3 +1,5 @@
+import { signalEventTypes } from "./signals";
+
 // Shared with the native CLI at build time. Keep positional binds in sync with both writers.
 // Keep the indexed expressions and view identical so SQLite can read the
 // projection from index pages without fetching or parsing each JSON document.
@@ -85,12 +87,16 @@ export const storageSql = {
       assistant_turns INTEGER DEFAULT 0
     );
   `,
+  legacy_session_columns: `
+    SELECT group_concat(name) AS columns FROM pragma_table_info('sessions')
+    WHERE name IN (SELECT name FROM pragma_table_info('legacy_sessions'))
+  `,
   schema_backfill: `
     UPDATE sessions SET project = (SELECT project FROM events WHERE events.tool=sessions.tool
       AND events.session_id=sessions.session_id AND project IS NOT NULL ORDER BY id LIMIT 1),
       ended_at=COALESCE(ended_at, stopped_at),
       failure_count=(SELECT COUNT(*) FROM events WHERE events.tool=sessions.tool AND events.session_id=sessions.session_id
-        AND event_type IN ('command_failure','tool_failure','stop_failure','session_error')),
+        AND event_type IN (${signalEventTypes("failures")})),
       auto_denial_count=(SELECT COUNT(*) FROM events WHERE events.tool=sessions.tool AND events.session_id=sessions.session_id
         AND event_type='permission_auto_denied');
 
@@ -171,7 +177,7 @@ export const storageSql = {
         CASE WHEN NEW.event_type = 'session_stop' AND json_type(NEW.metadata, '$.stop_reason') = 'text'
           THEN json_extract(NEW.metadata, '$.stop_reason') END,
         1,
-        NEW.event_type IN ('tool_failure', 'command_failure', 'session_error', 'stop_failure'),
+        NEW.event_type IN (${signalEventTypes("failures")}),
         NEW.event_type = 'clarifying_question',
         NEW.event_type = 'test_failure_loop',
         NEW.event_type = 'permission_denied',

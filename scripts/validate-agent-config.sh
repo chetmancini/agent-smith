@@ -8,8 +8,6 @@ source "$SCRIPT_DIR/lib/runtime.sh"
 agent_smith_select_runtime "$SCRIPT_DIR/.."
 
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-# shellcheck source=scripts/lib/agent-tool.sh
-source "${SCRIPT_DIR}/lib/agent-tool.sh"
 
 TOOL=""
 REFRESH=0
@@ -47,6 +45,8 @@ if [[ -n "$SMITH_NATIVE" ]]; then
 	exec "$SMITH_NATIVE" validate-agent-config --shell "$@"
 fi
 
+# shellcheck source=scripts/lib/agent-tool.sh
+source "${SCRIPT_DIR}/lib/agent-tool.sh"
 TOOL="$(agent_smith_detect_tool "$TOOL")"
 SCHEMA_PATH="$(agent_smith_schema_cache_path "$TOOL")"
 SCHEMA_LABEL="$(agent_smith_tool_label "$TOOL")"
@@ -118,17 +118,13 @@ if [ -z "$CONFIG_FILES" ]; then
 fi
 
 VALIDATION_STATUS=0
+ajv_spec="$(agent_smith_host_field "$TOOL" draft)"
 
 while IFS= read -r config_path; do
 	[ -n "$config_path" ] || continue
 
 	tmp_json=""
 	parse_mode="json"
-	ajv_spec="draft7"
-	if [ "$TOOL" = "antigravity" ] || [ "$TOOL" = "gemini" ] || [ "$TOOL" = "codex" ]; then
-		ajv_spec="draft2020"
-	fi
-
 	if [[ "$config_path" == *.toml ]]; then
 		parse_mode="toml"
 		tmp_json="$(mktemp "${TMPDIR:-/tmp}/agent-smith-config.XXXXXX.json")"

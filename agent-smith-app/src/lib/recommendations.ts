@@ -1,21 +1,22 @@
-import { Database } from "bun:sqlite";
-import { lstatSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
+import type { Database } from "bun:sqlite";
 
 import {
   detectTool,
-  readJsonFile,
   type readSchemaMetadata,
   improvementRoot,
   schemaCachePath,
   type SupportedAgentTool,
 } from "./agent-hosts";
-import { type AgentRunner, defaultRunAgent, extractJsonObject } from "./agent-runner";
+import { type AgentRunner, defaultRunAgent, extractJsonObject, runAgentChecked } from "./agent-runner";
 import { eventSnippet } from "./events";
 import { resolvePaths } from "./paths";
-import { buildWhere, generateReport, type ReportFilters, type SignalSummary } from "./report";
-import { parseConfigFile, validateAgentConfig, type ConfigValidationResult } from "./schema-tools";
+import { withReport, type AgentSmithReport, type SignalSummary } from "./report";
+import { evidenceOrder, signals, signalEventTypes, type Signal } from "./signals";
+import { localTarget } from "./targets";
+import { inspectAgentConfigs, type ConfigValidationResult } from "./schema-tools";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
+
+export type { Signal } from "./signals";
 
 export interface ImprovementFilters {
   tool?: SupportedAgentTool;
@@ -41,21 +42,9 @@ export interface ImprovementEvidence {
   tool: SupportedAgentTool;
   project?: string;
   totalSessions: number;
-  report: ReturnType<typeof generateReport>;
-  signalRates: {
-    failures: SignalRate;
-    clarifications: SignalRate;
-    permissionDenials: SignalRate;
-    contextCompression: SignalRate;
-    testFailureLoops: SignalRate;
-  };
-  recentExamples: {
-    failures: EvidenceExample[];
-    clarifications: EvidenceExample[];
-    permissionDenials: EvidenceExample[];
-    contextCompression: EvidenceExample[];
-    testFailureLoops: EvidenceExample[];
-  };
+  report: AgentSmithReport;
+  signalRates: Record<Signal, SignalRate>;
+  recentExamples: Record<Signal, EvidenceExample[]>;
   schema: {
     schemaPath: string;
     metadata: ReturnType<typeof readSchemaMetadata>;
@@ -80,9 +69,6 @@ export interface ImprovementAction {
   targetFiles: string[];
   safeToAutoApply: boolean;
 }
-
-const signals = ["failures", "permissionDenials", "clarifications", "contextCompression", "testFailureLoops"] as const;
-export type Signal = (typeof signals)[number];
 
 export interface ImprovementRecommendation {
   signal?: Signal;
@@ -117,11 +103,6 @@ export interface ImprovementPromptContext {
   historicalRecommendationOutcomes?: string[];
 }
 
-interface SchemaDocument {
-  description?: unknown;
-  properties?: Record<string, { description?: unknown; deprecated?: unknown }> | unknown;
-}
-
 function rate({ sessions, events: eventCount }: SignalSummary, totalSessions: number): SignalRate {
   return {
     sessions,
@@ -131,56 +112,30 @@ function rate({ sessions, events: eventCount }: SignalSummary, totalSessions: nu
   };
 }
 
-function queryExamples(db: Database, filters: ReportFilters, eventTypes: string[], limit: number): EvidenceExample[] {
-  const { where, params } = buildWhere(filters);
-  const typePlaceholders = eventTypes.map(() => "?").join(", ");
-  const clauses = [where ? where.replace(/^WHERE /, "") : "", `event_type IN (${typePlaceholders})`]
-    .filter(Boolean)
-    .join(" AND ");
-  const finalWhere = clauses.length > 0 ? `WHERE ${clauses}` : "";
-
+function queryExamples(db: Database, signal: Signal, limit: number): EvidenceExample[] {
   const rows = db
     .query(
       `
-        SELECT ts, session_id AS sessionId, project, snippet, metadata
-        FROM events
-        ${finalWhere}
+        SELECT ts, session_id AS sessionId, project, snippet, metadata, tool, event_type
+        FROM scoped WHERE event_type IN (${signalEventTypes(signal)})
         ORDER BY ts DESC, id DESC
         LIMIT ?
       `,
     )
-    .all(...params, ...eventTypes, limit) as Array<{
-    ts: string;
-    sessionId: string;
-    project: string | null;
-    snippet: string | null;
-    metadata: string;
-  }>;
+    .all(limit) as Array<EvidenceExample & { tool: string; event_type: string; metadata: string }>;
 
   return rows.map((row) => {
-    const metadata = (() => {
+    let snippet = row.snippet?.trim();
+    if (!snippet) {
+      let metadata: Record<string, unknown>;
       try {
-        return JSON.parse(row.metadata) as Record<string, unknown>;
+        metadata = JSON.parse(row.metadata);
       } catch {
-        return {};
+        metadata = {};
       }
-    })();
-
-    return {
-      ts: row.ts,
-      sessionId: row.sessionId,
-      project: row.project,
-      snippet:
-        row.snippet?.trim() ||
-        eventSnippet({
-          ts: row.ts,
-          tool: filters.tool ?? "unknown",
-          session_id: row.sessionId,
-          event_type: eventTypes[0] ?? "unknown",
-          metadata,
-        }) ||
-        "(no snippet)",
-    };
+      snippet = eventSnippet({ ...row, session_id: row.sessionId, metadata });
+    }
+    return { ts: row.ts, sessionId: row.sessionId, project: row.project, snippet: snippet || "(no snippet)" };
   });
 }
 
@@ -201,13 +156,6 @@ function redactConfig(value: unknown): unknown {
     result[key] = looksSecret ? "[REDACTED]" : redactConfig(child);
   }
   return result;
-}
-
-function schemaProperties(schema: SchemaDocument): Record<string, { description?: unknown; deprecated?: unknown }> {
-  if (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties)) {
-    return {};
-  }
-  return schema.properties as Record<string, { description?: unknown; deprecated?: unknown }>;
 }
 
 function buildPrompt(evidence: ImprovementEvidence, repoRoot: string, context: ImprovementPromptContext = {}): string {
@@ -280,21 +228,6 @@ function buildPrompt(evidence: ImprovementEvidence, repoRoot: string, context: I
   );
 
   return lines.join("\n");
-}
-
-// Reject symlink traversal, including a symlink in a parent of a proposed new file.
-export function localTarget(root: string, file: string): boolean {
-  if (!file.trim() || file.startsWith("~") || file.split(sep).includes("..") || file.includes("\0")) return false;
-  const path = relative(root, resolve(root, file));
-  if (!path || path.startsWith(`..${sep}`) || path === "..") return false;
-  let current = root;
-  for (const part of path.split(sep)) {
-    if (part === ".git") return false;
-    current = resolve(current, part);
-    const info = lstatSync(current, { throwIfNoEntry: false });
-    if (info?.isSymbolicLink()) return false;
-  }
-  return !lstatSync(current, { throwIfNoEntry: false })?.isDirectory();
 }
 
 function parseAgentResponse(
@@ -400,33 +333,23 @@ export async function generateImprovementReport(
   const tool = detectTool(filters.tool, env, repoRoot);
   const scope = { tool, project: filters.project, sessions: filters.sessions ?? 50 };
   const limit = filters.limit ?? 5;
-  const report = generateReport(paths, { ...scope, limit });
-  const { health, totalSessions } = report;
-  const db = new Database(paths.dbFile, { readonly: true });
-  let recentExamples: ImprovementEvidence["recentExamples"];
-  try {
-    recentExamples = {
-      failures: queryExamples(db, scope, ["command_failure", "tool_failure", "session_error", "stop_failure"], limit),
-      clarifications: queryExamples(db, scope, ["clarifying_question"], limit),
-      permissionDenials: queryExamples(db, scope, ["permission_denied", "permission_auto_denied"], limit),
-      contextCompression: queryExamples(db, scope, ["context_compression"], limit),
-      testFailureLoops: queryExamples(db, scope, ["test_failure_loop"], limit),
-    };
-  } finally {
-    db.close();
-  }
+  const { report, recentExamples, signalRates } = withReport(paths, { ...scope, limit }, (report, db) => {
+    const recentExamples = {} as ImprovementEvidence["recentExamples"];
+    const signalRates = {} as ImprovementEvidence["signalRates"];
+    for (const signal of evidenceOrder) {
+      const healthKey = signal === "contextCompression" ? "contextCompressions" : signal;
+      signalRates[signal] = rate(report.health[healthKey], report.totalSessions);
+      recentExamples[signal] = queryExamples(db, signal, limit);
+    }
+    return { report, recentExamples, signalRates };
+  });
+  const { totalSessions } = report;
   const schemaPath = schemaCachePath(tool, env);
   const evidence: ImprovementEvidence = {
     ...scope,
     totalSessions,
     report,
-    signalRates: {
-      failures: rate(health.failures, totalSessions),
-      clarifications: rate(health.clarifications, totalSessions),
-      permissionDenials: rate(health.permissionDenials, totalSessions),
-      contextCompression: rate(health.contextCompressions, totalSessions),
-      testFailureLoops: rate(health.testFailureLoops, totalSessions),
-    },
+    signalRates,
     recentExamples,
     schema: { schemaPath, metadata: null, topLevelKeys: [], schemaDescriptionByKey: {} },
     config: { files: [] },
@@ -440,10 +363,12 @@ export async function generateImprovementReport(
     };
   }
 
-  const validation = await validateAgentConfig(tool, { env, cwd: repoRoot, refresh: filters.refreshSchema });
-  const schema = readJsonFile(schemaPath) as SchemaDocument | null;
-  if (!schema) throw new Error(`schema cache missing or invalid at ${schemaPath}`);
-  const properties = schemaProperties(schema);
+  const { validation, properties, configValues } = await inspectAgentConfigs(tool, {
+    env,
+    cwd: repoRoot,
+    refresh: filters.refreshSchema,
+  });
+  if (!properties) throw new Error(`schema cache missing or invalid at ${schemaPath}`);
   evidence.schema.metadata = validation.metadata;
   evidence.schema.topLevelKeys = Object.keys(properties).sort();
   for (const key of evidence.schema.topLevelKeys) {
@@ -455,18 +380,14 @@ export async function generateImprovementReport(
     ...config,
     redactedConfig:
       filters.includeSettings && config.parseStatus === "valid"
-        ? (redactConfig(parseConfigFile(config.configPath).value) as Record<string, unknown>)
+        ? (redactConfig(configValues.get(config.configPath)) as Record<string, unknown>)
         : null,
   }));
 
   const prompt = buildPrompt(evidence, repoRoot, options.promptContext);
   const runAgent = runtime.runAgent ?? defaultRunAgent;
-  const result = runAgent({ tool, prompt, repoRoot, env, phase: "analysis" });
-  if (result.exitCode !== 0)
-    throw new Error(
-      `reasoning engine failed for ${tool}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`,
-    );
-  return { ...base, ...parseAgentResponse(result.stdout, repoRoot) };
+  const stdout = runAgentChecked(runAgent, { tool, prompt, repoRoot, env, phase: "analysis" });
+  return { ...base, ...parseAgentResponse(stdout, repoRoot) };
 }
 
 function priorityTone(priority: ImprovementRecommendation["priority"]): "danger" | "warning" | "info" {

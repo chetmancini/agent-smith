@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-import { homeDir, repoRootFromHere } from "./agent-hosts";
+import { findAgentSmithRepoRoot, homeDir, readJsonFile, repoRootFromHere } from "./agent-hosts";
 
 const PLUGIN_NAME = "agent-smith";
 const DEFAULT_MARKETPLACE_NAME = "local-personal-plugins";
@@ -78,51 +78,25 @@ interface MarketplaceFile {
   [key: string]: unknown;
 }
 
-function findPluginRoot(startDir: string): string | null {
-  let current = resolve(startDir);
-
-  for (;;) {
-    if (existsSync(join(current, ".codex-plugin", "plugin.json"))) {
-      return current;
-    }
-
-    const parent = dirname(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
-}
+const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 
 export function resolveCodexInstallPaths(
   options: { env?: NodeJS.ProcessEnv; cwd?: string; repoRoot?: string } = {},
 ): CodexInstallPaths {
   const env = options.env ?? process.env;
   const cwd = resolve(options.cwd ?? process.cwd());
-  const repoRoot = resolve(options.repoRoot ?? findPluginRoot(cwd) ?? repoRootFromHere(env));
+  const repoRoot = resolve(options.repoRoot ?? findAgentSmithRepoRoot(cwd, [CODEX_MANIFEST]) ?? repoRootFromHere(env));
   const home = homeDir(env);
 
   return {
     repoRoot,
-    repoManifestPath: join(repoRoot, ".codex-plugin", "plugin.json"),
+    repoManifestPath: join(repoRoot, CODEX_MANIFEST),
     repoHooksPath: join(repoRoot, ".codex", "hooks.json"),
     repoMarketplacePath: join(repoRoot, ".agents", "plugins", "marketplace.json"),
     codexConfigPath: join(home, ".codex", "config.toml"),
     personalPluginPath: join(home, ".codex", "plugins", PLUGIN_NAME),
     personalMarketplacePath: join(home, ".agents", "plugins", "marketplace.json"),
   };
-}
-
-function readJsonFile(path: string): unknown | null {
-  if (!existsSync(path)) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return null;
-  }
 }
 
 function readCodexManifest(path: string): CodexManifest {

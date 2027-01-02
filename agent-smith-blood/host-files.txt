@@ -1,0 +1,16 @@
+.agents/plugins/marketplace.json
+.claude-plugin/marketplace.json
+.claude-plugin/plugin.json
+.codex-plugin/plugin.json
+.codex/hooks.json
+.grok/hooks/hooks.json
+.pi/extensions/agent-smith/index.ts
+antigravity/hooks.json
+assets/agent-smith.svg
+hooks/hooks.json
+gemini-extension/gemini-extension.json
+gemini-extension/hooks/hooks.json
+grok-plugin/plugin.json
+grok-plugin/hooks/hooks.json
+schemas/grok-config.schema.json
+schemas/pi-settings.schema.json

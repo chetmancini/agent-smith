@@ -1,13 +1,15 @@
 import type { createHistory } from "./history";
 import type { Outcome } from "./incidents";
 import type { createReplay } from "./replay";
-import type { Scope, Snapshot, Summary, summarize } from "./model";
+import type { Scope, Snapshot, Summary, measurementPolicy, summarize } from "./model";
 
 // This function runs in the browser, inside the generated file. No external resources or imports.
 export function mountDashboard(
   data: Snapshot,
   calculate: typeof summarize,
   replay: ReturnType<typeof createReplay>,
+  names: ReadonlyMap<string, string>,
+  { windowDays, minSessions }: typeof measurementPolicy,
   monitor?: HTMLElement,
   history?: ReturnType<typeof createHistory>,
 ) {
@@ -46,9 +48,6 @@ export function mountDashboard(
   const icon = (name: string, size = 16) =>
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[name]}"/></svg>`;
   const colors = ["#92d8b6", "#54e5c1", "#8dc9ff", "#ffc281", "#f2e4a6", "#d5a8ff"];
-  const names = new Map(
-    ["Claude", "OpenCode", "Codex", "Gemini", "Pi", "Grok", "Antigravity"].map((name) => [name.toLowerCase(), name]),
-  );
   const agent = (key: string) => esc(names.get(key) ?? key);
   const project = (key: string | null) => esc(key ?? "Unassigned");
   const empty = (name: string, title: string, note: string) =>
@@ -494,7 +493,7 @@ export function mountDashboard(
       const { rows, pager } = paginate(fixes);
       return `<section class="card"><div class="row"><h2>Loop attempts · ${num(fixes.length)}</h2>
         ${select("Outcome", "All outcomes", [...new Set(m.fixes.map((f) => f.state))], state)}</div>
-        <p>Resolved means the evaluator accepted the change. Rates compare sessions with the selected signal in the 14 days before and after each edit. Each side needs at least five sessions in this view. Other changes may affect these rates.</p>
+        <p>Resolved means the evaluator accepted the change. Rates compare sessions with the selected signal in the ${windowDays} days before and after each edit. Each side needs at least ${minSessions} sessions in this view. Other changes may affect these rates.</p>
         ${fixRows(rows)}${pager}</section>`;
     }
     if (tab === "Issues") {

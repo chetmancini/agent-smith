@@ -6,7 +6,6 @@ import { resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-import type { CliIO } from "../../cli";
 import { createTerminalTheme, type TerminalTheme } from "../terminal-theme";
 import { renderHtml } from "./html";
 import { serveDashboard } from "./live";
@@ -14,7 +13,10 @@ import { collectDashboard } from "./data";
 import { type DashboardFormat, type Scope, summarize } from "./model";
 import { renderTerminal } from "./terminal";
 
-type Output = Pick<CliIO, "stdout" | "stderr">;
+interface Output {
+  stdout(text: string): void;
+  stderr(text: string): void;
+}
 
 function save(file: string, content: string) {
   writeFileSync(file, content, { mode: 0o600, flag: "wx" });

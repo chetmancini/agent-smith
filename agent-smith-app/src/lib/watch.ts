@@ -1,66 +1,19 @@
-import { setTimeout as sleep } from "node:timers/promises";
-
-import type { AgentSmithPaths } from "./paths";
 import { eventSnippet, type AgentSmithEvent } from "./events";
-import { resolvePaths } from "./paths";
-import {
-  type EventFilters,
-  filterEvents,
-  type LogCursor,
-  readWatchTail,
-  scanLog,
-  sessionKey,
-  watchProject,
-} from "./store";
+import { type AgentSmithPaths, resolvePaths } from "./paths";
+import { type SessionSummary, sessionSignals, sessionCounters, attentionCounters } from "./session";
+import { signalByEvent } from "./signals";
+import { readWatchTail, sessionKey, watchProject } from "./store";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
+import type { WatchOptions, WatchResume } from "./watch-stream";
+export { watchEvents, type WatchOptions } from "./watch-stream";
 
-export interface WatchOptions extends Pick<EventFilters, "tool" | "project" | "since"> {
-  tail?: number;
-  pollMs?: number;
-  signal?: AbortSignal;
-  resume?: WatchResume;
+export interface WatchSessionSummary extends SessionSummary {
+  lastTs: string | null;
+  lastEventType: string | null;
 }
 
-const failureEventTypes = new Set(["tool_failure", "command_failure", "session_error", "stop_failure"]);
-
-interface SessionWatchState {
-  sessionId: string;
-  tool: string;
-  project: string | null;
-  startedAt: string | null;
-  endedAt: string | null;
-  durationSeconds: number | null;
-  stopReason: string | null;
+interface SessionWatchState extends Omit<WatchSessionSummary, "status"> {
   active: boolean;
-  eventCount: number;
-  failureCount: number;
-  denialCount: number;
-  clarificationCount: number;
-  testLoopCount: number;
-  compressionCount: number;
-  lastTs: string | null;
-  lastEventType: string | null;
-  lastSnippet: string | null;
-}
-
-export interface WatchSessionSummary {
-  sessionId: string;
-  tool: string;
-  project: string | null;
-  status: "active" | "active-attention" | "attention" | "completed";
-  startedAt: string | null;
-  endedAt: string | null;
-  durationSeconds: number | null;
-  stopReason: string | null;
-  eventCount: number;
-  failureCount: number;
-  denialCount: number;
-  clarificationCount: number;
-  testLoopCount: number;
-  compressionCount: number;
-  lastTs: string | null;
-  lastEventType: string | null;
-  lastSnippet: string | null;
 }
 
 export interface WatchGroupSummary {
@@ -95,6 +48,7 @@ export interface WatchDashboardSnapshot {
   toolSummary: WatchGroupSummary[];
   projectSummary: WatchGroupSummary[];
   recentEvents: string[];
+  recentEventTypes: string[];
   eventRateBuckets: number[];
 }
 
@@ -102,16 +56,9 @@ export interface WatchDashboardState {
   sessions: Map<string, SessionWatchState>;
   totalEvents: number;
   lastUpdatedAt: string | null;
-  recentEvents: string[];
+  recentEvents: { kind: string; text: string }[];
   eventTimestamps: number[];
   eventTimestampStart: number;
-}
-
-// The TUI can replace the snapshot between polls. Its project index and
-// cursor must always advance together with the visible history.
-interface WatchResume {
-  cursor: LogCursor;
-  projects: Map<string, string>;
 }
 
 export interface WatchDashboardSeed extends WatchResume {
@@ -123,51 +70,10 @@ const eventRateBucketCount = 15;
 const eventRateBucketDurationMs = 60_000;
 const eventTimestampCompactThreshold = 256;
 
-export async function* watchEvents(
-  paths = resolvePaths(),
-  options: WatchOptions = {},
-): AsyncGenerator<AgentSmithEvent> {
-  let resume = options.resume;
-  if (!resume) {
-    const projects = new Map<string, string>();
-    const { events, ...cursor } = readWatchTail(paths.eventsFile, options.tail ?? 0, options, projects);
-    resume = { cursor, projects };
-    yield* events;
-  }
-
-  while (!options.signal?.aborted) {
-    const events: AgentSmithEvent[] = [];
-    resume.cursor = scanLog(paths.eventsFile, resume.cursor, (event) => events.push(event));
-    yield* filterEvents(events, options, resume.projects);
-
-    await sleep(options.pollMs ?? 1000, undefined, {
-      signal: options.signal,
-    }).catch((error) => {
-      if (options.signal?.aborted || error?.name === "AbortError") {
-        return;
-      }
-      throw error;
-    });
-  }
-}
-
-function eventTone(eventType: string): "success" | "warning" | "danger" | "info" {
-  switch (eventType) {
-    case "session_start":
-      return "success";
-    case "permission_auto_denied":
-    case "permission_denied":
-    case "test_failure_loop":
-    case "context_compression":
-      return "warning";
-    case "tool_failure":
-    case "command_failure":
-    case "session_error":
-    case "stop_failure":
-      return "danger";
-    default:
-      return "info";
-  }
+export function eventTone(eventType: string) {
+  if (eventType === "session_start") return "success";
+  const signal = signalByEvent[eventType];
+  return signal ? sessionSignals[signal].tone : "info";
 }
 
 export function formatWatchedEvent(event: AgentSmithEvent, theme: TerminalTheme = createTerminalTheme()): string {
@@ -202,16 +108,6 @@ function createInitialSessionState(event: AgentSmithEvent): SessionWatchState {
   };
 }
 
-function countActiveSessions(sessions: Map<string, SessionWatchState>): number {
-  let active = 0;
-  for (const session of sessions.values()) {
-    if (session.active) {
-      active += 1;
-    }
-  }
-  return active;
-}
-
 export function formatWatchDuration(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds)) {
     return "-";
@@ -226,12 +122,8 @@ export function formatWatchDuration(seconds: number | null): string {
   return remainder === 0 ? `${minutes}m` : `${minutes}m${remainder}s`;
 }
 
-function sessionNeedsAttention(
-  session: Pick<SessionWatchState, "failureCount" | "denialCount" | "testLoopCount" | "compressionCount">,
-): boolean {
-  return (
-    session.failureCount > 0 || session.denialCount > 0 || session.testLoopCount > 0 || session.compressionCount > 0
-  );
+function sessionNeedsAttention(session: SessionWatchState): boolean {
+  return attentionCounters.some(({ count }) => session[count] > 0);
 }
 
 function resolveSessionStatus(session: SessionWatchState): WatchSessionSummary["status"] {
@@ -240,11 +132,6 @@ function resolveSessionStatus(session: SessionWatchState): WatchSessionSummary["
   }
 
   return sessionNeedsAttention(session) ? "attention" : "completed";
-}
-
-function eventDetail(event: AgentSmithEvent): string {
-  const snippet = eventSnippet(event);
-  return snippet.length > 0 ? snippet : event.event_type;
 }
 
 function truncate(text: string, limit = 80): string {
@@ -284,8 +171,7 @@ function summarizeGroups(
   });
 }
 
-function formatDashboardRecentEvent(event: AgentSmithEvent, session: SessionWatchState): string {
-  const snippet = eventDetail(event);
+function formatDashboardRecentEvent(event: AgentSmithEvent, session: SessionWatchState, snippet: string): string {
   const project = watchProject(event) ?? session.project ?? "-";
   const suffix = snippet.length > 0 ? ` ${truncate(snippet, 64)}` : "";
   return `${event.ts.slice(11, 19)} ${event.tool.padEnd(8)} ${project.padEnd(16)} ${event.event_type}${suffix}`;
@@ -344,11 +230,12 @@ function recordEventTimestamp(state: WatchDashboardState, eventEpoch: number, no
   }
 }
 
-export function applyEventToWatchDashboardState(state: WatchDashboardState, event: AgentSmithEvent): void {
-  const session = state.sessions.get(sessionKey(event)) ?? createInitialSessionState(event);
+function updateSession(sessions: Map<string, SessionWatchState>, event: AgentSmithEvent) {
+  const key = sessionKey(event);
+  const session = sessions.get(key) ?? createInitialSessionState(event);
+  const wasActive = session.active;
   const snippet = eventSnippet(event);
 
-  session.tool = event.tool;
   session.project ??= watchProject(event);
   session.lastTs = event.ts;
   session.lastEventType = event.event_type;
@@ -372,27 +259,29 @@ export function applyEventToWatchDashboardState(state: WatchDashboardState, even
     session.startedAt = event.ts;
   }
 
-  if (failureEventTypes.has(event.event_type)) {
-    session.failureCount += 1;
-  } else if (event.event_type === "permission_denied" || event.event_type === "permission_auto_denied") {
-    session.denialCount += 1;
-  } else if (event.event_type === "clarifying_question") {
-    session.clarificationCount += 1;
-  } else if (event.event_type === "test_failure_loop") {
-    session.testLoopCount += 1;
-  } else if (event.event_type === "context_compression") {
-    session.compressionCount += 1;
-  }
+  const signal = signalByEvent[event.event_type];
+  const counter = signal && sessionSignals[signal];
+  if (counter) session[counter.count]++;
 
   if (snippet.length > 0 && (!stopped || !session.lastSnippet)) {
     session.lastSnippet = snippet;
   }
 
+  sessions.set(key, session);
+  return {
+    session,
+    counter,
+    detail: snippet || event.event_type,
+    activeChange: Number(session.active) - Number(wasActive),
+  };
+}
+
+export function applyEventToWatchDashboardState(state: WatchDashboardState, event: AgentSmithEvent): void {
+  const { session, detail } = updateSession(state.sessions, event);
   state.totalEvents += 1;
   state.lastUpdatedAt = event.ts;
-  state.sessions.set(sessionKey(event), session);
-  state.recentEvents.unshift(formatDashboardRecentEvent(event, session));
-  state.recentEvents = state.recentEvents.slice(0, 24);
+  state.recentEvents.unshift({ kind: event.event_type, text: formatDashboardRecentEvent(event, session, detail) });
+  if (state.recentEvents.length > 24) state.recentEvents.pop();
 
   const eventEpoch = new Date(event.ts).getTime();
   recordEventTimestamp(state, eventEpoch);
@@ -421,25 +310,10 @@ export function snapshotWatchDashboard(
   options: { activeLimit?: number; historyLimit?: number; groupLimit?: number } = {},
 ): WatchDashboardSnapshot {
   const sessions = [...state.sessions.values()];
-  const sessionRows: WatchSessionSummary[] = sessions.map((session) => ({
-    sessionId: session.sessionId,
-    tool: session.tool,
-    project: session.project,
-    status: resolveSessionStatus(session),
-    startedAt: session.startedAt,
-    endedAt: session.endedAt,
-    durationSeconds: session.durationSeconds,
-    stopReason: session.stopReason,
-    eventCount: session.eventCount,
-    failureCount: session.failureCount,
-    denialCount: session.denialCount,
-    clarificationCount: session.clarificationCount,
-    testLoopCount: session.testLoopCount,
-    compressionCount: session.compressionCount,
-    lastTs: session.lastTs,
-    lastEventType: session.lastEventType,
-    lastSnippet: session.lastSnippet,
-  }));
+  const sessionRows: WatchSessionSummary[] = sessions.map((session) => {
+    const { active: _active, ...row } = session;
+    return { ...row, status: resolveSessionStatus(session) };
+  });
 
   const byRecent = (left: WatchSessionSummary, right: WatchSessionSummary) => {
     const leftTs = left.lastTs ?? "";
@@ -501,7 +375,8 @@ export function snapshotWatchDashboard(
     historicalSessionRows,
     toolSummary: summarizeGroups(sessions, (session) => session.tool).slice(0, options.groupLimit ?? 6),
     projectSummary: summarizeGroups(sessions, (session) => session.project ?? "-").slice(0, options.groupLimit ?? 6),
-    recentEvents: [...state.recentEvents],
+    recentEvents: state.recentEvents.map((row) => row.text),
+    recentEventTypes: state.recentEvents.map((row) => row.kind),
     eventRateBuckets,
   };
 }
@@ -509,78 +384,35 @@ export function snapshotWatchDashboard(
 export function createSessionWatchFormatter(
   theme: TerminalTheme = createTerminalTheme(),
 ): (event: AgentSmithEvent) => string {
-  const state = createWatchDashboardState();
+  const sessions = new Map<string, SessionWatchState>();
+  let active = 0;
 
   return (event) => {
-    applyEventToWatchDashboardState(state, event);
-    const session = state.sessions.get(sessionKey(event)) ?? createInitialSessionState(event);
-
+    const update = updateSession(sessions, event);
+    const { session, counter } = update;
+    active += update.activeChange;
     let level = "EVENT";
-    let detail = eventDetail(event);
+    let detail = update.detail;
 
-    switch (event.event_type) {
-      case "session_start":
-        level = "START";
-        detail = "session opened";
-        break;
-      case "session_end":
-      case "session_stop": {
-        level = event.event_type === "session_end" ? "END" : "STOP";
-        const stopReason = session.stopReason ?? "unknown";
-        const durationSeconds = session.durationSeconds;
-        detail = [
-          stopReason,
-          formatWatchDuration(durationSeconds),
-          `events=${session.eventCount}`,
-          session.failureCount > 0 ? `fail=${session.failureCount}` : "",
-          session.denialCount > 0 ? `deny=${session.denialCount}` : "",
-          session.clarificationCount > 0 ? `ask=${session.clarificationCount}` : "",
-          session.testLoopCount > 0 ? `loop=${session.testLoopCount}` : "",
-          session.compressionCount > 0 ? `compress=${session.compressionCount}` : "",
-        ]
-          .filter(Boolean)
-          .join(" ");
-        break;
-      }
-      case "tool_failure":
-      case "command_failure":
-      case "session_error":
-      case "stop_failure":
-        level = "FAIL";
-        detail = `${eventDetail(event)} fail=${session.failureCount}`;
-        break;
-      case "permission_auto_denied":
-      case "permission_denied":
-        level = "DENY";
-        detail = `${eventDetail(event)} deny=${session.denialCount}`;
-        break;
-      case "clarifying_question":
-        level = "ASK";
-        detail = `${eventDetail(event)} ask=${session.clarificationCount}`;
-        break;
-      case "test_failure_loop":
-        level = "LOOP";
-        detail = `${eventDetail(event)} loop=${session.testLoopCount}`;
-        break;
-      case "context_compression":
-        level = "COMPRESS";
-        detail = `${eventDetail(event)} compress=${session.compressionCount}`;
-        break;
-      default:
-        break;
+    if (event.event_type === "session_start") {
+      level = "START";
+      detail = "session opened";
+    } else if (event.event_type === "session_stop" || event.event_type === "session_end") {
+      level = event.event_type === "session_end" ? "END" : "STOP";
+      detail = [
+        session.stopReason ?? "unknown",
+        formatWatchDuration(session.durationSeconds),
+        `events=${session.eventCount}`,
+        ...sessionCounters.flatMap(({ count, label }) => (session[count] ? [`${label}=${session[count]}`] : [])),
+      ].join(" ");
+    } else if (counter) {
+      level = counter.label.toUpperCase();
+      detail += ` ${counter.label}=${session[counter.count]}`;
     }
 
     const time = event.ts.slice(11, 19);
     const project = watchProject(event) ?? session.project ?? "-";
-    const active = countActiveSessions(state.sessions);
-    const tone =
-      level === "FAIL"
-        ? "danger"
-        : level === "DENY" || level === "LOOP" || level === "COMPRESS"
-          ? "warning"
-          : level === "START"
-            ? "success"
-            : "info";
+    const tone = eventTone(event.event_type);
 
     return [
       theme.muted(time),

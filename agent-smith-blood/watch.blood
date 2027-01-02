@@ -52,20 +52,11 @@ priv fn watch_options(args: Vec<str>, interactive: bool) -> WatchOptions fails {
     opts
 }
 
-priv fn live_text(value: std.json.Value, field: str) -> str {
-    let .Some(item) = value.get_view(field) else { return "" }
-    item.as_str() ?? ""
-}
-
 priv fn watch_pad(s: str, width: u64) -> str {
     let n = std.text.str_width(s)
     if n >= width { return s.clone() }
     "$s${std.text.repeat(" ", width - n)}"
 }
-
-priv fn watch_session_key(tool: str, session: str) -> str { "${tool.len()}:$tool$session" }
-
-priv fn watch_key(e: Event) -> str { watch_session_key(e.tool, e.session_id) }
 
 priv struct WatchState {
     monitor: Monitor = Monitor {},
@@ -98,12 +89,6 @@ priv fn watch_attention(session: WatchSession) -> bool {
     session.failures + session.denials + session.loops + session.compressions > 0
 }
 
-priv fn watch_duration(seconds: u64) -> str {
-    if seconds < 60 { return "${seconds}s" }
-    if seconds % 60 == 0 { return "${seconds / 60}m" }
-    "${seconds / 60}m${seconds % 60}s"
-}
-
 priv fn watch_counts(session: WatchSession) -> str {
     let out = "events=${session.events}"
     if session.failures > 0 { out.push(" fail=${session.failures}") }
@@ -115,7 +100,7 @@ priv fn watch_counts(session: WatchSession) -> str {
 }
 
 priv fn watch_update(mut state: WatchState, event: Event, project: str) -> str {
-    let key = watch_key(event)
+    let key = event_channel_key(event)
     let s = state.sessions.remove(key) ?? WatchSession {}
     let alert = watch_attention(s)
     let kind = event.event_type.clone()
@@ -143,7 +128,7 @@ priv fn watch_update(mut state: WatchState, event: Event, project: str) -> str {
             if reason.is_empty() { reason = live_text(event.metadata, "reason") }
             if !reason.is_empty() { s.reason = reason }
             if event.metadata.get_view("duration_seconds") is .Some(val) {
-                if val.as_u64() is .Some(n) { s.duration = watch_duration(n) }
+                if val.as_u64() is .Some(n) { s.duration = minute_duration(n) }
             }
             detail = "${s.reason} ${s.duration} ${watch_counts(s)}"
         },
@@ -203,7 +188,7 @@ priv fn watch_event_line(event: Event, project: str) -> str {
 priv fn watch_project(state: WatchState, event: Event) -> str {
     let explicit = event_project(event)
     if !explicit.is_empty() { return explicit }
-    state.projects.lookup(watch_key(event)) ?? ""
+    state.projects.lookup(event_channel_key(event)) ?? ""
 }
 
 priv fn watch_show(mut state: WatchState, event: Event, mode: WatchMode)
@@ -259,7 +244,7 @@ priv fn watch_poll(mut state: WatchState, mut held: Option<std.os.Fd>, file: str
 priv fn watch_remember_project(mut state: WatchState, event: Event) {
     let project = event_project(event)
     if project.is_empty() { return }
-    let key = watch_key(event)
+    let key = event_channel_key(event)
     if !state.projects.contains(key) { state.projects.insert(move key, move project) }
 }
 

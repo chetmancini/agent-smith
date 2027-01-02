@@ -1,5 +1,25 @@
 import type { MonitorEvent } from "./feed";
 
+export const incidentPolicy = { windowMs: 120_000, batchSize: 16 };
+
+export const incidentKinds = new Set([
+  "session_start",
+  "session_stop",
+  "session_end",
+  "session_error",
+  "stop_failure",
+  "tool_attempt",
+  "tool_failure",
+  "command_failure",
+  "tool_success",
+  "test_failure_loop",
+  "test_recovered",
+  "permission_granted",
+  "permission_denied",
+  "permission_auto_denied",
+  "context_compression",
+]);
+
 export interface Outcome {
   trigger: MonitorEvent;
   reason: string;

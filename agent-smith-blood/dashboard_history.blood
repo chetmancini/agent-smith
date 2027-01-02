@@ -4,18 +4,16 @@ namespace smith
 // Project just the evidence needed by the detector, keeping private labels
 // scoped to this session and discarding them before reading the next one.
 priv fn incident_evidence(db: u64, id: u64) -> str needs { Sql } fails { Error } {
-    let stmt = db_prepare(db, """
+    let stmt = db_bound(db, """
         WITH tape AS (
           SELECT row_number() OVER (ORDER BY seq) AS step, eid, at, tool, project, kind FROM raw
           WHERE issue IS NOT NULL OR kind NOT IN ('tool_failure','command_failure')
         )
         SELECT t.step,t.at,t.tool,t.project,t.kind,e.metadata FROM tape t
           CROSS JOIN events e ON e.id=t.eid
-          WHERE t.kind IN ('session_start','session_stop','session_end','session_error','stop_failure',
-            'tool_attempt','tool_failure','command_failure','tool_success','test_failure_loop','test_recovered',
-            'permission_granted','permission_denied','permission_auto_denied','context_compression')
+          WHERE t.kind IN (SELECT value FROM json_each(?))
           ORDER BY t.step
-        """)?
+        """, [incident_kinds()])?
     defer Sql.finish(stmt)
     let out = "["
     let labels = Monitor {}
@@ -37,7 +35,7 @@ priv fn incident_evidence(db: u64, id: u64) -> str needs { Sql } fails { Error }
 // public-to-private mapping and the report cutoff before reusing a batch.
 priv fn history_tag(db: u64, boot: str, keys: str) -> Option<str> needs { Sql } fails { Error } {
     let sessions = keys.split(",")
-    if keys.is_empty() || sessions.len() > 16 { return .None }
+    if keys.is_empty() || sessions.len() > history_batch_size() { return .None }
     let stmt = db_prepare(db, """
         SELECT i.sid,d.revision,p.first FROM ids i CROSS JOIN days d ON d.sid=i.sid CROSS JOIN period p
         WHERE i.id=? AND d.firstAt>=p.first LIMIT 1
@@ -57,7 +55,7 @@ priv fn history_tag(db: u64, boot: str, keys: str) -> Option<str> needs { Sql } 
 
 priv fn live_incidents(db: u64, keys: str) -> Option<str> needs { Sql } fails { Error } {
     let sessions = keys.split(",")
-    if keys.is_empty() || sessions.len() > 16 { return .None }
+    if keys.is_empty() || sessions.len() > history_batch_size() { return .None }
     let out = "["
     for key in sessions {
         let .Some(rows) = live_session(db, key, true)? else { return .None }

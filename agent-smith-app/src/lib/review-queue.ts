@@ -2,7 +2,7 @@ import { hostname } from "node:os";
 import type { SupportedAgentTool } from "./agent-hosts";
 import type { AgentSmithPaths } from "./paths";
 import { openHistoryDatabase } from "./recommendation-history";
-import { localTarget, type ImprovementAction, type ImprovementRecommendation } from "./recommendations";
+import type { ImprovementAction, ImprovementRecommendation } from "./recommendations";
 import { snapshotTargets } from "./targets";
 
 interface ReviewRow {
@@ -22,7 +22,7 @@ const expired = (row: ReviewRow) => Date.now() - Date.parse(row.created_at) >= 3
 function snapshot(root: string, proposal: ImprovementRecommendation) {
   try {
     const files = proposal.actions[0]?.targetFiles;
-    if (proposal.actions.length !== 1 || !files?.length || !files.every((file) => localTarget(root, file))) return null;
+    if (proposal.actions.length !== 1 || !files?.length) return null;
     return snapshotTargets(root, proposal);
   } catch {
     // Unreadable targets can still be inspected and dismissed.

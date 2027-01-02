@@ -58,7 +58,7 @@ priv fn monitor_entry(event: Event, move project: str) -> Option<MonitorEntry> {
     if hit.agent == "opencode" && hit.kind == "context_compression" && (event_field(event, "trigger") ?? "") == "compacting" {
         hit.compactionStart = .Some(true)
     }
-    let entry = MonitorEntry { key: watch_key(event), detail: notice_detail(event), hit: move hit }
+    let entry = MonitorEntry { key: event_channel_key(event), detail: notice_detail(event), hit: move hit }
     let failure = event.event_type == "command_failure" || event.event_type == "tool_failure"
     if failure || event.event_type == "tool_attempt" || event.event_type == "tool_success" {
         let call = event_field(event, if failure { "tool_use_id" } else { "retry_of" }) ?? ""
@@ -192,7 +192,7 @@ priv fn monitor_read(db: u64, mut m: Monitor, fd: std.os.Fd, size: u64, start: u
 priv fn monitor_learn(db: u64, save: u64, mut previous: str, event: Event) needs { Sql } fails { Error } {
     let project = event_project(event)
     if project.is_empty() { return }
-    let key = watch_key(event)
+    let key = event_channel_key(event)
     if previous == key { return }
     db_bind(db, save, 1, key)?
     db_bind(db, save, 2, project)?

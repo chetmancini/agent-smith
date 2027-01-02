@@ -24,7 +24,6 @@ import {
   metricsOnTestResult,
   metricsOnFileEdited,
   normalizeExitCode,
-  setSessionId,
 } from "./lib/metrics.js"
 import { findTestForFile } from "./lib/test-runner.js"
 import { isVaguePrompt, getClarificationNote } from "./lib/vague-prompt.js"
@@ -32,21 +31,14 @@ import { isVaguePrompt, getClarificationNote } from "./lib/vague-prompt.js"
 /**
  * Commands that are expected to fail (not real errors)
  */
-const EXPECTED_FAILURE_COMMANDS = [
-  /command -v/,
-  /which /,
-  /test -/,
-  /\[ -/,
-  /git rev-parse/,
-  /hash /,
-  /type /,
-]
+const EXPECTED_FAILURE_COMMANDS = ["command -v", "which ", "test -", "[ -", "git rev-parse", "hash ", "type "]
 
 /**
  * Check if a bash command failure is expected (not a real error)
  */
 function isExpectedFailure(command: string): boolean {
-  return EXPECTED_FAILURE_COMMANDS.some((pattern) => pattern.test(command))
+  const trimmed = command.trim()
+  return EXPECTED_FAILURE_COMMANDS.some((prefix) => trimmed.startsWith(prefix))
 }
 
 /**
@@ -132,11 +124,6 @@ function isPermissionGrantedResponse(response: unknown): boolean | undefined {
   return undefined
 }
 
-type PendingPermission = {
-  tool: string
-  timestamp: number
-}
-
 // Correlate only explicit Bash retries. Keep command contents out of attempt
 // and recovery records. A concurrent call started before failure cannot clear it.
 function shellKey(tool: string, args?: Record<string, unknown>): string | undefined {
@@ -151,7 +138,7 @@ function sessionState(): SessionState {
 
 type SessionState = {
   failedCommands: Map<string, { failed: string; retry?: string }>
-  pendingPermissions: Map<string, PendingPermission>
+  pendingPermissions: Map<string, string>
   editedFiles: Set<string>
 }
 
@@ -174,9 +161,9 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
   // Get project identifier from project object or directory
   const projectId = project?.id ?? directory.split("/").pop() ?? "unknown"
 
-  function getSessionState(sessionId: string, create = true): SessionState | undefined {
+  function getSessionState(sessionId: string): SessionState {
     const existing = sessionStates.get(sessionId)
-    if (existing || !create) {
+    if (existing) {
       return existing
     }
 
@@ -204,7 +191,6 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           if (sessionId) {
             sessionStates.set(sessionId, sessionState())
           }
-          setSessionId(sessionId)
           metricsOnSessionStart(directory, projectId, sessionId)
 
           await client.app.log({
@@ -224,22 +210,14 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           break
         }
 
-        case "session.deleted": {
-          metricsOnSessionStop("deleted", eventSessionId)
-          if (eventSessionId) {
-            sessionStates.delete(eventSessionId)
-          }
-          break
-        }
-
+        case "session.deleted":
         case "session.error": {
           const info = props?.info as Record<string, unknown> | undefined
-          const error = sessionErrorMessage(info?.error ?? props?.error)
-          metricsOnSessionError(error, undefined, eventSessionId)
-          metricsOnSessionStop("error", eventSessionId)
-          if (eventSessionId) {
-            sessionStates.delete(eventSessionId)
-          }
+          const error = eventType === "session.error" ? sessionErrorMessage(info?.error ?? props?.error) : undefined
+          if (error) metricsOnSessionError(error, undefined, eventSessionId)
+          metricsOnSessionStop(error ? "error" : "deleted", eventSessionId)
+          if (eventSessionId) sessionStates.delete(eventSessionId)
+          if (!error) break
 
           await client.app.log({
             body: {
@@ -273,15 +251,15 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           const granted =
             (props?.granted as boolean | undefined) ??
             isPermissionGrantedResponse(props?.response ?? props?.reply)
-          const sessionState = eventSessionId ? getSessionState(eventSessionId, false) : undefined
+          const sessionState = eventSessionId ? sessionStates.get(eventSessionId) : undefined
 
           if (id !== undefined && granted !== undefined && sessionState) {
-            const pending = sessionState.pendingPermissions.get(id)
-            if (pending) {
+            const tool = sessionState.pendingPermissions.get(id)
+            if (tool !== undefined) {
               if (granted) {
-                metricsOnPermissionGranted(pending.tool, eventSessionId)
+                metricsOnPermissionGranted(tool, eventSessionId)
               } else {
-                metricsOnPermissionDenied(pending.tool, eventSessionId)
+                metricsOnPermissionDenied(tool, eventSessionId)
               }
               sessionState.pendingPermissions.delete(id)
             }
@@ -295,7 +273,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
           if (path) {
             metricsOnFileEdited(path, linesChanged, eventSessionId)
             if (eventSessionId) {
-              getSessionState(eventSessionId)?.editedFiles.add(path)
+              getSessionState(eventSessionId).editedFiles.add(path)
             }
           }
           break
@@ -320,7 +298,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
       const toolName = input.type ?? "unknown"
       const permissionId = input.id ?? `${Date.now()}-${toolName}`
       const sessionState = getSessionState(input.sessionID)
-      sessionState?.pendingPermissions.set(permissionId, { tool: toolName, timestamp: Date.now() })
+      sessionState.pendingPermissions.set(permissionId, toolName)
 
       // Don't modify the output status — just observe
     },
@@ -374,17 +352,13 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
         )
 
         // Skip expected failures for bash commands
-        if (toolName.toLowerCase() === "bash") {
-          if (isExpectedFailure(command)) {
-            return
-          }
-        }
+        if (toolName.toLowerCase() === "bash" && isExpectedFailure(command)) return
 
         if (!errorMessage) {
           errorMessage = `exit ${exitCode}`
         }
         const key = shellKey(toolName, args)
-        const failed = key && toolUseId && sessionId && getSessionState(sessionId)?.failedCommands
+        const failed = key && toolUseId && sessionId && getSessionState(sessionId).failedCommands
         if (failed) {
           failed.delete(key)
           failed.set(key, { failed: toolUseId })
@@ -490,7 +464,7 @@ export const AgentSmithPlugin: Plugin = async ({ project, client, $, directory, 
      * Compaction hook — inject custom context for session continuity
      */
     "experimental.session.compacting": async ({ sessionID }, output) => {
-      const sessionState = getSessionState(sessionID, false)
+      const sessionState = sessionStates.get(sessionID)
       // Count only completed compactions in session.compacted.
       output.context.push(`## Agent Smith Session Context
 

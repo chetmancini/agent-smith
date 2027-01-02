@@ -14,15 +14,15 @@ priv fn dashboard_fix_rows(db: u64, mut out: std.json.Writer, html: bool)
 priv fn dashboard_measurements(db: u64) needs { Sql } fails { Error } {
     // A fix measures complete host/project sessions, regardless of how many
     // days, calls or repeated failures each session contains.
-    db_exec(db, """
+    db_write(db, """
         CREATE TEMP TABLE measured AS
-        WITH changes AS (
+        WITH policy AS (SELECT ? AS settings), changes AS (
           SELECT f.id,julianday(f.at) AS edited,f.tool,f.project,f.signal,
-            CASE f.signal WHEN 'failures' THEN 'Failures' WHEN 'permissionDenials' THEN 'Permission denials'
-              WHEN 'clarifications' THEN 'Clarifications' WHEN 'contextCompression' THEN 'Context compression'
-              WHEN 'testFailureLoops' THEN 'Test failure loops' END AS label,
+            json_extract(settings,'$.labels.'||f.signal) AS label,
+            json_extract(settings,'$.windowDays') AS windowDays,
+            json_extract(settings,'$.minSessions') AS minSessions,
             max(support IN ('supported','limited')) AS available,max(support='unknown') AS unknown
-          FROM fixes f JOIN cells c USING(tool,signal) WHERE files>0 AND f.project IS NOT NULL GROUP BY f.id
+          FROM fixes f JOIN cells c USING(tool,signal) CROSS JOIN policy WHERE files>0 AND f.project IS NOT NULL GROUP BY f.id
         ), spans AS (
           SELECT tool,project,sid,julianday(min(firstAt)) AS started,julianday(max(at)) AS ended
           FROM activity WHERE NOT clipped GROUP BY sid,project
@@ -34,16 +34,16 @@ priv fn dashboard_measurements(db: u64) needs { Sql } fails { Error } {
             count(h.sid) FILTER (WHERE s.ended<f.edited) AS a1,
             count(h.sid) FILTER (WHERE s.started>=f.edited) AS a2
           FROM changes f LEFT JOIN spans s ON s.tool=f.tool AND s.project=f.project
-            AND s.started>=f.edited-14 AND s.ended<f.edited+14
+            AND s.started>=f.edited-f.windowDays AND s.ended<f.edited+f.windowDays
           LEFT JOIN hits h ON h.sid=s.sid AND h.project=s.project AND h.signal=f.signal
           GROUP BY f.id
         )
-        SELECT id,json_object('label',label,'windowDays',14,'minSessions',5,
+        SELECT id,json_object('label',label,'windowDays',windowDays,'minSessions',minSessions,
           'before',json_object('sessions',n1,'affected',a1,'rate',CASE WHEN available THEN a1*1.0/n1 END),
           'after',json_object('sessions',n2,'affected',a2,'rate',CASE WHEN available THEN a2*1.0/n2 END),
           'status',CASE WHEN unknown THEN 'unknown' WHEN NOT available THEN 'unavailable'
-            WHEN min(n1,n2)<5 THEN 'insufficient_data' WHEN a2*n1<a1*n2 THEN 'lower'
+            WHEN min(n1,n2)<minSessions THEN 'insufficient_data' WHEN a2*n1<a1*n2 THEN 'lower'
             WHEN a2*n1>a1*n2 THEN 'higher' ELSE 'unchanged' END) AS result FROM samples;
-        CREATE UNIQUE INDEX measured_id ON measured(id);
-        """)?
+        """, [measurement_policy()])?
+    db_exec(db, "CREATE UNIQUE INDEX measured_id ON measured(id)")?
 }

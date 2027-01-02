@@ -1,12 +1,25 @@
-import { accessSync, existsSync, readFileSync, statSync } from "node:fs";
-import { constants } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { isDeepStrictEqual } from "node:util";
 import antigravityHooks from "../../../antigravity/hooks.json";
-import { findBinary, geminiHomeDir, repoRootFromHere, type SupportedAgentTool, toolBinary } from "./agent-hosts";
-import { codexPluginInstalledInCache, personalMarketplaceHasAgentSmith } from "./codex-install";
-import { inspectPiInstall } from "./pi-install";
+import {
+  doctorSummary,
+  findBinary,
+  homeDir,
+  readJsonFile,
+  repoRootFromHere,
+  SUPPORTED_AGENT_TOOLS,
+  type SupportedAgentTool,
+  toolBinary,
+  toolHome,
+} from "./agent-hosts";
+import {
+  codexPluginInstalledInCache,
+  personalMarketplaceHasAgentSmith,
+  resolveCodexInstallPaths,
+} from "./codex-install";
+import { inspectPiInstall, resolvePiInstallPaths } from "./pi-install";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
 
 export type DoctorStatus = "pass" | "warn" | "fail" | "skip";
@@ -78,27 +91,11 @@ function makeSkipHost(host: DoctorHostResult["host"], binary: string): DoctorHos
   };
 }
 
-function readJson(path: string): unknown | null {
-  if (!existsSync(path)) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
 function readText(path: string): string | null {
   if (!existsSync(path)) {
     return null;
   }
   return readFileSync(path, "utf8");
-}
-
-function homeDir(env: NodeJS.ProcessEnv): string {
-  return env.HOME ?? "";
 }
 
 function expandHome(input: string, env: NodeJS.ProcessEnv): string {
@@ -177,7 +174,7 @@ function opencodePluginConfigured(
       };
     }
 
-    const directPackage = readJson(join(resolvedPath, "package.json")) as {
+    const directPackage = readJsonFile(join(resolvedPath, "package.json")) as {
       name?: unknown;
     } | null;
     if (directPackage?.name === "agent-smith-opencode") {
@@ -191,7 +188,7 @@ function opencodePluginConfigured(
       for (const child of new Bun.Glob("*/package.json").scanSync({
         cwd: resolvedPath,
       })) {
-        const pkg = readJson(join(resolvedPath, child)) as {
+        const pkg = readJsonFile(join(resolvedPath, child)) as {
           name?: unknown;
         } | null;
         if (pkg?.name === "agent-smith-opencode") {
@@ -212,27 +209,26 @@ function opencodePluginConfigured(
   };
 }
 
-function detectClaude(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const binary = "claude";
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) {
-    return makeSkipHost("claude", binary);
-  }
+interface Inspection {
+  checks: DoctorCheck[];
+  ready?: boolean;
+}
 
-  const home = homeDir(env);
-  const installedPluginsPath = join(home, ".claude", "plugins", "installed_plugins.json");
-  const knownMarketplacesPath = join(home, ".claude", "plugins", "known_marketplaces.json");
-  const settingsPath = join(home, ".claude", "settings.json");
+function detectClaude(repoRoot: string, env: NodeJS.ProcessEnv): Inspection {
+  const home = toolHome("claude", env);
+  const installedPluginsPath = join(home, "plugins", "installed_plugins.json");
+  const knownMarketplacesPath = join(home, "plugins", "known_marketplaces.json");
+  const settingsPath = join(home, "settings.json");
   const repoManifest = join(repoRoot, ".claude-plugin", "plugin.json");
   const repoHooks = join(repoRoot, "hooks", "hooks.json");
 
-  const installedPlugins = readJson(installedPluginsPath) as {
+  const installedPlugins = readJsonFile(installedPluginsPath) as {
     plugins?: Record<string, unknown>;
   } | null;
-  const knownMarketplaces = readJson(knownMarketplacesPath) as {
+  const knownMarketplaces = readJsonFile(knownMarketplacesPath) as {
     [key: string]: { source?: { repo?: unknown } };
   } | null;
-  const settings = readJson(settingsPath) as {
+  const settings = readJsonFile(settingsPath) as {
     enabledPlugins?: Record<string, unknown>;
   } | null;
 
@@ -276,37 +272,20 @@ function detectClaude(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResul
     ),
   ];
 
-  const status = combineStatuses(checks.map((check) => check.status));
-  return {
-    host: "claude",
-    binary,
-    installed: true,
-    binaryPath,
-    status,
-    summary:
-      status === "pass"
-        ? "Claude binary found and Agent Smith is installed and enabled"
-        : "Claude binary found, but Agent Smith is not fully installed or enabled",
-    checks,
-  };
+  return { checks };
 }
 
-function detectCodex(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const binary = "codex";
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) {
-    return makeSkipHost("codex", binary);
-  }
-
-  const home = homeDir(env);
-  const configPath = join(home, ".codex", "config.toml");
+function detectCodex(repoRoot: string, env: NodeJS.ProcessEnv): Inspection {
+  const {
+    codexConfigPath: configPath,
+    repoManifestPath: repoManifest,
+    repoHooksPath: repoHooks,
+    repoMarketplacePath: repoMarketplace,
+    personalPluginPath,
+    personalMarketplacePath,
+  } = resolveCodexInstallPaths({ env, repoRoot });
   const configText = readText(configPath) ?? "";
   const config = parseCodexConfig(configText);
-  const repoManifest = join(repoRoot, ".codex-plugin", "plugin.json");
-  const repoHooks = join(repoRoot, ".codex", "hooks.json");
-  const repoMarketplace = join(repoRoot, ".agents", "plugins", "marketplace.json");
-  const personalPluginPath = join(home, ".codex", "plugins", "agent-smith");
-  const personalMarketplacePath = join(home, ".agents", "plugins", "marketplace.json");
   const installSurfaceReady =
     existsSync(repoMarketplace) ||
     (existsSync(personalPluginPath) && personalMarketplaceHasAgentSmith(personalMarketplacePath));
@@ -365,19 +344,7 @@ function detectCodex(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult
     ),
   ];
 
-  const status = combineStatuses(checks.map((check) => check.status));
-  return {
-    host: "codex",
-    binary,
-    installed: true,
-    binaryPath,
-    status,
-    summary:
-      status === "pass"
-        ? "Codex binary found and Agent Smith is installed and ready"
-        : "Codex binary found, but Agent Smith still needs Codex setup or install steps",
-    checks,
-  };
+  return { checks };
 }
 
 function geminiExtensionConfigured(
@@ -417,17 +384,11 @@ function geminiExtensionConfigured(
   };
 }
 
-function detectGemini(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const binary = "gemini";
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) {
-    return makeSkipHost("gemini", binary);
-  }
-
+function detectGemini(repoRoot: string, env: NodeJS.ProcessEnv): Inspection {
   const repoManifest = join(repoRoot, "gemini-extension", "gemini-extension.json");
   const repoHooks = join(repoRoot, "gemini-extension", "hooks", "hooks.json");
-  const installPath = join(geminiHomeDir(env), "extensions", "agent-smith", ".gemini-extension-install.json");
-  const installCheck = geminiExtensionConfigured(installPath, readJson(installPath), repoRoot);
+  const installPath = join(toolHome("gemini", env), "extensions", "agent-smith", ".gemini-extension-install.json");
+  const installCheck = geminiExtensionConfigured(installPath, readJsonFile(installPath), repoRoot);
 
   const checks: DoctorCheck[] = [
     makeCheck(
@@ -455,29 +416,12 @@ function detectGemini(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResul
     },
   ];
 
-  const status = combineStatuses(checks.map((check) => check.status));
-  return {
-    host: "gemini",
-    binary,
-    installed: true,
-    binaryPath,
-    status,
-    summary:
-      status === "pass"
-        ? "Gemini binary found and Agent Smith extension is linked to this checkout"
-        : "Gemini binary found, but Agent Smith still needs the Gemini extension linked from this checkout",
-    checks,
-  };
+  return { checks };
 }
 
-function detectAntigravity(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const host = "antigravity";
-  const binary = toolBinary(host);
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) return makeSkipHost(host, binary);
-
+function detectAntigravity(repoRoot: string, env: NodeJS.ProcessEnv): Inspection {
   const path = join(homeDir(env), ".gemini/config/hooks.json");
-  const hooks = readJson(path) as Record<string, unknown> | null;
+  const hooks = readJsonFile(path) as Record<string, unknown> | null;
   const executable = join(repoRoot, "agent-smith-blood/agent-smith");
   const quoted = `'${executable.replaceAll("'", "'\\''")}'`;
   const expected = JSON.parse(
@@ -493,33 +437,20 @@ function detectAntigravity(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHost
     `Native hooks registered in ${path}`,
     `Missing or stale native hooks in ${path}. Run \`agent-smith install-antigravity\``,
   );
-  return {
-    host,
-    binary,
-    installed: true,
-    binaryPath,
-    status: check.status,
-    summary: ok ? "Antigravity CLI hooks are ready" : "Run `agent-smith install-antigravity` to register native hooks",
-    checks: [check],
-  };
+  return { checks: [check] };
 }
 
-function detectGrok(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const binary = "grok";
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) {
-    return makeSkipHost("grok", binary);
-  }
-
+function detectGrok(repoRoot: string): Inspection {
   const repoHooks = join(repoRoot, ".grok", "hooks", "hooks.json");
   const repoPluginDir = join(repoRoot, "grok-plugin");
   const repoPluginManifest = join(repoPluginDir, "plugin.json");
+  const hasHooks = existsSync(repoHooks);
 
   const checks: DoctorCheck[] = [
     makeCheck(
       "grok_repo_hooks",
       "Repo Grok hooks file",
-      existsSync(repoHooks),
+      hasHooks,
       `${repoHooks} exists (project hooks for Grok)`,
       `${repoHooks} is missing; run \`agent-smith install-grok\` (or \`make grok-install\`) or ensure .grok/hooks/hooks.json for telemetry`,
     ),
@@ -539,20 +470,7 @@ function detectGrok(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult 
     );
   }
 
-  const status = combineStatuses(checks.map((check) => check.status));
-  const hasHooks = existsSync(repoHooks);
-  return {
-    host: "grok",
-    binary,
-    installed: true,
-    binaryPath,
-    status,
-    summary:
-      status === "pass" || hasHooks
-        ? "Grok binary found and Agent Smith hooks available for project"
-        : "Grok binary found, but run `agent-smith install-grok` (or `make grok-install`) to register the plugin for hooks + skills",
-    checks,
-  };
+  return { checks, ready: hasHooks };
 }
 
 function openCodeAdapter(home: string, root: string, adapter: string) {
@@ -576,18 +494,12 @@ function openCodeAdapter(home: string, root: string, adapter: string) {
   }
 }
 
-function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const binary = "opencode";
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) {
-    return makeSkipHost("opencode", binary);
-  }
-
+function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): Inspection {
   const home = homeDir(env);
-  const configPath = join(home, ".config", "opencode", "opencode.json");
-  const config = readJson(configPath) as { plugin?: unknown } | null;
+  const configPath = join(toolHome("opencode", env), "opencode.json");
+  const config = readJsonFile(configPath) as { plugin?: unknown } | null;
   const repoPackagePath = join(repoRoot, "opencode-plugin", "package.json");
-  const repoPackage = readJson(repoPackagePath) as { name?: unknown } | null;
+  const repoPackage = readJsonFile(repoPackagePath) as { name?: unknown } | null;
   const adapter = join(home, ".config/opencode/plugins/agent-smith/index.js");
   const discovered = openCodeAdapter(home, repoRoot, adapter);
   const optional = discovered && !existsSync(configPath);
@@ -629,33 +541,18 @@ function detectOpenCode(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostRes
     },
   ];
 
-  const status = combineStatuses(checks.map((check) => check.status));
-  return {
-    host: "opencode",
-    binary,
-    installed: true,
-    binaryPath,
-    status,
-    summary:
-      status === "pass"
-        ? "OpenCode binary found and Agent Smith plugin configuration is present"
-        : "OpenCode binary found, but Agent Smith plugin configuration is incomplete",
-    checks,
-  };
+  return { checks };
 }
 
-function detectPi(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
-  const binary = "pi";
-  const binaryPath = findBinary(binary, env);
-  if (!binaryPath) {
-    return makeSkipHost("pi", binary);
-  }
-
-  const installInspection = inspectPiInstall({ env, repoRoot });
-  const repoExtension = join(repoRoot, ".pi", "extensions", "agent-smith", "index.ts");
-  const repoSchema = join(repoRoot, "schemas", "pi-settings.schema.json");
-  const repoCommands = join(repoRoot, "commands");
-  const repoSkills = join(repoRoot, "skills");
+function detectPi(repoRoot: string, env: NodeJS.ProcessEnv): Inspection {
+  const paths = resolvePiInstallPaths({ env, repoRoot });
+  const installInspection = inspectPiInstall(paths);
+  const {
+    repoExtensionPath: repoExtension,
+    repoSchemaPath: repoSchema,
+    repoCommandsPath: repoCommands,
+    repoSkillsPath: repoSkills,
+  } = paths;
   const packageCheck =
     installInspection.error !== null
       ? makeCheck("pi_package_installed", "Pi package install", false, "", installInspection.error)
@@ -701,37 +598,32 @@ function detectPi(repoRoot: string, env: NodeJS.ProcessEnv): DoctorHostResult {
     packageCheck,
   ];
 
-  const status = combineStatuses(checks.map((check) => check.status));
-  return {
-    host: "pi",
-    binary,
-    installed: true,
-    binaryPath,
-    status,
-    summary:
-      status === "pass"
-        ? "Pi binary found and Agent Smith is installed for cross-project Pi sessions"
-        : "Pi binary found, but Agent Smith is not fully installed into Pi",
-    checks,
-  };
+  return { checks };
 }
+
+const inspectors: Record<SupportedAgentTool, (root: string, env: NodeJS.ProcessEnv) => Inspection> = {
+  claude: detectClaude,
+  gemini: detectGemini,
+  codex: detectCodex,
+  opencode: detectOpenCode,
+  pi: detectPi,
+  grok: detectGrok,
+  antigravity: detectAntigravity,
+};
 
 export function runDoctor(options?: { repoRoot?: string; env?: NodeJS.ProcessEnv }): DoctorReport {
   const env = options?.env ?? process.env;
-  const repoRoot = options?.repoRoot ?? repoRootFromHere();
-  const hosts = [
-    detectClaude(repoRoot, env),
-    detectGemini(repoRoot, env),
-    detectCodex(repoRoot, env),
-    detectOpenCode(repoRoot, env),
-    detectPi(repoRoot, env),
-    detectGrok(repoRoot, env),
-    detectAntigravity(repoRoot, env),
-  ];
-
-  const activeStatuses = hosts.filter((host) => host.installed).map((host) => host.status);
-
-  const overallStatus = activeStatuses.length === 0 ? "skip" : combineStatuses(activeStatuses);
+  const repoRoot = options?.repoRoot ?? repoRootFromHere(env);
+  const hosts = SUPPORTED_AGENT_TOOLS.map((host) => {
+    const binary = toolBinary(host);
+    const binaryPath = findBinary(binary, env);
+    if (!binaryPath) return makeSkipHost(host, binary);
+    const { checks, ready } = inspectors[host](repoRoot, env);
+    const status = combineStatuses(checks.map((check) => check.status));
+    const summary = doctorSummary(host, ready ?? status === "pass");
+    return { host, binary, installed: true, binaryPath, status, summary, checks };
+  });
+  const overallStatus = combineStatuses(hosts.map((host) => host.status));
 
   return {
     repoRoot,
@@ -750,7 +642,7 @@ export function healthRegistration(host: DoctorHostResult, root: string) {
     if (!pre?.trusted_hash && !pre?.trusted_content_hash) return "review-hooks";
   }
   if (host.host === "grok") {
-    const registry = readJson(join(home, ".grok/installed-plugins/registry.json")) as {
+    const registry = readJsonFile(join(home, ".grok/installed-plugins/registry.json")) as {
       repos?: Record<string, { kind?: { type?: string; source_path?: string }; plugins?: Record<string, unknown> }>;
     } | null;
     const installed = Object.values(registry?.repos ?? {}).filter((repo) => repo?.plugins?.["agent-smith"] != null);

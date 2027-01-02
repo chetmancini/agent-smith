@@ -215,25 +215,6 @@ priv fn doctor_grok(root: str) -> Vec<HostCheck> needs { std.sys.Fs } {
     checks
 }
 
-priv fn doctor_summary(tool: str, ok: bool) -> str {
-    match tool {
-        "claude" => if ok { "Claude binary found and Agent Smith is installed and enabled" }
-            else { "Claude binary found, but Agent Smith is not fully installed or enabled" },
-        "antigravity" => if ok { "Antigravity CLI hooks are ready" }
-            else { "Run `agent-smith install-antigravity` to register native hooks" },
-        "gemini" => if ok { "Gemini binary found and Agent Smith extension is linked to this checkout" }
-            else { "Gemini binary found, but Agent Smith still needs the Gemini extension linked from this checkout" },
-        "codex" => if ok { "Codex binary found and Agent Smith is installed and ready" }
-            else { "Codex binary found, but Agent Smith still needs Codex setup or install steps" },
-        "opencode" => if ok { "OpenCode binary found and Agent Smith plugin configuration is present" }
-            else { "OpenCode binary found, but Agent Smith plugin configuration is incomplete" },
-        "pi" => if ok { "Pi binary found and Agent Smith is installed for cross-project Pi sessions" }
-            else { "Pi binary found, but Agent Smith is not fully installed into Pi" },
-        _ => if ok { "Grok binary found and Agent Smith hooks available for project" }
-            else { "Grok binary found, but run `agent-smith install-grok` (or `make grok-install`) to register the plugin for hooks + skills" },
-    }
-}
-
 priv fn doctor_host(tool: str, root: str, home: str) -> HostDiagnosis needs { std.sys.Fs, std.sys.Env } {
     let name = host_binary(tool)
     let binary = std.sys.which(name, .BinaryOnly)
@@ -247,14 +228,16 @@ priv fn doctor_host(tool: str, root: str, home: str) -> HostDiagnosis needs { st
             "codex" => doctor_codex(home, root),
             "opencode" => doctor_opencode(home, root),
             "pi" => doctor_pi(home, root),
-            _ => doctor_grok(root),
+            "grok" => doctor_grok(root),
+            _ => [doctor_check("unsupported_host", "Host integration", false, "", "No installation checks for $tool")],
         }
         row.status = "pass"
+        let grok_hooks = false
         for check in row.checks {
             if check.status == "fail" { row.status = "fail" }
+            if check.id == "grok_repo_hooks" { grok_hooks = check.status == "pass" }
         }
-        let ok = row.status == "pass" || (tool == "grok" && row.checks[0].status == "pass")
-        row.summary = doctor_summary(tool, ok)
+        row.summary = doctor_summary(tool, row.status == "pass" || grok_hooks)
     }
     row
 }

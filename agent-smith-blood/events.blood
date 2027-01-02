@@ -126,6 +126,15 @@ pub fn now_iso() -> str needs { std.sys.Clock } {
     "${utc[0..23]}Z"
 }
 
+priv fn live_text(value: std.json.Value, field: str) -> str {
+    let .Some(item) = value.get_view(field) else { return "" }
+    item.as_str() ?? ""
+}
+
+priv fn channel_key(tool: str, session: str) -> str { "${tool.len()}:$tool$session" }
+
+priv fn event_channel_key(e: Event) -> str { channel_key(e.tool, e.session_id) }
+
 pub fn event_field(event: Event, key: str) -> Option<str> {
     let .Some(v) = event.metadata.get_view(key) else { return .None }
     v.as_str()

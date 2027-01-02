@@ -165,40 +165,44 @@ truncate_str() {
 	fi
 }
 
+# Price each turn at its model's rate per million tokens (2026-03).
+# Both incremental snapshots and full scans use the same seven-column TSV.
+_usage_totals() {
+	LC_ALL=C SNAPSHOT="${1:-}" awk -F '\t' '
+		BEGIN { split(ENVIRON["SNAPSHOT"], prior, FS) }
+		{
+			model = $5 == "" ? "unknown" : $5
+			if (model ~ /^claude-opus-4-6/) rate = 15
+			else if (model ~ /^claude-sonnet-4-[56]/) rate = 3
+			else if (model ~ /^claude-haiku-4-5/) rate = 0.8
+			else rate = 0
+			input += $1
+			output += $2
+			cached += $3
+			created += $4
+			cost += rate * ($1 + 5 * $2 + 0.1 * $3 + 1.25 * $4) / 1000000
+		}
+		END {
+			if (NR) printf "%.0f\t%.0f\t%.0f\t%.0f\t%s\t%d\t%.6f\n",
+				input + prior[1], output + prior[2], cached + prior[3], created + prior[4],
+				model, NR + prior[6], cost + prior[7]
+		}'
+}
+
 # Estimate USD cost from token counts and model name
 # Usage: _estimate_cost <input_tokens> <output_tokens> <cache_read> <cache_create> <model>
-# Prices per 1M tokens (2026-03). Update as pricing changes.
 _estimate_cost() {
-	local input_tokens="${1:-0}"
-	local output_tokens="${2:-0}"
-	local cache_read="${3:-0}"
-	local cache_create="${4:-0}"
-	local model="${5:-unknown}"
+	printf '%s\t%s\t%s\t%s\t%s\n' "${1:-0}" "${2:-0}" "${3:-0}" "${4:-0}" "${5:-unknown}" |
+		_usage_totals | cut -f7
+}
 
-	local input_rate=0 output_rate=0 cache_read_rate=0 cache_create_rate=0
-
-	case "$model" in
-	claude-opus-4-6*)
-		input_rate=15000000 output_rate=75000000
-		cache_read_rate=1500000 cache_create_rate=18750000
-		;;
-	claude-sonnet-4-6* | claude-sonnet-4-5*)
-		input_rate=3000000 output_rate=15000000
-		cache_read_rate=300000 cache_create_rate=3750000
-		;;
-	claude-haiku-4-5*)
-		input_rate=800000 output_rate=4000000
-		cache_read_rate=80000 cache_create_rate=1000000
-		;;
-	*) ;;
-	esac
-
-	# rates are price-per-1M-tokens * 1000000 (integer microdollars-per-token)
-	# to avoid floating point in bash, compute in awk
-	awk "BEGIN {
-		cost = ($input_tokens * $input_rate + $output_tokens * $output_rate + $cache_read * $cache_read_rate + $cache_create * $cache_create_rate) / 1000000000000;
-		printf \"%.6f\", cost
-	}"
+_transcript_usage() {
+	jq -r '
+		select(.type == "assistant" and .message.usage != null) | .message |
+		[.usage.input_tokens // 0, .usage.output_tokens // 0,
+		 .usage.cache_read_input_tokens // 0, .usage.cache_creation_input_tokens // 0,
+		 .model // "unknown"] | @tsv
+	' | _usage_totals "${1:-}"
 }
 
 # Derive a stable session ID from a transcript path or fallback to date-PID
@@ -380,10 +384,11 @@ metrics_on_tool_failure() {
 	local turn_id="${8:-}"
 	local tool_use_id="${9:-}"
 
-	local escaped_tool escaped_error metadata_json
+	local escaped_tool escaped_error metadata_json tool_fields
 	escaped_tool=$(json_escape "$tool_name")
 	escaped_error=$(truncate_str "$(json_escape "$error")" 500)
-	metadata_json="{\"tool_name\":\"${escaped_tool}\",\"error\":\"${escaped_error}\""
+	tool_fields="\"tool_name\":\"${escaped_tool}\""
+	metadata_json="\"error\":\"${escaped_error}\""
 
 	if [ -n "$command" ]; then
 		local escaped_cmd
@@ -409,7 +414,7 @@ metrics_on_tool_failure() {
 	if [ -n "$file_path" ]; then
 		local escaped_file
 		escaped_file=$(truncate_str "$(json_escape "$file_path")" 300)
-		metadata_json="${metadata_json},\"file_path\":\"${escaped_file}\""
+		tool_fields="${tool_fields},\"file_path\":\"${escaped_file}\""
 	fi
 	if [ -n "$turn_id" ]; then
 		local escaped_turn_id
@@ -421,43 +426,11 @@ metrics_on_tool_failure() {
 		escaped_tool_use_id=$(json_escape "$tool_use_id")
 		metadata_json="${metadata_json},\"tool_use_id\":\"${escaped_tool_use_id}\""
 	fi
-	metadata_json="${metadata_json}}"
-
-	emit_metric "$(metrics_tool_name)" "tool_failure" "${metadata_json}"
+	emit_metric "$(metrics_tool_name)" "tool_failure" "{${tool_fields},${metadata_json}}"
 
 	# For Bash tool failures, also emit a command_failure event
 	if [ "$tool_name" = "Bash" ] && [ -n "$command" ]; then
-		local escaped_cmd command_failure_json
-		escaped_cmd=$(truncate_str "$(json_escape "$command")" 300)
-		command_failure_json="{\"command\":\"${escaped_cmd}\",\"error\":\"${escaped_error}\""
-		case "$exit_code" in
-		'' | *[!0-9]*) ;;
-		*)
-			command_failure_json="${command_failure_json},\"exit_code\":${exit_code}"
-			;;
-		esac
-		if [ -n "$stderr_text" ]; then
-			local escaped_stderr
-			escaped_stderr=$(truncate_str "$(json_escape "$stderr_text")" 500)
-			command_failure_json="${command_failure_json},\"stderr_snippet\":\"${escaped_stderr}\""
-		fi
-		if [ -n "$stdout_text" ]; then
-			local escaped_stdout
-			escaped_stdout=$(truncate_str "$(json_escape "$stdout_text")" 500)
-			command_failure_json="${command_failure_json},\"stdout_snippet\":\"${escaped_stdout}\""
-		fi
-		if [ -n "$turn_id" ]; then
-			local escaped_turn_id
-			escaped_turn_id=$(json_escape "$turn_id")
-			command_failure_json="${command_failure_json},\"turn_id\":\"${escaped_turn_id}\""
-		fi
-		if [ -n "$tool_use_id" ]; then
-			local escaped_tool_use_id
-			escaped_tool_use_id=$(json_escape "$tool_use_id")
-			command_failure_json="${command_failure_json},\"tool_use_id\":\"${escaped_tool_use_id}\""
-		fi
-		command_failure_json="${command_failure_json}}"
-		emit_metric "$(metrics_tool_name)" "command_failure" "${command_failure_json}"
+		emit_metric "$(metrics_tool_name)" "command_failure" "{${metadata_json}}"
 	fi
 }
 
@@ -678,14 +651,17 @@ snapshot_session_cost() {
 	# Read previous cursor (lines + byte size already processed) and snapshot totals.
 	# Cursor format: <line_count>\t<byte_size>
 	local prev_lines=0 prev_bytes=0
-	local prev_input=0 prev_output=0 prev_cr=0 prev_cc=0 prev_turns=0 prev_cost="0.000000"
+	local prior=""
 	if [ -f "$cursor_file" ] && [ -f "$snapshot" ]; then
 		IFS=$'\t' read -r prev_lines prev_bytes <"$cursor_file" 2>/dev/null || prev_lines=0
 		# Validate both fields are numeric
 		case "$prev_lines" in '' | *[!0-9]*) prev_lines=0 ;; esac
 		case "$prev_bytes" in '' | *[!0-9]*) prev_bytes=0 ;; esac
 		if [ "$prev_lines" -gt 0 ]; then
-			IFS=$'\t' read -r prev_input prev_output prev_cr prev_cc _ prev_turns prev_cost <"$snapshot" 2>/dev/null || prev_lines=0
+			IFS= read -r prior <"$snapshot" 2>/dev/null || {
+				prev_lines=0
+				prior=""
+			}
 		fi
 	fi
 
@@ -698,8 +674,7 @@ snapshot_session_cost() {
 	# Reset and do a full (cheap, post-compaction) rescan.
 	if [ "$prev_lines" -gt 0 ]; then
 		if [ "$total_lines" -lt "$prev_lines" ] || [ "$total_bytes" -lt "$prev_bytes" ]; then
-			prev_lines=0 prev_bytes=0 prev_input=0 prev_output=0 prev_cr=0 prev_cc=0
-			prev_turns=0 prev_cost="0.000000"
+			prev_lines=0 prior=""
 		fi
 	fi
 
@@ -708,65 +683,14 @@ snapshot_session_cost() {
 		return 0
 	fi
 
-	# Extract only new lines (tail is O(seek), not O(n) on the already-seen prefix)
-	local new_data
-	if [ "$prev_lines" -gt 0 ]; then
-		new_data=$(tail -n +"$((prev_lines + 1))" "$transcript_path" 2>/dev/null) || return 0
-	else
-		new_data=$(cat "$transcript_path" 2>/dev/null) || return 0
-	fi
-
-	# Single jq pass on the new lines: aggregate tokens and compute cost inline.
-	# jq handles the per-entry cost math so we avoid spawning awk per row.
-	local delta
-	delta=$(printf '%s' "$new_data" | jq -s --argjson rates '{
-			"claude-opus-4-6":      {"i":15,"o":75,"cr":1.5,"cc":18.75},
-			"claude-sonnet-4-6":    {"i":3,"o":15,"cr":0.3,"cc":3.75},
-			"claude-sonnet-4-5":    {"i":3,"o":15,"cr":0.3,"cc":3.75},
-			"claude-haiku-4-5":     {"i":0.8,"o":4,"cr":0.08,"cc":1}
-		}' '
-		[.[] | select(.type == "assistant" and .message.usage != null)] |
-		if length == 0 then
-			{input:0, output:0, cache_read:0, cache_create:0, model:"unknown", turns:0, cost:0}
-		else
-			{
-				input:      (map(.message.usage.input_tokens // 0) | add),
-				output:     (map(.message.usage.output_tokens // 0) | add),
-				cache_read: (map(.message.usage.cache_read_input_tokens // 0) | add),
-				cache_create:(map(.message.usage.cache_creation_input_tokens // 0) | add),
-				model:      (last(.[].message.model) // "unknown"),
-				turns:      length,
-				cost:       (map(
-					(.message.model // "unknown") as $m |
-					($rates[($m | split("-") | .[:4] | join("-"))] // {i:0,o:0,cr:0,cc:0}) as $r |
-					(
-						((.message.usage.input_tokens // 0) * $r.i) +
-						((.message.usage.output_tokens // 0) * $r.o) +
-						((.message.usage.cache_read_input_tokens // 0) * $r.cr) +
-						((.message.usage.cache_creation_input_tokens // 0) * $r.cc)
-					) / 1000000
-				) | add)
-			}
-		end
-	' 2>/dev/null) || return 0
-
-	local d_turns
-	d_turns=$(printf '%s' "$delta" | jq -r '.turns') || return 0
+	local result
+	result=$(tail -n +"$((prev_lines + 1))" "$transcript_path" 2>/dev/null | _transcript_usage "$prior" 2>/dev/null) || return 0
 
 	# If no new assistant turns, just update cursor and return
-	if [ "$d_turns" = "0" ] || [ -z "$d_turns" ]; then
+	if [ -z "$result" ]; then
 		printf '%s\t%s\n' "$total_lines" "$total_bytes" >"$cursor_file" 2>/dev/null || true
 		return 0
 	fi
-
-	# Extract delta values and add to previous totals (single awk call)
-	local result
-	result=$(printf '%s' "$delta" | jq -r '[.input, .output, .cache_read, .cache_create, .model, .turns, .cost] | @tsv' |
-		awk -F'\t' -v pi="$prev_input" -v po="$prev_output" -v pcr="$prev_cr" -v pcc="$prev_cc" \
-			-v pt="$prev_turns" -v pc="$prev_cost" '{
-			printf "%d\t%d\t%d\t%d\t%s\t%d\t%.6f\n",
-				$1+pi, $2+po, $3+pcr, $4+pcc, $5, $6+pt, $7+pc
-		}') || return 0
 
 	printf '%s\n' "$result" >"$snapshot" 2>/dev/null || true
 	_harden_path "$snapshot" 600

@@ -118,17 +118,7 @@ priv fn auto_mark(db: u64, opts: AutoOptions, run: str, rec: AutoRec) -> str nee
     let shape = "{\"id\":${std.json.encode(normalized_id)},\"category\":${std.json.encode(rec.category)},\"actionSignature\":${auto_list(signatures)}}"
     let hash = std.enc.hex_32(std.crypto.sha256(shape))
     let key = hash[0..16]
-    db_write(db, """
-        INSERT INTO recommendation_history(repo_root,tool,fingerprint,recommendation_id,title,priority,category,
-        target_files_json,action_count,first_seen_at,last_seen_at,last_seen_run_id)
-        VALUES(?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),?)
-        ON CONFLICT(repo_root,tool,fingerprint) DO UPDATE SET
-          recommendation_id=excluded.recommendation_id, title=excluded.title, priority=excluded.priority,
-          category=excluded.category, target_files_json=excluded.target_files_json, action_count=excluded.action_count,
-          last_seen_at=excluded.last_seen_at, last_seen_run_id=excluded.last_seen_run_id,
-          regression_count=regression_count+(last_state='resolved' AND last_seen_run_id IS NOT excluded.last_seen_run_id),
-          last_state=CASE WHEN last_state='resolved' AND last_seen_run_id IS NOT excluded.last_seen_run_id THEN 'regressed' ELSE last_state END
-        """, [opts.root.clone(), opts.tool.clone(), key.clone(), rec.id.clone(), rec.title.clone(), rec.priority.clone(),
+    db_write(db, mark_recommendation_sql(), [opts.root.clone(), opts.tool.clone(), key.clone(), rec.id.clone(), rec.title.clone(), rec.priority.clone(),
         rec.category.clone(), std.json.encode(files), "${rec.actions.len()}", run.clone()])?
     key.clone()
 }

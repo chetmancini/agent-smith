@@ -1,55 +1,53 @@
 #!/bin/bash
 
+# Load only repository metadata. Resolve user paths when discovery runs.
+AGENT_SMITH_HOSTS="$(jq -er '
+	to_entries[] | .key as $tool | .value |
+	[$tool, .label, (.cliLabel // .label), .binary, .schema, .remote, .draft, .home, .homeEnv, (.project // "-"), (.configs | join(","))]
+	| join("|")
+' "${BASH_SOURCE[0]%/*}/agent-hosts.json")"
+
+agent_smith_host_field() {
+	local tool label cli_label binary schema remote draft home home_env project configs
+	while IFS="|" read -r tool label cli_label binary schema remote draft home home_env project configs; do
+		[ "$1" = "$tool" ] || continue
+		case "$2" in
+		binary) printf '%s\n' "$binary" ;;
+		label) printf '%s\n' "$label" ;;
+		cli_label) printf '%s\n' "$cli_label" ;;
+		schema) printf '%s\n' "$schema" ;;
+		url) printf '%s\n' "${remote:-bundled://schemas/$schema.schema.json}" ;;
+		draft) printf '%s\n' "$draft" ;;
+		configs)
+			local dir="${HOME}/$home" file
+			local -a files
+			if [ -n "$home_env" ]; then dir="${!home_env:-$dir}"; fi
+			IFS=, read -r -a files <<<"$configs"
+			for file in "${files[@]}"; do printf '%s\n' "$dir/$file"; done
+			if [ "$project" != "-" ]; then
+				for file in "${files[@]}"; do printf '%s\n' "$PWD/${project:+$project/}$file"; done
+			fi
+			;;
+		*) return 1 ;;
+		esac
+		return 0
+	done <<<"$AGENT_SMITH_HOSTS"
+	return 1
+}
+
 agent_smith_validate_tool_name() {
-	case "$1" in
-	claude | gemini | codex | opencode | pi | grok | antigravity) return 0 ;;
-	*) return 1 ;;
-	esac
+	agent_smith_host_field "$1" binary >/dev/null
 }
 
 agent_smith_supported_tools() {
-	printf '%s\n' claude gemini codex opencode pi grok antigravity
-}
-
-agent_smith_claude_config_candidates() {
-	cat <<EOF
-${HOME}/.claude/settings.json
-${HOME}/.claude/settings.local.json
-$(pwd)/.claude/settings.json
-$(pwd)/.claude/settings.local.json
-EOF
+	local tool
+	while IFS="|" read -r tool _; do
+		printf '%s\n' "$tool"
+	done <<<"$AGENT_SMITH_HOSTS"
 }
 
 agent_smith_tool_config_candidates() {
-	case "$1" in
-	claude)
-		agent_smith_claude_config_candidates
-		;;
-	antigravity)
-		printf '%s\n' "${HOME}/.gemini/antigravity-cli/settings.json"
-		;;
-	gemini)
-		printf '%s\n' "${GEMINI_CLI_HOME:-${HOME}/.gemini}/settings.json"
-		printf '%s\n' "$(pwd)/.gemini/settings.json"
-		;;
-	codex)
-		printf '%s\n' "${CODEX_HOME:-${HOME}/.codex}/config.toml" "$(pwd)/.codex/config.toml"
-		;;
-	opencode)
-		printf '%s\n' "${HOME}/.config/opencode/opencode.json" "$(pwd)/opencode.json"
-		;;
-	pi)
-		printf '%s\n' "${HOME}/.pi/agent/settings.json"
-		printf '%s\n' "$(pwd)/.pi/settings.json"
-		;;
-	grok)
-		printf '%s\n' "${HOME}/.grok/config.toml"
-		printf '%s\n' "$(pwd)/.grok/config.toml"
-		;;
-	*)
-		return 1
-		;;
-	esac
+	agent_smith_host_field "$1" configs
 }
 
 agent_smith_first_existing_tool_config() {
@@ -67,12 +65,6 @@ $(agent_smith_tool_config_candidates "$tool")
 EOF
 
 	return 1
-}
-
-agent_smith_tool_has_config() {
-	local tool="$1"
-
-	agent_smith_first_existing_tool_config "$tool" >/dev/null
 }
 
 agent_smith_detect_tool() {
@@ -100,14 +92,11 @@ agent_smith_detect_tool() {
 	fi
 
 	while IFS= read -r tool; do
-		if agent_smith_tool_has_config "$tool"; then
+		if agent_smith_first_existing_tool_config "$tool" >/dev/null; then
 			configured="$tool"
 			config_count=$((config_count + 1))
 		fi
-		binary="$tool"
-		if [ "$tool" = "antigravity" ]; then
-			binary="agy"
-		fi
+		binary="$(agent_smith_host_field "$tool" binary)"
 		if command -v "$binary" >/dev/null 2>&1; then
 			installed="$tool"
 			cli_count=$((cli_count + 1))
@@ -128,86 +117,25 @@ EOF
 	return 1
 }
 
-agent_smith_schema_url() {
-	case "$1" in
-	claude) printf '%s\n' 'https://json.schemastore.org/claude-code-settings.json' ;;
-	antigravity) printf '%s\n' 'https://antigravity.google/schemas/v1/settings.json' ;;
-	gemini) printf '%s\n' 'https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json' ;;
-	codex) printf '%s\n' 'https://developers.openai.com/codex/config-schema.json' ;;
-	opencode) printf '%s\n' 'https://opencode.ai/config.json' ;;
-	pi) printf '%s\n' 'bundled://schemas/pi-settings.schema.json' ;;
-	grok) printf '%s\n' 'bundled://schemas/grok-config.schema.json' ;;
-	*)
-		echo "Error: unsupported tool '$1'" >&2
-		return 1
-		;;
-	esac
-}
-
 agent_smith_schema_cache_path() {
-	case "$1" in
-	claude) printf '%s\n' "${HOME}/.config/agent-smith/schemas/claude-code-settings.schema.json" ;;
-	antigravity) printf '%s\n' "${HOME}/.config/agent-smith/schemas/antigravity-cli-settings.schema.json" ;;
-	gemini) printf '%s\n' "${HOME}/.config/agent-smith/schemas/gemini-cli-settings.schema.json" ;;
-	codex) printf '%s\n' "${HOME}/.config/agent-smith/schemas/codex-config.schema.json" ;;
-	opencode) printf '%s\n' "${HOME}/.config/agent-smith/schemas/opencode-config.schema.json" ;;
-	pi) printf '%s\n' "${HOME}/.config/agent-smith/schemas/pi-settings.schema.json" ;;
-	grok) printf '%s\n' "${HOME}/.config/agent-smith/schemas/grok-config.schema.json" ;;
-	*)
-		echo "Error: unsupported tool '$1'" >&2
-		return 1
-		;;
-	esac
+	local schema
+	schema="$(agent_smith_host_field "$1" schema)" || return 1
+	printf '%s\n' "${HOME}/.config/agent-smith/schemas/$schema.schema.json"
 }
 
 agent_smith_models_dev_schema_cache_path() {
 	printf '%s\n' "${HOME}/.config/agent-smith/schemas/models-dev-model.schema.json"
 }
 
-agent_smith_schema_metadata_path() {
-	case "$1" in
-	claude) printf '%s\n' "${HOME}/.config/agent-smith/schemas/claude-code-settings.schema.metadata.json" ;;
-	antigravity) printf '%s\n' "${HOME}/.config/agent-smith/schemas/antigravity-cli-settings.schema.metadata.json" ;;
-	gemini) printf '%s\n' "${HOME}/.config/agent-smith/schemas/gemini-cli-settings.schema.metadata.json" ;;
-	codex) printf '%s\n' "${HOME}/.config/agent-smith/schemas/codex-config.schema.metadata.json" ;;
-	opencode) printf '%s\n' "${HOME}/.config/agent-smith/schemas/opencode-config.schema.metadata.json" ;;
-	pi) printf '%s\n' "${HOME}/.config/agent-smith/schemas/pi-settings.schema.metadata.json" ;;
-	grok) printf '%s\n' "${HOME}/.config/agent-smith/schemas/grok-config.schema.metadata.json" ;;
-	*)
-		echo "Error: unsupported tool '$1'" >&2
-		return 1
-		;;
-	esac
-}
-
 agent_smith_tool_label() {
-	case "$1" in
-	claude) printf '%s\n' 'Claude Code' ;;
-	antigravity) printf '%s\n' 'Antigravity CLI' ;;
-	gemini) printf '%s\n' 'Gemini CLI' ;;
-	codex) printf '%s\n' 'Codex' ;;
-	opencode) printf '%s\n' 'OpenCode' ;;
-	pi) printf '%s\n' 'Pi' ;;
-	grok) printf '%s\n' 'Grok' ;;
-	*)
-		echo "Error: unsupported tool '$1'" >&2
-		return 1
-		;;
-	esac
+	agent_smith_host_field "$1" label
 }
 
 agent_smith_cli_bin() {
-	case "$1" in
-	claude) printf '%s\n' "${AGENT_CLI:-claude}" ;;
-	antigravity) printf '%s\n' "${AGENT_CLI:-agy}" ;;
-	gemini) printf '%s\n' "${AGENT_CLI:-gemini}" ;;
-	codex) printf '%s\n' "${AGENT_CLI:-codex}" ;;
-	opencode) printf '%s\n' "${AGENT_CLI:-opencode}" ;;
-	pi) printf '%s\n' "${AGENT_CLI:-pi}" ;;
-	grok) printf '%s\n' "${AGENT_CLI:-grok}" ;;
-	*)
-		echo "Error: unsupported tool '$1'" >&2
-		return 1
-		;;
-	esac
+	if [ -n "${AGENT_CLI:-}" ]; then
+		agent_smith_validate_tool_name "$1" || return 1
+		printf '%s\n' "$AGENT_CLI"
+	else
+		agent_smith_host_field "$1" binary
+	fi
 }

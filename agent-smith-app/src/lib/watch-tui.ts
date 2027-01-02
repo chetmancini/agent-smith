@@ -5,10 +5,12 @@ import { emitKeypressEvents, type Key } from "node:readline";
 
 import { resolvePaths, type AgentSmithPaths } from "./paths";
 import { createTerminalTheme, shouldUseColor } from "./terminal-theme";
+import { attentionCounters } from "./session";
 import { fit, pad, sparkline } from "./terminal-layout";
 import {
   applyEventToWatchDashboardState,
   buildWatchDashboardSeed,
+  eventTone,
   formatWatchDuration,
   snapshotWatchDashboard,
   watchEvents,
@@ -31,15 +33,9 @@ function compactTimestamp(timestamp: string | null): string {
 }
 
 function compactSessionLabel(session: WatchSessionSummary): string {
-  const friction = [
-    session.failureCount > 0 ? `f${session.failureCount}` : "",
-    session.denialCount > 0 ? `d${session.denialCount}` : "",
-    session.testLoopCount > 0 ? `l${session.testLoopCount}` : "",
-    session.compressionCount > 0 ? `c${session.compressionCount}` : "",
-  ]
-    .filter(Boolean)
+  const friction = attentionCounters
+    .flatMap(({ count, label }) => (session[count] ? [`${label[0]}${session[count]}`] : []))
     .join(" ");
-
   return friction.length > 0 ? friction : "-";
 }
 
@@ -60,34 +56,10 @@ function formatElapsed(lastUpdatedAt: string | null): string {
 
 type Style = "accent" | "bold" | "danger" | "inverse" | "muted" | "success" | "warning";
 
-function recentEventStyle(line: string): Style | undefined {
-  if (
-    line.includes("tool_failure") ||
-    line.includes("command_failure") ||
-    line.includes("session_error") ||
-    line.includes("stop_failure")
-  ) {
-    return "danger";
-  }
-
-  if (
-    line.includes("permission_denied") ||
-    line.includes("permission_auto_denied") ||
-    line.includes("test_failure_loop") ||
-    line.includes("context_compression")
-  ) {
-    return "warning";
-  }
-
-  if (line.includes("session_stop") || line.includes("session_end")) {
-    return "accent";
-  }
-
-  if (line.includes("session_start")) {
-    return "success";
-  }
-
-  return undefined;
+function recentEventStyle(kind: string): Style | undefined {
+  if (kind === "session_stop" || kind === "session_end") return "accent";
+  const tone = eventTone(kind);
+  return tone === "info" ? undefined : tone;
 }
 
 interface WatchFrameOptions {
@@ -236,7 +208,10 @@ export function renderWatchFrame(
   }
   rail(groupRows ? "04" : "03", "RECENT EVENTS", "NEWEST FIRST");
   if (!s.recentEvents.length) lines.push(line(muted("   Waiting for telemetry…")));
-  for (const event of s.recentEvents.slice(0, feedRows)) lines.push(line([event, recentEventStyle(event)]));
+  for (const [i, event] of s.recentEvents.slice(0, feedRows).entries()) {
+    const kind = s.recentEventTypes[i] ?? event.split(" ", 1)[0];
+    lines.push(line([event, recentEventStyle(kind)]));
+  }
   if (options.extra) {
     rail(groupRows ? "05" : "04", options.extra.label);
     for (const text of options.extra.lines.slice(-extraRows)) lines.push(line(text));

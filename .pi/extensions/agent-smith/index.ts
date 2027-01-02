@@ -78,45 +78,25 @@ function registerAliasCommand(pi: ExtensionAPI, commandName: string, targetPromp
   });
 }
 
-function shouldTrackTool(toolName: string): boolean {
-  return toolName === "bash" || toolName === "edit" || toolName === "write";
-}
-
-function toolAttemptPayload(event: ToolCallEvent, ctx: ExtensionContext): Record<string, unknown> | null {
-  switch (event.toolName) {
-    case "bash":
-      return {
-        tool_name: "run_shell_command",
-        tool_input: {
-          command: event.input.command,
-        },
-        session_id: sessionId(ctx),
-        tool_use_id: event.toolCallId,
-        turn_id: ctx.sessionManager.getLeafId() ?? "",
-      };
-    case "edit":
-      return {
-        tool_name: "replace",
-        tool_input: {
-          file_path: event.input.path,
-        },
-        session_id: sessionId(ctx),
-        tool_use_id: event.toolCallId,
-        turn_id: ctx.sessionManager.getLeafId() ?? "",
-      };
-    case "write":
-      return {
-        tool_name: "write_file",
-        tool_input: {
-          file_path: event.input.path,
-        },
-        session_id: sessionId(ctx),
-        tool_use_id: event.toolCallId,
-        turn_id: ctx.sessionManager.getLeafId() ?? "",
-      };
-    default:
-      return null;
-  }
+function toolPayload(event: ToolCallEvent | ToolResultEvent, ctx: ExtensionContext) {
+  const { toolName, input } = event;
+  if (toolName !== "bash" && toolName !== "edit" && toolName !== "write") return null;
+  const tool =
+    toolName === "bash"
+      ? {
+          tool_name: "run_shell_command",
+          tool_input: { command: typeof input.command === "string" ? input.command : "" },
+        }
+      : {
+          tool_name: toolName === "edit" ? "replace" : "write_file",
+          tool_input: { file_path: typeof input.path === "string" ? input.path : "" },
+        };
+  return {
+    ...tool,
+    session_id: sessionId(ctx),
+    tool_use_id: event.toolCallId,
+    turn_id: ctx.sessionManager.getLeafId() ?? "",
+  };
 }
 
 function firstTextContent(content: ToolResultEvent["content"]): string {
@@ -127,73 +107,6 @@ function firstTextContent(content: ToolResultEvent["content"]): string {
     return [];
   });
   return parts.join("\n").trim();
-}
-
-function toolFailurePayload(event: ToolResultEvent, ctx: ExtensionContext): Record<string, unknown> | null {
-  switch (event.toolName) {
-    case "bash":
-      return {
-        tool_name: "run_shell_command",
-        tool_input: {
-          command: typeof event.input.command === "string" ? event.input.command : "",
-        },
-        tool_response: {
-          exit_code: 1,
-          stderr: firstTextContent(event.content),
-        },
-        error: firstTextContent(event.content) || "tool execution failed",
-        session_id: sessionId(ctx),
-        tool_use_id: event.toolCallId,
-        turn_id: ctx.sessionManager.getLeafId() ?? "",
-      };
-    case "edit":
-      return {
-        tool_name: "replace",
-        tool_input: {
-          file_path: typeof event.input.path === "string" ? event.input.path : "",
-        },
-        tool_response: {
-          exit_code: 1,
-          stderr: firstTextContent(event.content),
-        },
-        error: firstTextContent(event.content) || "tool execution failed",
-        session_id: sessionId(ctx),
-        tool_use_id: event.toolCallId,
-        turn_id: ctx.sessionManager.getLeafId() ?? "",
-      };
-    case "write":
-      return {
-        tool_name: "write_file",
-        tool_input: {
-          file_path: typeof event.input.path === "string" ? event.input.path : "",
-        },
-        tool_response: {
-          exit_code: 1,
-          stderr: firstTextContent(event.content),
-        },
-        error: firstTextContent(event.content) || "tool execution failed",
-        session_id: sessionId(ctx),
-        tool_use_id: event.toolCallId,
-        turn_id: ctx.sessionManager.getLeafId() ?? "",
-      };
-    default:
-      return null;
-  }
-}
-
-function testResultPayload(event: ToolResultEvent, ctx: ExtensionContext): Record<string, unknown> | null {
-  switch (event.toolName) {
-    case "edit":
-    case "write":
-      return {
-        tool_input: {
-          file_path: typeof event.input.path === "string" && event.input.path ? resolve(ctx.cwd, event.input.path) : "",
-        },
-        session_id: sessionId(ctx),
-      };
-    default:
-      return null;
-  }
 }
 
 function onSessionStart(event: SessionStartEvent, ctx: ExtensionContext): void {
@@ -263,32 +176,30 @@ function onInput(
 }
 
 function onToolCall(event: ToolCallEvent, ctx: ExtensionContext): void {
-  if (!shouldTrackTool(event.toolName)) {
-    return;
-  }
-
-  const payload = toolAttemptPayload(event, ctx);
-  if (payload) {
-    runHook("tool-attempt", payload);
-  }
+  const payload = toolPayload(event, ctx);
+  if (payload) runHook("tool-attempt", payload);
 }
 
 function onToolResult(event: ToolResultEvent, ctx: ExtensionContext): void {
-  if (!shouldTrackTool(event.toolName)) {
-    return;
-  }
-
+  const payload = toolPayload(event, ctx);
+  if (!payload) return;
   if (event.isError) {
-    const failurePayload = toolFailurePayload(event, ctx);
-    if (failurePayload) {
-      runHook("tool-failure", failurePayload);
-    }
-    return;
-  }
-
-  const testPayload = testResultPayload(event, ctx);
-  if (testPayload) {
-    runHook("test-result", testPayload, { cwd: ctx.cwd });
+    const stderr = firstTextContent(event.content);
+    runHook("tool-failure", {
+      ...payload,
+      tool_response: { exit_code: 1, stderr },
+      error: stderr || "tool execution failed",
+    });
+  } else if ("file_path" in payload.tool_input) {
+    const path = payload.tool_input.file_path;
+    runHook(
+      "test-result",
+      {
+        tool_input: { file_path: path ? resolve(ctx.cwd, path) : "" },
+        session_id: payload.session_id,
+      },
+      { cwd: ctx.cwd },
+    );
   }
 }
 

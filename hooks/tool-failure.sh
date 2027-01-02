@@ -20,83 +20,38 @@ tool_use_id=$(echo "$input" | jq -r '.tool_use_id // .toolUseId // empty')
 
 restore_metrics_session_id "$session_id" || true
 
-if [ "${AGENT_SMITH_TOOL:-claude}" = "codex" ] || [ "${AGENT_SMITH_TOOL:-claude}" = "opencode" ] || [ "${AGENT_SMITH_TOOL:-claude}" = "gemini" ] || [ "${AGENT_SMITH_TOOL:-claude}" = "pi" ]; then
-	exit_code=$(echo "$input" | jq -r '
-		def parsed_tool_response:
-			(.tool_response // null) as $response
-			| if ($response | type) == "string" then
-				($response | fromjson? // $response)
-			else
-				$response
-			end;
-		parsed_tool_response as $response
-		| if ($response | type) == "object" then
-			($response.exit_code // $response.exitCode // $response.status // $response["Exit Code"] // 0)
-		else
-			0
-		end
-	')
+case "$(metrics_tool_name)" in
+codex | opencode | gemini | pi)
+	# Some hosts serialize the response object as JSON inside the hook payload.
+	response=$(jq -c '
+		.tool_response | if type == "string" then fromjson? else . end
+		| select(type == "object")
+		| (.exit_code // .exitCode // .status // .["Exit Code"] // 0) as $code
+		| (.stderr // .error // .message // .Stderr) as $stderr
+		| {code: $code, stderr: ($stderr // ""), stdout: (.stdout // .Stdout // ""),
+		   error: ($stderr // "exit \($code)")}
+	' <<<"$input")
+	[ -n "$response" ] || exit 0
+	exit_code=$(jq -r '.code' <<<"$response")
 	case "$exit_code" in
-	'' | 0)
-		exit 0
-		;;
+	'' | 0) exit 0 ;;
 	esac
-	stderr_text=$(echo "$input" | jq -r '
-		def parsed_tool_response:
-			(.tool_response // null) as $response
-			| if ($response | type) == "string" then
-				($response | fromjson? // $response)
-			else
-				$response
-			end;
-		parsed_tool_response as $response
-		| if ($response | type) == "object" then
-			($response.stderr // $response.error // $response.message // $response["Stderr"] // "")
-		else
-			""
-		end
-	')
-	stdout_text=$(echo "$input" | jq -r '
-		def parsed_tool_response:
-			(.tool_response // null) as $response
-			| if ($response | type) == "string" then
-				($response | fromjson? // $response)
-			else
-				$response
-			end;
-		parsed_tool_response as $response
-		| if ($response | type) == "object" then
-			($response.stdout // $response["Stdout"] // "")
-		else
-			""
-		end
-	')
-	error=$(echo "$input" | jq -r '
-		def parsed_tool_response:
-			(.tool_response // null) as $response
-			| if ($response | type) == "string" then
-				($response | fromjson? // $response)
-			else
-				$response
-			end;
-		parsed_tool_response as $response
-		| if ($response | type) == "object" then
-			($response.stderr // $response.error // $response.message // $response["Stderr"] // ("exit " + (($response.exit_code // $response.exitCode // $response.status // $response["Exit Code"] // 1) | tostring)))
-		else
-			"exit 1"
-		end
-	')
-else
+	stderr_text=$(jq -r '.stderr' <<<"$response")
+	stdout_text=$(jq -r '.stdout' <<<"$response")
+	error=$(jq -r '.error' <<<"$response")
+	;;
+*)
 	exit_code=""
 	stderr_text=""
 	stdout_text=""
-	error=$(echo "$input" | jq -r '.error // ""')
-fi
+	error=$(jq -r '.error // ""' <<<"$input")
+	;;
+esac
 
 # Skip expected non-zero exits that aren't real failures
 if [ "$tool_name" = "Bash" ]; then
-	case "$command" in
-	*"command -v"* | *"which "* | *"test -"* | *"[ -"* | *"git rev-parse"* | *"hash "* | *"type "*) exit 0 ;;
+	case "${command#"${command%%[![:space:]]*}"}" in
+	"command -v"* | "which "* | "test -"* | "[ -"* | "git rev-parse"* | "hash "* | "type "*) exit 0 ;;
 	esac
 fi
 

@@ -42,46 +42,33 @@ fi
 
 printf '%s\n' "$version" >"$VERSION_FILE"
 
+updated=(VERSION)
 update_json() {
-	local file=$1
+	local file="${REPO_ROOT}/$1"
 	local filter=$2
 	local tmp
 
 	tmp=$(mktemp "${TMPDIR:-/tmp}/agent-smith-version.XXXXXX")
 	jq --arg version "$version" "$filter" "$file" >"$tmp"
 	mv "$tmp" "$file"
+	updated+=("$1")
 }
 
+for file in .claude-plugin/plugin.json .codex-plugin/plugin.json gemini-extension/gemini-extension.json \
+	grok-plugin/plugin.json agent-smith-app/package.json opencode-plugin/package.json; do
+	# shellcheck disable=SC2016
+	update_json "$file" '.version = $version'
+done
 # shellcheck disable=SC2016
-update_json "${REPO_ROOT}/.claude-plugin/plugin.json" '.version = $version'
-# shellcheck disable=SC2016
-update_json "${REPO_ROOT}/.codex-plugin/plugin.json" '.version = $version'
-# shellcheck disable=SC2016
-update_json "${REPO_ROOT}/gemini-extension/gemini-extension.json" '.version = $version'
-# shellcheck disable=SC2016
-update_json "${REPO_ROOT}/grok-plugin/plugin.json" '.version = $version'
-# shellcheck disable=SC2016
-update_json "${REPO_ROOT}/agent-smith-app/package.json" '.version = $version'
-# shellcheck disable=SC2016
-update_json "${REPO_ROOT}/opencode-plugin/package.json" '.version = $version'
-# shellcheck disable=SC2016
-update_json "${REPO_ROOT}/.claude-plugin/marketplace.json" '
+update_json ".claude-plugin/marketplace.json" '
   .metadata.version = $version
   | .plugins |= map(if .name == "agent-smith" then .version = $version else . end)
 '
 # shellcheck disable=SC2016
-update_json "${REPO_ROOT}/.agents/plugins/marketplace.json" '
+update_json ".agents/plugins/marketplace.json" '
   .plugins |= map(if .name == "agent-smith" then .version = $version else . end)
 '
 
 echo "Synced Agent Smith version to ${version}"
 echo "Updated:"
-echo "  VERSION"
-echo "  .claude-plugin/plugin.json"
-echo "  .claude-plugin/marketplace.json"
-echo "  .agents/plugins/marketplace.json"
-echo "  .codex-plugin/plugin.json"
-echo "  gemini-extension/gemini-extension.json"
-echo "  grok-plugin/plugin.json"
-echo "  agent-smith-app/package.json"
-echo "  opencode-plugin/package.json"
+printf '  %s\n' "${updated[@]}"

@@ -117,7 +117,7 @@ priv fn dashboard_refresh(db: u64, opts: ReportOptions, monitor: Monitor) -> Das
             """)?
         defer Sql.finish(stmt)
         while db_next(db, stmt)? {
-            let key = watch_session_key(db_column(stmt, 1), db_column(stmt, 2))
+            let key = channel_key(db_column(stmt, 1), db_column(stmt, 2))
             if monitor.ids.lookup(key) is .Some(channel) { report.channels.insert("${channel.id}", db_column(stmt, 0)) }
         }
     }

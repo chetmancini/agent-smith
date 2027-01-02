@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import hosts from "../scripts/lib/agent-hosts.json";
 import { bundleOpenCode } from "./bundle-opencode";
 import { nativeHookManifest } from "./native-hooks";
 
@@ -29,6 +30,39 @@ function nativeInstructions(text: string): string {
   return native;
 }
 
+function hostDefinitions(literal: (text: string) => string): string {
+  const tools = Object.keys(hosts).map(literal).join(", ");
+  const cases = Object.entries(hosts).map(([tool, host]) => {
+    const homeEnv = "homeEnv" in host ? host.homeEnv : "";
+    const project = host.project === null ? ".None" : `.Some(${literal(host.project)})`;
+    return `        ${literal(tool)} => HostDefinition {
+            label: ${literal(host.label)}, binary: ${literal(host.binary)}, schema: ${literal(host.schema)},
+            remote: ${literal(host.remote ?? "")}, draft: ${literal(host.draft)},
+            home: ${literal(host.home)}, home_env: ${literal(homeEnv)}, project: ${project},
+            configs: [${host.configs.map(literal).join(", ")}],
+        },`;
+  });
+  const summaries = Object.entries(hosts).map(
+    ([tool, { doctor }]) =>
+      `        ${literal(tool)} => if ok { ${literal(doctor.ready)} } else { ${literal(doctor.incomplete)} },`,
+  );
+  return `pub fn host_tools() -> Vec<str> { [${tools}] }
+
+priv fn doctor_summary(tool: str, ok: bool) -> str {
+    match tool {
+${summaries.join("\n")}
+        _ => "No installation checks for $tool",
+    }
+}
+
+priv fn host_definition(tool: str) -> HostDefinition fails { Error } {
+    match tool {
+${cases.join("\n")}
+        _ => fail Error { message: "unsupported tool '$tool'" },
+    }
+}`;
+}
+
 export async function hostAssets(version: string, literal: (text: string) => string): Promise<string> {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9.+-]*$/.test(version)) throw new Error("Invalid asset version");
   const files = new Map<string, string>();
@@ -44,24 +78,8 @@ export async function hostAssets(version: string, literal: (text: string) => str
       pi: { extensions: ["./.pi/extensions/agent-smith/index.ts"] },
     }),
   );
-  for (const path of [
-    ".agents/plugins/marketplace.json",
-    ".claude-plugin/marketplace.json",
-    ".claude-plugin/plugin.json",
-    ".codex-plugin/plugin.json",
-    ".codex/hooks.json",
-    ".grok/hooks/hooks.json",
-    ".pi/extensions/agent-smith/index.ts",
-    "antigravity/hooks.json",
-    "assets/agent-smith.svg",
-    "hooks/hooks.json",
-    "gemini-extension/gemini-extension.json",
-    "gemini-extension/hooks/hooks.json",
-    "grok-plugin/plugin.json",
-    "grok-plugin/hooks/hooks.json",
-    "schemas/grok-config.schema.json",
-    "schemas/pi-settings.schema.json",
-  ]) {
+  const manifest = await Bun.file(join(import.meta.dir, "host-files.txt")).text();
+  for (const path of manifest.trim().split(/\s+/)) {
     files.set(path, nativeHookManifest(path, await read(path)));
   }
   for (const glob of ["commands/*.md", "skills/*/SKILL.md"]) {
@@ -96,7 +114,9 @@ export async function hostAssets(version: string, literal: (text: string) => str
     .slice(0, 16);
   const paths = [...files.keys()].map(literal).join(", ");
   const cases = [...files].map(([path, content]) => `        ${literal(path)} => ${literal(content)},`).join("\n");
-  return `priv fn host_asset_version() -> str { ${literal(`${version}-${digest}`)} }
+  return `${hostDefinitions(literal)}
+
+priv fn host_asset_version() -> str { ${literal(`${version}-${digest}`)} }
 priv fn host_asset_paths() -> Vec<str> { [${paths}] }
 priv fn host_asset(path: str) -> str fails { Error } {
     match path {

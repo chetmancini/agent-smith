@@ -19,15 +19,13 @@ export APP_BUN
 NATIVE_CLI := agent-smith-blood/agent-smith
 DASHBOARD := agent-smith-app/src/lib/dashboard
 NATIVE_SOURCES := $(wildcard agent-smith-blood/*.blood agent-smith-blood/*.c) agent-smith-blood/package.lock
-HOST_ASSETS := .agents/plugins/marketplace.json .codex-plugin/plugin.json .codex/hooks.json .grok/hooks/hooks.json \
-	.pi/extensions/agent-smith/index.ts .claude-plugin/plugin.json .claude-plugin/marketplace.json hooks/hooks.json \
-	antigravity/hooks.json gemini-extension/gemini-extension.json gemini-extension/hooks/hooks.json \
-	grok-plugin/plugin.json grok-plugin/hooks/hooks.json assets/agent-smith.svg \
+HOST_ASSETS := agent-smith-blood/host-files.txt $(shell cat agent-smith-blood/host-files.txt) \
 	opencode-plugin/package.json $(wildcard opencode-plugin/src/*.ts opencode-plugin/src/lib/*.ts) \
-	$(wildcard schemas/*.schema.json commands/*.md skills/*/SKILL.md)
+	$(wildcard commands/*.md skills/*/SKILL.md)
 EMBEDDED_SOURCES := agent-smith-blood/build-assets.ts agent-smith-blood/host-assets.ts agent-smith-blood/native-hooks.ts \
-	agent-smith-blood/bundle-opencode.ts agent-smith-app/src/lib/storage-sql.ts scripts/lib/reporting-views.sql \
-	agent-smith-app/src/lib/agent-hosts.ts $(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) $(HOST_ASSETS) VERSION
+	agent-smith-blood/bundle-opencode.ts $(wildcard agent-smith-app/src/lib/*-sql.ts) scripts/lib/reporting-views.sql \
+	scripts/lib/agent-hosts.json agent-smith-app/src/lib/agent-hosts.ts agent-smith-app/src/lib/signals.ts agent-smith-app/src/lib/session.ts \
+	$(wildcard $(DASHBOARD)/*.* $(DASHBOARD)/fonts/*) $(HOST_ASSETS) VERSION
 NATIVE_ARCHIVE = agent-smith-$(shell cat VERSION)-$(shell uname -s)-$(shell uname -m).tar.gz
 NPM_CONFIG_CACHE ?= /tmp/agent-smith-npm-cache
 APP_CMD ?=
@@ -79,48 +77,32 @@ _help:
 	fi; \
 	print_title "Agent Smith Make Targets"; \
 	printf '\n'; \
-	if [ "$(HELP_MODE)" = "quick" ]; then \
-		print_section "Core Commands"; \
-		print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
-		print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
-		print_row "make antigravity-install" "Register native Agent Smith hooks with Antigravity CLI"; \
-		print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
-		print_row "make build" "Build Blood and the host adapters"; \
-		print_row "make deps" "Install Bun dependencies for the local packages"; \
-		print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
-		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop demo"; \
-		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok|antigravity"; \
-		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
-		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
-		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
-		print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
-		print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
-		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
-		print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
-		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
-		printf '\n%b%s%b\n' "$$note_on" "Run \`make help\` for the full maintainer target list." "$$title_off"; \
-	else \
+	if [ "$(HELP_MODE)" = "full" ]; then \
 		print_section "Help"; \
 		print_row "make quick-help" "Show the compact quickstart surfaced by plain \`make\`"; \
 		print_row "make help" "Show every maintained make target"; \
-		print_section "Core Commands"; \
-		print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
-		print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
-		print_row "make antigravity-install" "Register native Agent Smith hooks with Antigravity CLI"; \
-		print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
-		print_row "make build" "Build Blood and the host adapters"; \
-		print_row "make deps" "Install Bun dependencies for the local packages"; \
-		print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop sandbox demo"; \
-		print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
-		print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok|antigravity"; \
-		print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
-		print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
-		print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
-		print_row "make agent-analyze TOOL=codex" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
-		print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
-		print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
-		print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
-		print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
+	fi; \
+	print_section "Core Commands"; \
+	print_row "make codex-install" "Install Agent Smith into Codex from this checkout"; \
+	print_row "make pi-install" "Install Agent Smith into Pi from this checkout"; \
+	print_row "make antigravity-install" "Register native Agent Smith hooks with Antigravity CLI"; \
+	print_row "make grok-install" "Register Agent Smith plugin with Grok from this checkout"; \
+	print_row "make build" "Build Blood and the host adapters"; \
+	print_row "make deps" "Install Bun dependencies for the local packages"; \
+	print_row "make app-doctor [APP_ARGS=--json]" "Run the Agent Smith CLI doctor from the repo root"; \
+	print_row "make demo [APP_ARGS='--no-watch']" "Run the isolated full-loop demo"; \
+	print_row "make refresh-schemas [TOOL=codex]" "Refresh all schema caches, or one with TOOL=claude|gemini|codex|opencode|pi|grok|antigravity"; \
+	print_row "make validate-agent-config [TOOL=codex]" "Validate one installed agent config; set TOOL when auto-detect is ambiguous"; \
+	print_row "make agent-validate-schemas TOOL=codex" "Run the validate-schemas skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+	print_row "make agent-upgrade-settings TOOL=codex" "Run the settings upgrade skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+	print_row "make agent-analyze TOOL=codex [SESSIONS=100]" "Run the analyze-config skill via Claude, Gemini, Codex, OpenCode, Pi, Grok, or Antigravity"; \
+	print_row "make dashboard" "Display activity, issues and fixes. Use APP_ARGS='--output report.html' for the interactive report"; \
+	print_row "make improve TOOL=all" "Review the last $(SESSIONS) sessions per installed agent (alias: agent-loop)"; \
+	print_row "make review [APP_ARGS='show 1']" "List deferred actions or inspect a review by ID"; \
+	print_row "make loop TOOL=codex" "Apply and evaluate eligible changes. Use TOOL=all for all installed agents"; \
+	if [ "$(HELP_MODE)" = "quick" ]; then \
+		printf '\n%b%s%b\n' "$$note_on" "Run \`make help\` for the full maintainer target list." "$$title_off"; \
+	else \
 		print_section "Validation"; \
 		print_row "make shell-test" "Run the Bats suites for hooks, scripts, and metrics"; \
 		print_row "make test" "Run the native, reference and integration tests"; \

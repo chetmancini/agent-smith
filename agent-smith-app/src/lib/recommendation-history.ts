@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { relative, resolve } from "node:path";
 
 import { ensureMetricsLayout, hardenPrivateFile, type AgentSmithPaths } from "./paths";
+import { blockedAlias, recommendationSql } from "./recommendation-sql";
 import type { ImprovementRecommendation } from "./recommendations";
 import { storageSql } from "./storage-sql";
 
@@ -33,8 +34,6 @@ export interface RecommendationHistoryRow {
 
 export interface RecommendationHistoryMemory {
   byFingerprint: Map<string, RecommendationHistoryRow>;
-  attemptedCounts: Map<string, number>;
-  completedFingerprints: Set<string>;
   blockedFingerprints: Set<string>;
   historicalOutcomes: string[];
 }
@@ -52,27 +51,6 @@ export interface RecordRecommendationOutcomeInput {
   changedFiles?: string[];
   project?: string;
   reviewId?: number;
-}
-
-interface RecommendationHistoryDbRow {
-  fingerprint: string;
-  recommendation_id: string;
-  title: string;
-  priority: ImprovementRecommendation["priority"];
-  category: ImprovementRecommendation["category"];
-  total_attempts: number;
-  resolved_count: number;
-  blocked_count: number;
-  stalled_count: number;
-  regression_count: number;
-  last_state: RecommendationHistoryState;
-  last_summary: string | null;
-  last_seen_at: string;
-}
-
-interface ExistingHistoryRow {
-  last_state: RecommendationHistoryState;
-  last_seen_run_id: string | null;
 }
 
 export function openHistoryDatabase(paths: AgentSmithPaths): Database {
@@ -97,26 +75,7 @@ function normalizeTargetFile(repoRoot: string, filePath: string): string {
   return repoRelative.startsWith("..") ? filePath.trim() : repoRelative || filePath.trim();
 }
 
-function recommendationShape(
-  repoRoot: string,
-  recommendation: ImprovementRecommendation,
-): {
-  recommendationId: string;
-  title: string;
-  priority: ImprovementRecommendation["priority"];
-  category: ImprovementRecommendation["category"];
-  actionCount: number;
-  normalizedTargetFiles: string[];
-  fingerprint: string;
-} {
-  const normalizedTargetFiles = [
-    ...new Set(
-      recommendation.actions.flatMap((action) =>
-        action.targetFiles.map((filePath) => normalizeTargetFile(repoRoot, filePath)),
-      ),
-    ),
-  ].sort();
-
+function recommendationShape(repoRoot: string, recommendation: ImprovementRecommendation) {
   const actionSignature = recommendation.actions.map((action) => ({
     type: action.type,
     safeToAutoApply: action.safeToAutoApply,
@@ -139,130 +98,48 @@ function recommendationShape(
     .digest("hex")
     .slice(0, 16);
 
-  return {
-    recommendationId: recommendation.id,
-    title: recommendation.title,
-    priority: recommendation.priority,
-    category: recommendation.category,
-    actionCount: recommendation.actions.length,
-    normalizedTargetFiles,
-    fingerprint,
-  };
+  const normalizedTargetFiles = [...new Set(actionSignature.flatMap((action) => action.targetFiles))].sort();
+  return { normalizedTargetFiles, fingerprint };
 }
 
 function ensureHistoryRow(
   db: Database,
-  input: {
-    repoRoot: string;
-    tool: string;
-    runId: string;
-    recommendation: ImprovementRecommendation;
-    now: string;
-  },
+  {
+    repoRoot,
+    tool,
+    runId,
+    recommendation,
+  }: Pick<RecordRecommendationOutcomeInput, "repoRoot" | "tool" | "runId" | "recommendation">,
 ): string {
-  const shape = recommendationShape(input.repoRoot, input.recommendation);
-  const existing = db
-    .query(
-      `
-        SELECT last_state, last_seen_run_id
-        FROM recommendation_history
-        WHERE repo_root = ? AND tool = ? AND fingerprint = ?
-      `,
-    )
-    .get(input.repoRoot, input.tool, shape.fingerprint) as ExistingHistoryRow | null;
-
-  if (!existing) {
-    db.query(
-      `
-        INSERT INTO recommendation_history (
-          repo_root,
-          tool,
-          fingerprint,
-          recommendation_id,
-          title,
-          priority,
-          category,
-          target_files_json,
-          action_count,
-          first_seen_at,
-          last_seen_at,
-          last_seen_run_id,
-          last_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seen')
-      `,
-    ).run(
-      input.repoRoot,
-      input.tool,
-      shape.fingerprint,
-      shape.recommendationId,
-      shape.title,
-      shape.priority,
-      shape.category,
-      JSON.stringify(shape.normalizedTargetFiles),
-      shape.actionCount,
-      input.now,
-      input.now,
-      input.runId,
-    );
-
-    return shape.fingerprint;
-  }
-
-  const nextState =
-    existing.last_state === "resolved" && existing.last_seen_run_id !== input.runId ? "regressed" : existing.last_state;
-  const regressionIncrement = nextState === "regressed" && existing.last_state !== "regressed" ? 1 : 0;
-
-  db.query(
-    `
-      UPDATE recommendation_history
-      SET recommendation_id = ?,
-          title = ?,
-          priority = ?,
-          category = ?,
-          target_files_json = ?,
-          action_count = ?,
-          last_seen_at = ?,
-          last_seen_run_id = ?,
-          last_state = ?,
-          regression_count = regression_count + ?
-      WHERE repo_root = ? AND tool = ? AND fingerprint = ?
-    `,
-  ).run(
-    shape.recommendationId,
-    shape.title,
-    shape.priority,
-    shape.category,
-    JSON.stringify(shape.normalizedTargetFiles),
-    shape.actionCount,
-    input.now,
-    input.runId,
-    nextState,
-    regressionIncrement,
-    input.repoRoot,
-    input.tool,
-    shape.fingerprint,
+  const { normalizedTargetFiles, fingerprint } = recommendationShape(repoRoot, recommendation);
+  db.query(recommendationSql.mark_recommendation).run(
+    repoRoot,
+    tool,
+    fingerprint,
+    recommendation.id,
+    recommendation.title,
+    recommendation.priority,
+    recommendation.category,
+    JSON.stringify(normalizedTargetFiles),
+    recommendation.actions.length,
+    runId,
   );
-
-  return shape.fingerprint;
+  return fingerprint;
 }
 
-function formatHistorySummary(row: RecommendationHistoryDbRow): string {
-  const parts: string[] = [`[${row.last_state}] ${row.recommendation_id}: ${row.last_summary?.trim() || row.title}`];
+function formatHistorySummary(row: RecommendationHistoryRow): string {
+  const parts: string[] = [`[${row.lastState}] ${row.recommendationId}: ${row.lastSummary?.trim() || row.title}`];
   const suffix: string[] = [];
-  if (row.total_attempts > 0) {
-    suffix.push(`attempts=${row.total_attempts}`);
+  if (row.totalAttempts > 0) {
+    suffix.push(`attempts=${row.totalAttempts}`);
   }
-  if (row.regression_count > 0) {
-    suffix.push(`regressions=${row.regression_count}`);
+  if (row.regressionCount > 0) {
+    suffix.push(`regressions=${row.regressionCount}`);
   }
   if (suffix.length > 0) {
     parts.push(`(${suffix.join(", ")})`);
   }
   return parts.join(" ");
-}
-
-export function createLoopRunId(): string {
-  return randomUUID();
 }
 
 export function recommendationFingerprint(repoRoot: string, recommendation: ImprovementRecommendation): string {
@@ -275,110 +152,40 @@ export function loadRecommendationHistory(
 ): RecommendationHistoryMemory {
   const db = openHistoryDatabase(paths);
   try {
-    const defaultLimit = 20;
-    const rows =
-      input.limit === null
-        ? (db
-            .query(
-              `
-                SELECT
-                  fingerprint,
-                  recommendation_id,
-                  title,
-                  priority,
-                  category,
-                  total_attempts,
-                  resolved_count,
-                  blocked_count,
-                  stalled_count,
-                  regression_count,
-                  last_state,
-                  last_summary,
-                  last_seen_at
-                FROM recommendation_history
-                WHERE repo_root = ? AND tool = ?
-                ORDER BY COALESCE(last_attempted_at, last_seen_at) DESC
-              `,
-            )
-            .all(input.repoRoot, input.tool) as RecommendationHistoryDbRow[])
-        : (db
-            .query(
-              `
-                SELECT
-                  fingerprint,
-                  recommendation_id,
-                  title,
-                  priority,
-                  category,
-                  total_attempts,
-                  resolved_count,
-                  blocked_count,
-                  stalled_count,
-                  regression_count,
-                  last_state,
-                  last_summary,
-                  last_seen_at
-                FROM recommendation_history
-                WHERE repo_root = ? AND tool = ?
-                ORDER BY COALESCE(last_attempted_at, last_seen_at) DESC
-                LIMIT ?
-              `,
-            )
-            .all(input.repoRoot, input.tool, input.limit ?? defaultLimit) as RecommendationHistoryDbRow[]);
+    const rows = db
+      .query<RecommendationHistoryRow, [string, string, number]>(`
+        SELECT fingerprint, recommendation_id AS recommendationId, title, priority, category,
+          total_attempts AS totalAttempts, resolved_count AS resolvedCount, blocked_count AS blockedCount,
+          stalled_count AS stalledCount, regression_count AS regressionCount, last_state AS lastState,
+          last_summary AS lastSummary, last_seen_at AS lastSeenAt
+        FROM recommendation_history
+        WHERE repo_root=? AND tool=?
+        ORDER BY COALESCE(last_attempted_at,last_seen_at) DESC LIMIT ?
+      `)
+      .all(input.repoRoot, input.tool, input.limit === null ? -1 : (input.limit ?? 20));
 
     const byFingerprint = new Map<string, RecommendationHistoryRow>();
-    const attemptedCounts = new Map<string, number>();
-    const completedFingerprints = new Set<string>();
     const blockedFingerprints = new Set<string>();
 
     for (const row of rows) {
-      byFingerprint.set(row.fingerprint, {
-        fingerprint: row.fingerprint,
-        recommendationId: row.recommendation_id,
-        title: row.title,
-        priority: row.priority,
-        category: row.category,
-        totalAttempts: row.total_attempts,
-        resolvedCount: row.resolved_count,
-        blockedCount: row.blocked_count,
-        stalledCount: row.stalled_count,
-        regressionCount: row.regression_count,
-        lastState: row.last_state,
-        lastSummary: row.last_summary,
-        lastSeenAt: row.last_seen_at,
-      });
-      attemptedCounts.set(row.fingerprint, row.total_attempts);
-      if (row.last_state === "resolved") {
-        completedFingerprints.add(row.fingerprint);
-      }
-      if (row.last_state === "blocked" || row.last_state === "stalled") {
+      byFingerprint.set(row.fingerprint, row);
+      if (row.lastState === "blocked" || row.lastState === "stalled") {
         blockedFingerprints.add(row.fingerprint);
       }
     }
 
-    // Selection loads all rows after syncSeenRecommendations. Different Unicode
-    // collation in Blood and Bun can give a multi-action proposal a second key.
-    // A runtime switch must never retry blocked work on the same targets.
     if (input.limit === null) {
       const aliases = db
         .query(`
-        SELECT DISTINCT h.fingerprint FROM recommendation_history h
-        JOIN recommendation_history old ON old.repo_root=h.repo_root AND old.tool=h.tool
-          AND old.category=h.category AND old.action_count=h.action_count
-          AND lower(trim(old.recommendation_id))=lower(trim(h.recommendation_id))
-          AND old.target_files_json=h.target_files_json AND old.fingerprint<>h.fingerprint
-        WHERE h.repo_root=? AND h.tool=? AND h.action_count>1
-          AND length(CAST(h.target_files_json AS blob))<>length(h.target_files_json)
-          AND old.last_state IN ('blocked','stalled')
-      `)
+          SELECT h.fingerprint FROM recommendation_history h
+          WHERE h.repo_root=? AND h.tool=? AND ${blockedAlias}
+        `)
         .all(input.repoRoot, input.tool) as { fingerprint: string }[];
       for (const alias of aliases) blockedFingerprints.add(alias.fingerprint);
     }
 
     return {
       byFingerprint,
-      attemptedCounts,
-      completedFingerprints,
       blockedFingerprints,
       historicalOutcomes: rows.map(formatHistorySummary),
     };
@@ -395,21 +202,24 @@ export function syncSeenRecommendations(
     runId: string;
     recommendations: ImprovementRecommendation[];
   },
-): void {
-  if (input.recommendations.length === 0) {
-    return;
-  }
-
+) {
+  const eligible = new Map<ImprovementRecommendation, { fingerprint: string; totalAttempts: number }>();
+  if (!input.recommendations.length) return eligible;
   const db = openHistoryDatabase(paths);
   try {
-    const now = new Date().toISOString();
-    const transaction = db.transaction((recommendations: ImprovementRecommendation[]) => {
-      for (const recommendation of recommendations) {
-        ensureHistoryRow(db, { ...input, recommendation, now });
+    const transaction = db.transaction(() => {
+      const query = db.query<{ total_attempts: number }, [string, string, string]>(
+        recommendationSql.eligible_recommendation,
+      );
+      for (const recommendation of input.recommendations) {
+        const fingerprint = ensureHistoryRow(db, { ...input, recommendation });
+        const row = query.get(input.repoRoot, input.tool, fingerprint);
+        if (row) eligible.set(recommendation, { fingerprint, totalAttempts: row.total_attempts + 1 });
       }
     });
-    transaction(input.recommendations);
+    transaction.immediate();
     hardenPrivateFile(paths.dbFile);
+    return eligible;
   } finally {
     db.close();
   }
@@ -419,43 +229,17 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
   const db = openHistoryDatabase(input.paths);
   try {
     const transaction = db.transaction(() => {
-      const now = new Date().toISOString();
-      const fingerprint = ensureHistoryRow(db, {
-        repoRoot: input.repoRoot,
-        tool: input.tool,
-        runId: input.runId,
-        recommendation: input.recommendation,
-        now,
-      });
-
+      const fingerprint = ensureHistoryRow(db, input);
       const summary = input.evaluationSummary?.trim() || input.applySummary.trim();
 
       const attempt = db
-        .query(
-          `
-          INSERT INTO recommendation_attempts (
-            repo_root,
-            tool,
-            fingerprint,
-            run_id,
-            iteration_index,
-            recorded_at,
-            state,
-            recommendation_id,
-            title,
-            apply_summary,
-            evaluation_summary,
-            changed_files_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-        )
+        .query(recommendationSql.record_attempt)
         .run(
           input.repoRoot,
           input.tool,
           fingerprint,
           input.runId,
           input.iterationIndex,
-          now,
           input.state,
           input.recommendation.id,
           input.recommendation.title,
@@ -480,44 +264,7 @@ export function recordRecommendationOutcome(input: RecordRecommendationOutcomeIn
         );
       }
 
-      db.query(
-        `
-          UPDATE recommendation_history
-          SET recommendation_id = ?,
-              title = ?,
-              priority = ?,
-              category = ?,
-              last_seen_at = ?,
-              last_seen_run_id = ?,
-              last_state = ?,
-              last_summary = ?,
-              total_attempts = total_attempts + 1,
-              resolved_count = resolved_count + ?,
-              blocked_count = blocked_count + ?,
-              stalled_count = stalled_count + ?,
-              last_attempted_at = ?,
-              last_resolved_at = CASE WHEN ? = 'resolved' THEN ? ELSE last_resolved_at END
-          WHERE repo_root = ? AND tool = ? AND fingerprint = ?
-        `,
-      ).run(
-        input.recommendation.id,
-        input.recommendation.title,
-        input.recommendation.priority,
-        input.recommendation.category,
-        now,
-        input.runId,
-        input.state,
-        summary,
-        input.state === "resolved" ? 1 : 0,
-        input.state === "blocked" ? 1 : 0,
-        input.state === "stalled" ? 1 : 0,
-        now,
-        input.state,
-        now,
-        input.repoRoot,
-        input.tool,
-        fingerprint,
-      );
+      db.query(recommendationSql.update_outcome).run(input.state, summary, input.repoRoot, input.tool, fingerprint);
     });
     transaction.immediate();
     hardenPrivateFile(input.paths.dbFile);

@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
-import { capabilitiesFor, isMetric, issueCategories, signalByEvent } from "./coverage";
+import { capabilitiesFor, isMetric, issueCategories } from "./coverage";
 import { projectFromPath } from "../events";
 import { type AgentSmithPaths, resolvePaths } from "../paths";
-import { buildWhere } from "../report";
+import { signalByEvent } from "../signals";
 import { sessionKey } from "../store";
 import { rollupEvents } from "../rollup";
 import {
@@ -16,7 +16,8 @@ import {
   selectWindow,
 } from "./model";
 
-type Projection = { format: DashboardFormat } | { format: "live"; ids: ReadonlyMap<string, number> };
+type ChannelLookup = (key: string) => number | undefined;
+type Projection = { format: DashboardFormat } | { format: "live"; channelFor: ChannelLookup };
 
 export function safeLabel(value: unknown) {
   return typeof value === "string" && /^[\w.-]{1,64}$/.test(value) ? value : "";
@@ -53,7 +54,7 @@ function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
 }
 
 function readSnapshot(db: Database, scope: Scope, details: boolean, projection: Projection) {
-  const { where, params } = buildWhere(scope, "e.");
+  const params = [scope.tool, scope.project].filter((value): value is string => !!value);
   const rows = db
     .query(`
     SELECT e.id AS eid, s.id, ${projection.format === "live" ? "s.session_id" : "''"} AS session_id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
@@ -61,7 +62,9 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
       CASE WHEN ? THEN (SELECT COALESCE(json_extract(metadata,'$.error'),
         json_extract(metadata,'$.stderr_snippet'),snippet) FROM events WHERE id=e.id AND json_valid(metadata)) END AS detail
     FROM event_fields e JOIN sessions s ON s.tool=e.tool AND s.session_id=e.session_id
-    ${where} ORDER BY e.ts, e.id
+    WHERE e.event_type NOT IN ('demo_note','analysis_run')
+      ${scope.tool ? "AND e.tool=?" : ""} ${scope.project ? "AND e.project=?" : ""}
+    ORDER BY e.ts, e.id
   `)
     .iterate(Number(details), ...params) as Iterable<EventRow>;
   const first = new Map<number, Activity>();
@@ -75,7 +78,6 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
   const record = projection.format === "html" || projection.format === "live";
   for (const row of rows) {
     const { tool, project, at, kind } = row;
-    if (kind === "demo_note" || kind === "analysis_run") continue;
     const id = first.get(row.id)?.id ?? first.size + 1;
     const key = JSON.stringify([id, project, at.slice(0, 10)]);
     let item = activity.get(key);
@@ -100,7 +102,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
       if (!first.has(row.id)) {
         first.set(row.id, item);
         if (projection.format === "live") {
-          const channel = projection.ids.get(sessionKey(row));
+          const channel = projection.channelFor(sessionKey(row));
           if (channel) sessions.set(channel, id);
         }
       }
@@ -212,6 +214,6 @@ export function collectDashboard(
   return snapshot;
 }
 
-export function collectLiveDashboard(scope: Scope, details: boolean, ids: ReadonlyMap<string, number>) {
-  return collectReport(resolvePaths(), scope, details, { format: "live", ids });
+export function collectLiveDashboard(scope: Scope, details: boolean, channelFor: ChannelLookup) {
+  return collectReport(resolvePaths(), scope, details, { format: "live", channelFor });
 }

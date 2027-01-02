@@ -1,3 +1,4 @@
+import { SUPPORTED_AGENT_TOOLS, toolLabel } from "../agent-hosts";
 import { issueCategories } from "./coverage";
 import crtCss from "./crt.css" with { type: "text" };
 import reportCss from "./report.css" with { type: "text" };
@@ -8,9 +9,9 @@ import displayLicense from "./fonts/big-shoulders-display-OFL.txt" with { type: 
 import mono from "./fonts/ibm-plex-mono-latin-500-normal.woff2.base64" with { type: "text" };
 import monoLicense from "./fonts/ibm-plex-mono-OFL.txt" with { type: "text" };
 import portrait from "./intercept.jpg.base64" with { type: "text" };
-import { type Snapshot, selectWindow, summarizeWindow } from "./model";
+import { type Snapshot, measurementPolicy, selectWindow, summarizeWindow } from "./model";
 import { createHistory } from "./history";
-import { analyzeIncidents } from "./incidents";
+import { analyzeIncidents, incidentPolicy } from "./incidents";
 import { createChannels, createFeed, monitorCapacity } from "./feed";
 import { mountHealth } from "./health";
 import healthCss from "./health.css" with { type: "text" };
@@ -30,12 +31,14 @@ export function renderHtml(source: Snapshot, live = false): string {
 }
 
 export function dashboardDocument(serializedSnapshot: string, live = false): string {
+  const agentNames = SUPPORTED_AGENT_TOOLS.map((tool) => [tool, toolLabel(tool).split(" ")[0]]);
   const setup = live
     ? `
+    const incidentPolicy = ${JSON.stringify(incidentPolicy)};
     const analyze = ${analyzeIncidents.toString()};
-    const historyReader = (${createHistory.toString()})(analyze);
-    const feed = (${createFeed.toString()})((${createChannels.toString()})(analyze), ${monitorCapacity});
-    const panel = (${monitor.toString()})(feed, replay);
+    const historyReader = (${createHistory.toString()})(analyze, incidentPolicy);
+    const feed = (${createFeed.toString()})((${createChannels.toString()})(analyze, incidentPolicy.windowMs), ${monitorCapacity});
+    const panel = (${monitor.toString()})(feed, replay, names, incidentPolicy.windowMs);
     (${mountHealth.toString()})(panel);`
     : "";
   // Keep telemetry out of executable source and prevent a literal HTML end tag inside JSON.
@@ -62,10 +65,12 @@ ${live ? monitorCss.replace("PORTRAIT", portrait.trim()) + healthCss : ""}</styl
 <footer class="wrap"><div class="row"><span>Agent Smith / Local snapshot</span><span id="stamp"></span></div></footer>
 <script id="snapshot" type="application/json">${payload}</script>
 <script>
+const names = new Map(${JSON.stringify(agentNames)});
+const measurement = ${JSON.stringify(measurementPolicy)};
 const selectWindow = ${selectWindow.toString()};
 const summarizeWindow = ${summarizeWindow.toString()};
 const replay = (${createReplay.toString()})(${replayFrames.toString()}, new Set(${JSON.stringify([...issueCategories.keys()])})${live ? `, ${loadReplay.toString()}` : ""});
 ${setup}
-(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), (source, scope) => summarizeWindow(selectWindow(source, scope), source.capabilities), replay${live ? ", panel, historyReader" : ""});</script>
+(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), (source, scope) => summarizeWindow(selectWindow(source, scope), source.capabilities, measurement), replay, names, measurement${live ? ", panel, historyReader" : ""});</script>
 </body></html>\n`;
 }

@@ -1,14 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { relative, resolve } from "node:path";
 
-import { type AgentRunInput, type AgentRunner, defaultRunAgent, extractJsonObject } from "./agent-runner";
+import { type AgentRunner, defaultRunAgent, extractJsonObject, runAgentChecked } from "./agent-runner";
 import { detectTool, improvementRoot, type SupportedAgentTool } from "./agent-hosts";
 import {
-  createLoopRunId,
   loadRecommendationHistory,
-  recommendationFingerprint,
   recordRecommendationOutcome,
   syncSeenRecommendations,
-  type RecommendationHistoryMemory,
   type RecordRecommendationOutcomeInput,
 } from "./recommendation-history";
 import {
@@ -16,11 +14,9 @@ import {
   type ImprovementAction,
   type ImprovementFilters,
   type ImprovementRecommendation,
-  type ImprovementReport,
   generateImprovementReport,
-  localTarget,
 } from "./recommendations";
-import { changedTargets, snapshotTargets } from "./targets";
+import { changedTargets, localTarget, snapshotTargets } from "./targets";
 import { claimReview, queueDeferred } from "./review-queue";
 import { resolvePaths } from "./paths";
 import { createTerminalTheme, type TerminalTheme } from "./terminal-theme";
@@ -86,9 +82,7 @@ export interface ImprovementLoopReport {
   iterations: ImprovementLoopIteration[];
 }
 
-export interface LoopRuntime extends ImproveRuntime {
-  runAgent?: AgentRunner;
-}
+export type LoopRuntime = ImproveRuntime;
 
 interface ApplyResponsePayload {
   summary: string;
@@ -164,60 +158,17 @@ function parseEvaluationResponse(text: string): LoopEvaluationResult {
   };
 }
 
-function allowedActions(
-  recommendation: ImprovementRecommendation,
-  includeUnsafe: boolean,
-  repoRoot: string,
-): ImprovementAction[] {
-  return recommendation.actions.filter((action) => {
-    if (!action.targetFiles.length || !action.targetFiles.every((file) => localTarget(repoRoot, file))) return false;
-    return includeUnsafe || action.safeToAutoApply;
-  });
-}
-
-function chooseRecommendation(
-  report: ImprovementReport,
-  repoRoot: string,
-  history: RecommendationHistoryMemory,
-  completedIds: Set<string>,
-  blockedIds: Set<string>,
-  completedFingerprints: Set<string>,
-  blockedFingerprints: Set<string>,
-  includeUnsafe: boolean,
-): ImprovementRecommendation | null {
-  for (const recommendation of report.recommendations) {
-    const fingerprint = recommendationFingerprint(repoRoot, recommendation);
-    const historicalState = history.byFingerprint.get(fingerprint)?.lastState;
-    const historicalAttempts = history.attemptedCounts.get(fingerprint) ?? 0;
-
-    if (completedIds.has(recommendation.id)) {
-      continue;
-    }
-
-    if (completedFingerprints.has(fingerprint) || history.completedFingerprints.has(fingerprint)) {
-      continue;
-    }
-
-    if (blockedIds.has(recommendation.id)) {
-      continue;
-    }
-
-    if (blockedFingerprints.has(fingerprint) || history.blockedFingerprints.has(fingerprint)) {
-      continue;
-    }
-
-    if (historicalState !== "regressed" && historicalAttempts >= 2) {
-      continue;
-    }
-
-    if (allowedActions(recommendation, includeUnsafe, repoRoot).length === 0) {
-      continue;
-    }
-
-    return recommendation;
+function partitionActions(item: ImprovementRecommendation, includeUnsafe: boolean, repoRoot: string) {
+  const allowed: ImprovementAction[] = [];
+  const deferred: ImprovementAction[] = [];
+  for (const action of item.actions) {
+    const canApply =
+      (includeUnsafe || action.safeToAutoApply) &&
+      action.targetFiles.length > 0 &&
+      action.targetFiles.every((file) => localTarget(repoRoot, file));
+    (canApply ? allowed : deferred).push(action);
   }
-
-  return null;
+  return { item, allowed, deferred };
 }
 
 function buildApplyPrompt(input: {
@@ -277,16 +228,6 @@ function buildEvaluationPrompt(input: {
   ].join("\n");
 }
 
-function runAgentJson(runAgent: AgentRunner, input: AgentRunInput, label: string): string {
-  const result = runAgent(input);
-  if (result.exitCode !== 0) {
-    throw new Error(
-      `${label} failed for ${input.tool}: ${result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`}`,
-    );
-  }
-  return result.stdout;
-}
-
 function applyRecommendation(input: {
   before: Map<string, string | null>;
   report: string;
@@ -296,21 +237,17 @@ function applyRecommendation(input: {
   env: NodeJS.ProcessEnv;
   runAgent: AgentRunner;
 }): AppliedRecommendationResult {
-  const stdout = runAgentJson(
-    input.runAgent,
-    {
-      tool: input.tool,
-      phase: "apply",
-      prompt: buildApplyPrompt({
-        recommendation: input.recommendation,
-        analysis: input.report,
-        repoRoot: input.repoRoot,
-      }),
+  const stdout = runAgentChecked(input.runAgent, {
+    tool: input.tool,
+    phase: "apply",
+    prompt: buildApplyPrompt({
+      recommendation: input.recommendation,
+      analysis: input.report,
       repoRoot: input.repoRoot,
-      env: input.env,
-    },
-    "apply step",
-  );
+    }),
+    repoRoot: input.repoRoot,
+    env: input.env,
+  });
   const parsed = parseApplyResponse(stdout);
   const unexpected = parsed.changedFiles.filter(
     (file) => !input.before.has(relative(input.repoRoot, resolve(input.repoRoot, file))),
@@ -340,22 +277,18 @@ function evaluateRecommendation(input: {
   env: NodeJS.ProcessEnv;
   runAgent: AgentRunner;
 }): LoopEvaluationResult {
-  const stdout = runAgentJson(
-    input.runAgent,
-    {
-      tool: input.tool,
-      phase: "evaluation",
-      prompt: buildEvaluationPrompt({
-        recommendation: input.recommendation,
-        apply: input.apply,
-        analysis: input.report,
-        repoRoot: input.repoRoot,
-      }),
+  const stdout = runAgentChecked(input.runAgent, {
+    tool: input.tool,
+    phase: "evaluation",
+    prompt: buildEvaluationPrompt({
+      recommendation: input.recommendation,
+      apply: input.apply,
+      analysis: input.report,
       repoRoot: input.repoRoot,
-      env: input.env,
-    },
-    "evaluation step",
-  );
+    }),
+    repoRoot: input.repoRoot,
+    env: input.env,
+  });
 
   return parseEvaluationResponse(stdout);
 }
@@ -430,7 +363,7 @@ export function approveReview(id: number, tool: SupportedAgentTool | undefined, 
       repoRoot,
       project,
       tool: item.tool,
-      runId: createLoopRunId(),
+      runId: randomUUID(),
       iterationIndex: 1,
       recommendation,
       reviewId: id,
@@ -449,20 +382,19 @@ export async function runImprovementLoop(
   filters: LoopFilters = {},
   runtime: LoopRuntime = {},
 ): Promise<ImprovementLoopReport> {
-  const paths = resolvePaths(runtime.env ?? process.env);
   const env = runtime.env ?? process.env;
+  const paths = resolvePaths(env);
   const repoRoot = improvementRoot(env, runtime.repoRoot);
   const runAgent = runtime.runAgent ?? defaultRunAgent;
   const maxIterations = filters.iterations ?? 3;
   const includeUnsafe = filters.includeUnsafe ?? false;
-  const runId = createLoopRunId();
+  const runId = randomUUID();
   const initialTool = detectTool(filters.tool, env, repoRoot);
 
   const iterations: ImprovementLoopIteration[] = [];
   const completedIds = new Set<string>();
-  const blockedIds = new Set<string>();
+  const blockedIds: string[] = [];
   const completedFingerprints = new Set<string>();
-  const blockedFingerprints = new Set<string>();
   const priorIterationSummaries: string[] = [];
   const review = new Map<string, ImprovementLoopReport["review"][number]>();
   let noChange: AppliedRecommendationResult | undefined;
@@ -481,7 +413,6 @@ export async function runImprovementLoop(
       {
         promptContext: {
           completedRecommendationIds: [...completedIds],
-          blockedRecommendationIds: [...blockedIds],
           priorIterationSummaries,
           historicalRecommendationOutcomes: promptHistory.historicalOutcomes,
         },
@@ -492,45 +423,36 @@ export async function runImprovementLoop(
       stopReason = "no_sessions";
       break;
     }
-    const proposals = report.recommendations.map((item) => {
-      const allowed = allowedActions(item, includeUnsafe, repoRoot);
-      return { item, deferred: item.actions.filter((action) => !allowed.includes(action)) };
-    });
+    const proposals = report.recommendations.map((item) => partitionActions(item, includeUnsafe, repoRoot));
     for (const { item } of proposals) review.delete(item.id);
     for (const item of queueDeferred(paths, repoRoot, report.tool, report.project, proposals)) {
       review.set(item.id, item);
     }
-    syncSeenRecommendations(paths, {
+    const eligible = syncSeenRecommendations(paths, {
       repoRoot,
       tool: report.tool,
       runId,
       recommendations: report.recommendations,
     });
-    const selectionHistory = loadRecommendationHistory(paths, {
-      repoRoot,
-      tool: report.tool,
-      limit: null,
-    });
-
-    const recommendation = chooseRecommendation(
-      report,
-      repoRoot,
-      selectionHistory,
-      completedIds,
-      blockedIds,
-      completedFingerprints,
-      blockedFingerprints,
-      includeUnsafe,
-    );
-    if (!recommendation) {
+    const choice = proposals
+      .map(({ item, allowed }) => ({ recommendation: item, allowed, candidate: eligible.get(item) }))
+      .find(
+        ({ recommendation, allowed, candidate }) =>
+          allowed.length &&
+          candidate &&
+          !completedIds.has(recommendation.id) &&
+          !completedFingerprints.has(candidate.fingerprint),
+      );
+    if (!choice?.candidate) {
       stopReason = "no_auto_applicable_recommendations";
       break;
     }
-
-    const fingerprint = recommendationFingerprint(repoRoot, recommendation);
-    const totalAttempts = (selectionHistory.attemptedCounts.get(fingerprint) ?? 0) + 1;
-
-    const selected = { ...recommendation, actions: allowedActions(recommendation, includeUnsafe, repoRoot) };
+    const {
+      recommendation,
+      allowed,
+      candidate: { fingerprint, totalAttempts },
+    } = choice;
+    const selected = { ...recommendation, actions: allowed };
 
     const outcome = {
       paths,
@@ -567,7 +489,7 @@ export async function runImprovementLoop(
       recommendationTitle: recommendation.title,
       recommendationPriority: recommendation.priority,
       recommendationCategory: recommendation.category,
-      safeActionCount: allowedActions(selected, false, repoRoot).length,
+      safeActionCount: allowed.filter((action) => action.safeToAutoApply).length,
       apply,
       evaluation,
     });
@@ -578,12 +500,10 @@ export async function runImprovementLoop(
       completedIds.add(recommendation.id);
       completedFingerprints.add(fingerprint);
     } else if (persistedState === "blocked") {
-      blockedIds.add(recommendation.id);
-      blockedFingerprints.add(fingerprint);
+      blockedIds.push(recommendation.id);
       stopReason = "blocked";
       break;
     } else if (persistedState === "stalled") {
-      blockedFingerprints.add(fingerprint);
       stopReason = "stalled";
       break;
     }
@@ -591,10 +511,6 @@ export async function runImprovementLoop(
     if (!evaluation.continueLoop) {
       stopReason = "completed";
       break;
-    }
-
-    if (index === maxIterations) {
-      stopReason = "max_iterations";
     }
   }
 
@@ -614,7 +530,7 @@ export async function runImprovementLoop(
     stopReason,
     finalSummary,
     completedRecommendationIds: [...completedIds],
-    blockedRecommendationIds: [...blockedIds],
+    blockedRecommendationIds: blockedIds,
     iterations,
   };
 }

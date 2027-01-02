@@ -98,23 +98,6 @@ harden_private_file() {
 	chmod 600 "$path" 2>/dev/null || true
 }
 
-llm_cli_bin() {
-	agent_smith_cli_bin "$1"
-}
-
-llm_cli_label() {
-	case "$1" in
-	claude) printf '%s\n' 'Claude' ;;
-	antigravity) printf '%s\n' 'Antigravity CLI' ;;
-	gemini) printf '%s\n' 'Gemini CLI' ;;
-	codex) printf '%s\n' 'Codex' ;;
-	grok) printf '%s\n' 'Grok' ;;
-	opencode) printf '%s\n' 'OpenCode' ;;
-	pi) printf '%s\n' 'Pi' ;;
-	*) return 1 ;;
-	esac
-}
-
 run_llm_prompt() {
 	case "$LLM_TOOL" in
 	claude)
@@ -768,8 +751,8 @@ fi
 # --- LLM Analysis Mode ---
 
 LLM_TOOL="$TOOL_FILTER"
-LLM_BIN="$(llm_cli_bin "$LLM_TOOL")"
-LLM_LABEL="$(llm_cli_label "$LLM_TOOL")"
+LLM_BIN="$(agent_smith_cli_bin "$LLM_TOOL")"
+LLM_LABEL="$(agent_smith_host_field "$LLM_TOOL" cli_label)"
 
 if ! command -v "$LLM_BIN" >/dev/null 2>&1; then
 	echo "Error: ${LLM_BIN} CLI not found. Re-run without --llm for a local raw report." >&2

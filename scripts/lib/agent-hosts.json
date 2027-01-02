@@ -1,0 +1,103 @@
+{
+  "claude": {
+    "label": "Claude Code",
+    "binary": "claude",
+    "schema": "claude-code-settings",
+    "remote": "https://json.schemastore.org/claude-code-settings.json",
+    "draft": "draft7",
+    "home": ".claude",
+    "project": ".claude",
+    "configs": ["settings.json", "settings.local.json"],
+    "cliLabel": "Claude",
+    "doctor": {
+      "ready": "Claude binary found and Agent Smith is installed and enabled",
+      "incomplete": "Claude binary found, but Agent Smith is not fully installed or enabled"
+    }
+  },
+  "gemini": {
+    "label": "Gemini CLI",
+    "binary": "gemini",
+    "schema": "gemini-cli-settings",
+    "remote": "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json",
+    "draft": "draft2020",
+    "home": ".gemini",
+    "homeEnv": "GEMINI_CLI_HOME",
+    "project": ".gemini",
+    "configs": ["settings.json"],
+    "doctor": {
+      "ready": "Gemini binary found and Agent Smith extension is linked to this checkout",
+      "incomplete": "Gemini binary found, but Agent Smith still needs the Gemini extension linked from this checkout"
+    }
+  },
+  "codex": {
+    "label": "Codex",
+    "binary": "codex",
+    "schema": "codex-config",
+    "remote": "https://developers.openai.com/codex/config-schema.json",
+    "draft": "draft2020",
+    "home": ".codex",
+    "homeEnv": "CODEX_HOME",
+    "project": ".codex",
+    "configs": ["config.toml"],
+    "doctor": {
+      "ready": "Codex binary found and Agent Smith is installed and ready",
+      "incomplete": "Codex binary found, but Agent Smith still needs Codex setup or install steps"
+    }
+  },
+  "opencode": {
+    "label": "OpenCode",
+    "binary": "opencode",
+    "schema": "opencode-config",
+    "remote": "https://opencode.ai/config.json",
+    "draft": "draft7",
+    "home": ".config/opencode",
+    "project": "",
+    "configs": ["opencode.json"],
+    "doctor": {
+      "ready": "OpenCode binary found and Agent Smith plugin configuration is present",
+      "incomplete": "OpenCode binary found, but Agent Smith plugin configuration is incomplete"
+    }
+  },
+  "pi": {
+    "label": "Pi",
+    "binary": "pi",
+    "schema": "pi-settings",
+    "remote": null,
+    "draft": "draft7",
+    "home": ".pi/agent",
+    "project": ".pi",
+    "configs": ["settings.json"],
+    "doctor": {
+      "ready": "Pi binary found and Agent Smith is installed for cross-project Pi sessions",
+      "incomplete": "Pi binary found, but Agent Smith is not fully installed into Pi"
+    }
+  },
+  "grok": {
+    "label": "Grok",
+    "binary": "grok",
+    "schema": "grok-config",
+    "remote": null,
+    "draft": "draft7",
+    "home": ".grok",
+    "project": ".grok",
+    "configs": ["config.toml"],
+    "doctor": {
+      "ready": "Grok binary found and Agent Smith hooks available for project",
+      "incomplete": "Grok binary found, but run `agent-smith install-grok` (or `make grok-install`) to register the plugin for hooks + skills"
+    }
+  },
+  "antigravity": {
+    "label": "Antigravity CLI",
+    "binary": "agy",
+    "schema": "antigravity-cli-settings",
+    "remote": "https://antigravity.google/schemas/v1/settings.json",
+    "draft": "draft2020",
+    "home": ".gemini/antigravity-cli",
+    "project": null,
+    "configs": ["settings.json"],
+    "doctor": {
+      "ready": "Antigravity CLI hooks are ready",
+      "incomplete": "Run `agent-smith install-antigravity` to register native hooks"
+    }
+  }
+}

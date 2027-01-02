@@ -158,11 +158,7 @@ priv fn auto_record(db: u64, o: AutoOptions, run: str, index: u64, rec: AutoRec,
     let evaluation = if attempt.evaluation is .Some(ev) { ev.summary.clone() } else { "" }
     let summary = if evaluation.is_empty() { attempt.apply.summary.clone() } else { evaluation.clone() }
     let state = attempt.state
-    db_write(db, """
-        INSERT INTO recommendation_attempts(repo_root,tool,fingerprint,run_id,iteration_index,recorded_at,state,
-            recommendation_id,title,apply_summary,evaluation_summary,changed_files_json)
-        VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?,?,NULLIF(?,''),?)
-        """, [o.root.clone(), o.tool.clone(), key.clone(), run.clone(), "$index", state.clone(), rec.id.clone(),
+    db_write(db, record_attempt_sql(), [o.root.clone(), o.tool.clone(), key.clone(), run.clone(), "$index", state.clone(), rec.id.clone(),
         rec.title.clone(), attempt.apply.summary.clone(), move evaluation, std.json.encode(attempt.apply.changedFiles)])?
     if rec.signal is .Some(signal) {
         if !attempt.apply.changedFiles.is_empty() {
@@ -175,13 +171,7 @@ priv fn auto_record(db: u64, o: AutoOptions, run: str, index: u64, rec: AutoRec,
         if updated.is_none() { fail Error { message: "Review is no longer in progress" } }
         db_write(db, "DELETE FROM review_claims WHERE review_id=?", [o.id.clone()])?
     }
-    db_write(db, """
-        UPDATE recommendation_history SET total_attempts=total_attempts+1,last_state=?1,last_summary=?2,
-            resolved_count=resolved_count+(?1='resolved'), blocked_count=blocked_count+(?1='blocked'),
-            stalled_count=stalled_count+(?1='stalled'), last_attempted_at=last_seen_at,
-            last_resolved_at=CASE WHEN ?1='resolved' THEN last_seen_at ELSE last_resolved_at END
-        WHERE repo_root=?3 AND tool=?4 AND fingerprint=?5
-        """, [state.clone(), move summary, o.root.clone(), o.tool.clone(), move key])?
+    db_write(db, update_outcome_sql(), [state.clone(), move summary, o.root.clone(), o.tool.clone(), move key])?
     db_exec(db, "COMMIT")?
 }
 
@@ -256,20 +246,7 @@ priv fn auto_select(db: u64, o: AutoOptions, run: str, answer: AutoAnalysis, don
         }
         if !pending.reviewIds.is_empty() { review.insert(rec.id.clone(), move pending) }
         if choice.is_some() || allowed.is_empty() || done.contains(rec.id) { continue }
-        // Locale-specific ordering can give the same Unicode paths a different
-        // fingerprint. Never auto-retry an ambiguous blocked or stalled action.
-        let hist = db_scalar_i64(db, """
-            SELECT total_attempts FROM recommendation_history h WHERE repo_root=? AND tool=? AND fingerprint=?
-            AND last_state NOT IN ('resolved','blocked','stalled') AND (last_state='regressed' OR total_attempts<2)
-            AND NOT EXISTS (
-                SELECT 1 FROM recommendation_history old
-                WHERE h.action_count>1 AND length(CAST(h.target_files_json AS blob))<>length(h.target_files_json)
-                  AND old.repo_root=h.repo_root AND old.tool=h.tool AND old.fingerprint<>h.fingerprint
-                  AND old.last_state IN ('blocked','stalled') AND old.action_count=h.action_count
-                  AND old.category=h.category AND lower(trim(old.recommendation_id))=lower(trim(h.recommendation_id))
-                  AND old.target_files_json=h.target_files_json
-            )
-            """, [o.root.clone(), o.tool.clone(), move key])?
+        let hist = db_scalar_i64(db, eligible_recommendation_sql(), [o.root.clone(), o.tool.clone(), move key])?
         if hist is .Some(count) {
             let attempts = count.to_u64() + 1
             let selected = AutoRec { actions: move allowed, ..metadata.clone() }
@@ -300,7 +277,7 @@ priv fn auto_loop(db: u64, dir: str, o: AutoOptions) -> AutoLoop
             """, [o.root.clone(), o.tool.clone()])?
         let rows = std.json.Cursor.new(history)
         while rows.next_elem()? is .Some(row) { context.push(row.field("summary")?.as_str()?) }
-        let evidence = auto_evidence(db, dir, o, index == 1 && o.refresh)?
+        let evidence = auto_evidence(dir, o, index == 1 && o.refresh)?
         let answer = auto_analyze(o, evidence, context)?
         report.finalSummary = answer.summary.clone()
         if evidence.totalSessions == 0 { report.stopReason = "no_sessions"; break }

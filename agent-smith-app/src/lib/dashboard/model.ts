@@ -1,7 +1,7 @@
 /// <reference lib="es2024.collection" />
 
 import type { MetricKey, capabilitiesFor } from "./coverage";
-import type { Signal } from "../recommendations";
+import type { Signal } from "../signals";
 
 export type DashboardFormat = "text" | "json" | "html";
 
@@ -92,13 +92,26 @@ export function selectWindow(source: Pick<Snapshot, "activity" | "fixes" | "issu
   return { activity, issues, fixes, from, end };
 }
 
+export const measurementPolicy = {
+  windowDays: 14,
+  minSessions: 5,
+  labels: {
+    failures: "Failures",
+    permissionDenials: "Permission denials",
+    clarifications: "Clarifications",
+    contextCompression: "Context compression",
+    testFailureLoops: "Test failure loops",
+  } satisfies Record<Signal, string>,
+};
+
 export function summarize(source: Snapshot, scope: Scope = {}) {
-  return summarizeWindow(selectWindow(source, scope), source.capabilities);
+  return summarizeWindow(selectWindow(source, scope), source.capabilities, measurementPolicy);
 }
 
 export function summarizeWindow(
   { activity, issues, fixes: visibleFixes, from, end }: ReturnType<typeof selectWindow>,
   capabilities: Snapshot["capabilities"],
+  { labels, windowDays, minSessions }: typeof measurementPolicy,
 ) {
   const day = 86400000;
   const date = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -144,21 +157,12 @@ export function summarizeWindow(
   }
   function measure(fix: Fix) {
     if (!fix.signal || !fix.project || !fix.files) return null;
-    const labels = {
-      failures: "Failures",
-      permissionDenials: "Permission denials",
-      clarifications: "Clarifications",
-      contextCompression: "Context compression",
-      testFailureLoops: "Test failure loops",
-    };
     // A missing event from an unsupported integration cannot establish a zero rate.
     const supports = coverage
       .filter((row) => row.signal === fix.signal)
       .map((row) => row.hosts.find((host) => host.tool === fix.tool)?.support);
     const available = supports.some((value) => value === "supported" || value === "limited");
     const at = Date.parse(fix.at);
-    const windowDays = 14;
-    const minSessions = 5;
     const before = { affected: 0, sessions: 0 };
     const after = { affected: 0, sessions: 0 };
     for (const session of cohorts.get(groupKey(fix))?.values() ?? []) {

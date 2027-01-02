@@ -142,18 +142,18 @@ priv fn auto_blocked(report: AutoReport) -> bool {
 priv fn auto_one(mode: str, dir: str, opts: AutoOptions) -> AutoReport
     needs { Sql, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
     fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let path = std.path.join(dir, "rollup.db")
-    let db = db_open(path)?
-    defer db_close(db)
-    protect(path, 384)?
     if mode == "improve" {
-        let evidence = auto_evidence(db, dir, opts, opts.refresh)?
+        let evidence = auto_evidence(dir, opts, opts.refresh)?
         let analysis = auto_analyze(opts, evidence, [])?
         return .Improve(AutoImprovement {
             metricsDir: dir.clone(), tool: opts.tool.clone(), project: opts.project.clone(),
             evidence: move evidence, analysis: move analysis,
         })
     }
+    let path = std.path.join(dir, "rollup.db")
+    let db = db_open(path)?
+    defer db_close(db)
+    protect(path, 384)?
     db_exec(db, "PRAGMA journal_mode=WAL")?
     db_exec(db, schema_history_sql())?
     if mode == "review" { return auto_review(db, opts)? }

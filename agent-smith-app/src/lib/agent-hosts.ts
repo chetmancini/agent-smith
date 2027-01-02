@@ -5,8 +5,10 @@ import { fileURLToPath } from "node:url";
 
 import piSchema from "../../../schemas/pi-settings.schema.json";
 import grokSchema from "../../../schemas/grok-config.schema.json";
+import hosts from "../../../scripts/lib/agent-hosts.json";
 
-export type SupportedAgentTool = (typeof SUPPORTED_AGENT_TOOLS)[number];
+export type SupportedAgentTool = keyof typeof hosts;
+export const SUPPORTED_AGENT_TOOLS = Object.keys(hosts) as readonly SupportedAgentTool[];
 
 export interface SchemaMetadata {
   tool: SupportedAgentTool;
@@ -17,46 +19,16 @@ export interface SchemaMetadata {
 
 type FetchLike = (input: string) => Promise<Response>;
 
-export const SUPPORTED_AGENT_TOOLS = ["claude", "gemini", "codex", "opencode", "pi", "grok", "antigravity"] as const;
-
 export function toolBinary(tool: SupportedAgentTool): string {
-  return tool === "antigravity" ? "agy" : tool;
+  return hosts[tool].binary;
 }
 
-const hosts = {
-  claude: {
-    label: "Claude Code",
-    schema: "claude-code-settings",
-    url: "https://json.schemastore.org/claude-code-settings.json",
-  },
-  gemini: {
-    label: "Gemini CLI",
-    schema: "gemini-cli-settings",
-    url: "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json",
-  },
-  codex: { label: "Codex", schema: "codex-config", url: "https://developers.openai.com/codex/config-schema.json" },
-  opencode: { label: "OpenCode", schema: "opencode-config", url: "https://opencode.ai/config.json" },
-  pi: { label: "Pi", schema: "pi-settings", url: "bundled://schemas/pi-settings.schema.json" },
-  grok: { label: "Grok", schema: "grok-config", url: "bundled://schemas/grok-config.schema.json" },
-  antigravity: {
-    label: "Antigravity CLI",
-    schema: "antigravity-cli-settings",
-    url: "https://antigravity.google/schemas/v1/settings.json",
-  },
-} satisfies Record<SupportedAgentTool, { label: string; schema: string; url: string }>;
-
-export function findAgentSmithRepoRoot(startDir: string): string | null {
+export function findAgentSmithRepoRoot(startDir: string, markers = ["agent-smith-app/package.json"]): string | null {
   let current = resolve(startDir);
-
   while (true) {
-    if (existsSync(join(current, "agent-smith-app", "package.json"))) {
-      return current;
-    }
-
+    if (markers.every((marker) => existsSync(join(current, marker)))) return current;
     const parent = dirname(current);
-    if (parent === current) {
-      return null;
-    }
+    if (parent === current) return null;
     current = parent;
   }
 }
@@ -84,10 +56,9 @@ export function homeDir(env: NodeJS.ProcessEnv = process.env): string {
   return env.HOME ?? homedir();
 }
 
-export function geminiHomeDir(env: NodeJS.ProcessEnv = process.env): string {
-  return typeof env.GEMINI_CLI_HOME === "string" && env.GEMINI_CLI_HOME.length > 0
-    ? env.GEMINI_CLI_HOME
-    : join(homeDir(env), ".gemini");
+export function toolHome(tool: SupportedAgentTool, env: NodeJS.ProcessEnv = process.env): string {
+  const host = hosts[tool];
+  return ("homeEnv" in host && env[host.homeEnv]) || join(homeDir(env), host.home);
 }
 
 export function findBinary(binary: string, env: NodeJS.ProcessEnv = process.env): string | null {
@@ -103,29 +74,10 @@ export function toolConfigCandidates(
   env: NodeJS.ProcessEnv = process.env,
   cwd = process.cwd(),
 ): string[] {
-  const home = homeDir(env);
-
-  switch (tool) {
-    case "claude":
-      return [
-        join(home, ".claude", "settings.json"),
-        join(home, ".claude", "settings.local.json"),
-        join(cwd, ".claude", "settings.json"),
-        join(cwd, ".claude", "settings.local.json"),
-      ];
-    case "antigravity":
-      return [join(home, ".gemini", "antigravity-cli", "settings.json")];
-    case "gemini":
-      return [join(geminiHomeDir(env), "settings.json"), join(cwd, ".gemini", "settings.json")];
-    case "codex":
-      return [join(env.CODEX_HOME || join(home, ".codex"), "config.toml"), join(cwd, ".codex", "config.toml")];
-    case "opencode":
-      return [join(home, ".config", "opencode", "opencode.json"), join(cwd, "opencode.json")];
-    case "pi":
-      return [join(home, ".pi", "agent", "settings.json"), join(cwd, ".pi", "settings.json")];
-    case "grok":
-      return [join(home, ".grok", "config.toml"), join(cwd, ".grok", "config.toml")];
-  }
+  const { configs, project } = hosts[tool];
+  const dirs = [toolHome(tool, env)];
+  if (project !== null) dirs.push(join(cwd, project));
+  return dirs.flatMap((dir) => configs.map((name) => join(dir, name)));
 }
 
 export function existingToolConfigs(
@@ -172,7 +124,17 @@ export function detectTool(
 }
 
 export function schemaUrl(tool: SupportedAgentTool): string {
-  return hosts[tool].url;
+  const { remote, schema } = hosts[tool];
+  return remote ?? `bundled://schemas/${schema}.schema.json`;
+}
+
+export function schemaDraft(tool: SupportedAgentTool): string {
+  return hosts[tool].draft;
+}
+
+export function doctorSummary(tool: SupportedAgentTool, ready: boolean): string {
+  const { doctor } = hosts[tool];
+  return ready ? doctor.ready : doctor.incomplete;
 }
 
 export function toolLabel(tool: SupportedAgentTool): string {
@@ -239,6 +201,15 @@ function validateSchemaBody(body: string, name: string): void {
   throw new Error(`invalid schema response for ${name}`);
 }
 
+type BundledTool = {
+  [Tool in SupportedAgentTool]: (typeof hosts)[Tool]["remote"] extends null ? Tool : never;
+}[SupportedAgentTool];
+
+const bundledSchemas: Partial<Record<SupportedAgentTool, object>> = {
+  pi: piSchema,
+  grok: grokSchema,
+} satisfies Record<BundledTool, object>;
+
 export async function ensureSchemaCached(
   tool: SupportedAgentTool,
   options: {
@@ -259,8 +230,8 @@ export async function ensureSchemaCached(
   }
 
   const url = schemaUrl(tool);
-  if (tool === "pi" || tool === "grok") {
-    const schema = tool === "pi" ? piSchema : grokSchema;
+  const schema = bundledSchemas[tool];
+  if (schema) {
     writeFileSync(schemaPath, JSON.stringify(schema, null, 2), { mode: 0o600 });
   } else {
     const fetchImpl = options.fetchImpl ?? fetch;

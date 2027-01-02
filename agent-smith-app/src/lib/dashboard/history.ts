@@ -1,17 +1,17 @@
 import type { MonitorEvent } from "./feed";
-import type { analyzeIncidents, Outcome } from "./incidents";
+import { type analyzeIncidents, incidentPolicy, type Outcome } from "./incidents";
 import type { Summary } from "./model";
 
 // Each batch contains complete sessions, in replay order. Split on run
 // boundaries before filtering projects so a stop cannot be filtered away.
-export function createHistory(analyze: typeof analyzeIncidents) {
+export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batchSize } = incidentPolicy) {
   function collect(events: MonitorEvent[], from: string, project: string) {
     const start = from ? Date.parse(from) : -Infinity;
     const result: Outcome[] = [];
     let run: MonitorEvent[] = [];
     function finish() {
       if (!run.length) return;
-      for (const outcome of analyze(run.reverse(), 0, 120_000, true).outcomes) result.push(outcome);
+      for (const outcome of analyze(run.reverse(), 0, windowMs, true).outcomes) result.push(outcome);
       run = [];
     }
     for (const event of events) {
@@ -49,8 +49,8 @@ export function createHistory(analyze: typeof analyzeIncidents) {
       .sort((a, b) => a - b);
     const next = new Map<string, Batch>();
     const rows: Outcome[] = [];
-    for (let i = 0; i < ids.length; i += 16) {
-      const batch = ids.slice(i, i + 16);
+    for (let i = 0; i < ids.length; i += batchSize) {
+      const batch = ids.slice(i, i + batchSize);
       const key = JSON.stringify([report.from, project, batch]);
       const previous = cache.get(key);
       const response = await request("incidents", {

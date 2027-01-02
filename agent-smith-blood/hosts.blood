@@ -45,44 +45,20 @@ pub fn host_exists(path: str) -> bool needs { std.sys.Fs } {
 
 // Keep ordered host discovery, display names and schema identifiers together.
 priv struct HostDefinition {
-    tool: str,
     label: str,
+    binary: str,
     schema: str,
-    remote: str = "",
-}
-
-priv fn host_definitions() -> Vec<HostDefinition> {
-    [
-        HostDefinition { tool: "claude", label: "Claude Code", schema: "claude-code-settings",
-            remote: "https://json.schemastore.org/claude-code-settings.json" },
-        HostDefinition { tool: "gemini", label: "Gemini CLI", schema: "gemini-cli-settings",
-            remote: "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json" },
-        HostDefinition { tool: "codex", label: "Codex", schema: "codex-config",
-            remote: "https://developers.openai.com/codex/config-schema.json" },
-        HostDefinition { tool: "opencode", label: "OpenCode", schema: "opencode-config",
-            remote: "https://opencode.ai/config.json" },
-        HostDefinition { tool: "pi", label: "Pi", schema: "pi-settings" },
-        HostDefinition { tool: "grok", label: "Grok", schema: "grok-config" },
-        HostDefinition { tool: "antigravity", label: "Antigravity CLI", schema: "antigravity-cli-settings",
-            remote: "https://antigravity.google/schemas/v1/settings.json" },
-    ]
-}
-
-priv fn host_definition(tool: str) -> HostDefinition fails { Error } {
-    for host in host_definitions() {
-        if host.tool == tool { return host.clone() }
-    }
-    fail Error { message: "unsupported tool '$tool'" }
-}
-
-pub fn host_tools() -> Vec<str> {
-    let names: Vec<str> = []
-    for host in host_definitions() { names.push(host.tool.clone()) }
-    names
+    remote: str,
+    draft: str,
+    home: str,
+    home_env: str,
+    project: Option<str>,
+    configs: Vec<str>,
 }
 
 priv fn host_binary(tool: str) -> str {
-    if tool == "antigravity" { "agy" } else { tool.clone() }
+    let host = host_definition(tool) catch { Error { .. } => return tool.clone() }
+    host.binary
 }
 
 pub fn host_label(tool: str) -> str {
@@ -91,22 +67,18 @@ pub fn host_label(tool: str) -> str {
 }
 
 pub fn host_configs(tool: str, root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    let home = host_home()?
-    let gemini = host_env("GEMINI_CLI_HOME", "$home/.gemini")
-    let codex = host_env("CODEX_HOME", "$home/.codex")
-    let paths: Vec<str> = match tool {
-        "claude" => ["$home/.claude/settings.json", "$home/.claude/settings.local.json", "$root/.claude/settings.json", "$root/.claude/settings.local.json"],
-        "antigravity" => ["$home/.gemini/antigravity-cli/settings.json"],
-        "gemini" => ["$gemini/settings.json", "$root/.gemini/settings.json"],
-        "codex" => ["$codex/config.toml", "$root/.codex/config.toml"],
-        "opencode" => ["$home/.config/opencode/opencode.json", "$root/opencode.json"],
-        "pi" => ["$home/.pi/agent/settings.json", "$root/.pi/settings.json"],
-        "grok" => ["$home/.grok/config.toml", "$root/.grok/config.toml"],
-        _ => fail Error { message: "unsupported tool '$tool'" },
+    let host = host_definition(tool)?
+    let home = "${host_home()?}/${host.home}"
+    let dirs: Vec<str> = [if host.home_env.is_empty() { home.clone() } else { host_env(host.home_env, home) }]
+    if host.project is .Some(project) {
+        dirs.push(if project.is_empty() { root.clone() } else { "$root/$project" })
     }
     let found: Vec<str> = []
-    for path in paths {
-        if host_exists(path) { found.push(path.clone()) }
+    for dir in dirs {
+        for file in host.configs {
+            let path = "$dir/$file"
+            if host_exists(path) { found.push(move path) }
+        }
     }
     found
 }

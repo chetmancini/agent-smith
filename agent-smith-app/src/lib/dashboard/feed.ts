@@ -1,4 +1,4 @@
-import { analyzeIncidents } from "./incidents";
+import { analyzeIncidents, incidentPolicy } from "./incidents";
 export const monitorCapacity = 2048;
 
 export interface MonitorEvent {
@@ -16,7 +16,7 @@ export interface MonitorEvent {
 }
 
 // Inject the detector when embedding the live page.
-export function createChannels(diagnose: typeof analyzeIncidents) {
+export function createChannels(diagnose: typeof analyzeIncidents, windowMs: number) {
   return function channels(history: MonitorEvent[], now: number, selected?: number) {
     const latest = (a: MonitorEvent, b: MonitorEvent) => b.at - a.at || b.seq - a.seq;
     const groups = Map.groupBy(history, (hit) => hit.id);
@@ -26,7 +26,6 @@ export function createChannels(diagnose: typeof analyzeIncidents) {
       const age = Math.floor(now / 1000) - Math.floor(hit.at / 1000);
       if (age >= 0 && age < bins.length && hit.at <= now) bins[bins.length - 1 - age]++;
     }
-    const windowMs = 120_000;
     const rows = Array.from(groups.values(), (events) => {
       const last = events.sort(latest)[0];
       const ended = last.kind === "session_stop" || last.kind === "session_end";
@@ -73,7 +72,7 @@ export function createChannels(diagnose: typeof analyzeIncidents) {
     return { now, count, incidents, outcomes, bins, rows: stations, tape, selected: focus?.id };
   };
 }
-export const channels = createChannels(analyzeIncidents);
+export const channels = createChannels(analyzeIncidents, incidentPolicy.windowMs);
 
 // A gap invalidates history. Initial loads, reconnects and delayed batches
 // hydrate the view without replaying traffic as fresh activity.

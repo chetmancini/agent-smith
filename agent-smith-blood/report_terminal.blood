@@ -1,5 +1,11 @@
 namespace smith
 
+priv fn minute_duration(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds % 60 == 0 { return "${seconds / 60}m" }
+    "${seconds / 60}m${seconds % 60}s"
+}
+
 priv fn report_width() -> u64 needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) { return 88 }
     let tty = std.sys.Fs.open("/dev/tty", .ReadNonBlock) catch { std.sys.IoError { .. } => return 88 }
