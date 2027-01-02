@@ -350,7 +350,7 @@ export function metricsOnContextCompression(trigger: string, transcriptLines?: n
 }
 
 /**
- * Track test results and emit test_failure_loop when 3+ consecutive failures
+ * Report test failure loops and their first subsequent pass.
  */
 export function metricsOnTestResult(
   passed: boolean,
@@ -361,17 +361,19 @@ export function metricsOnTestResult(
   if (!isMetricsEnabled()) return
 
   const counterKey = resolveDerivedSessionId(sessionHint) ?? "global"
+  const previousCount = testFailCounts.get(counterKey) ?? 0
+  const failCount = passed ? previousCount : previousCount + 1
 
   if (passed) {
     testFailCounts.delete(counterKey)
-    return
+  } else {
+    testFailCounts.set(counterKey, failCount)
   }
 
-  // Increment failure counter
-  const failCount = (testFailCounts.get(counterKey) ?? 0) + 1
-  testFailCounts.set(counterKey, failCount)
-
-  if (failCount >= 3) {
+  if (failCount < 3) return
+  if (passed) {
+    emitMetric("test_recovered", { failure_count: failCount }, sessionHint)
+  } else {
     emitMetric("test_failure_loop", {
       test_command: truncateStr(sanitizeMetricString(testCommand), 300),
       failure_count: failCount,

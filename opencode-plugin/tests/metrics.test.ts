@@ -354,6 +354,25 @@ describe("metrics", () => {
       expect(event.metadata.failure_count).toBe(3)
     })
 
+    for (const count of [3, 4]) {
+      test(`recovers only the matching session once after ${count} failures`, () => {
+        const result = (session: string, passed: boolean) =>
+          metricsOnTestResult(passed, "npm test", "src/foo.ts", session)
+
+        result("session-b", false)
+        for (let i = 0; i < count; i++) result("session-a", false)
+        result("session-b", false)
+        result("session-b", true)
+        result("session-a", true)
+        result("session-a", true)
+
+        const recoveries = readEvents(metricsFile).filter(event => event.event_type === "test_recovered")
+        expect(recoveries).toHaveLength(1)
+        expect(recoveries[0].session_id).toBe(deriveSessionId("session-a"))
+        expect(recoveries[0].metadata).toEqual({ failure_count: count })
+      })
+    }
+
     test("tracks failure loops per explicit session", () => {
       metricsOnTestResult(false, "npm test", "src/foo.ts", "session-a")
       metricsOnTestResult(false, "npm test", "src/foo.ts", "session-a")
