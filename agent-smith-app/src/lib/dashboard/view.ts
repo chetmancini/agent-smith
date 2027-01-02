@@ -372,9 +372,8 @@ export function mountDashboard(
   type Patterns = ReturnType<ReturnType<typeof createHistory>["patterns"]>;
   let pattern = "";
   let patternPage = 0;
-  let archive:
-    | { report: Summary; request: AbortController; data?: { rows: Outcome[]; patterns: Patterns }; error?: string }
-    | undefined;
+  let archive: { report: Summary; data?: { rows: Outcome[]; patterns: Patterns }; error?: string } | undefined;
+  let loading: AbortController | undefined;
   function elapsed(ms: number) {
     const seconds = Math.floor(ms / 1000);
     if (!seconds) return "&lt;1s";
@@ -423,30 +422,37 @@ export function mountDashboard(
       <p>Select a pattern to filter the log. Each bar shows the share of sessions affected for that agent and project. Medians include confirmed recoveries only. A dash means no evidence was recorded.</p>
     </section>`;
   }
+  function loadHistory(snapshot: Snapshot, m: Summary) {
+    if (!history) return;
+    const request = new AbortController();
+    loading = request;
+    void history.load(m, snapshot.generatedAt, repo, request.signal).then(
+      (rows) => {
+        if (loading !== request) return;
+        loading = undefined;
+        const patterns = history.patterns(rows, m.activity);
+        if (pattern && !patterns.ranked.some((group) => group.key === pattern)) pattern = "";
+        archive = { report: m, data: { rows, patterns } };
+        render(snapshot);
+      },
+      (error) => {
+        if (loading !== request) return;
+        loading = undefined;
+        if (pending && pending !== snapshot) return render();
+        archive = { report: m, error: error instanceof Error ? error.message : "Incident history is unavailable." };
+        render(snapshot);
+      },
+    );
+  }
   function incidentHistory(m: Summary) {
     if (!history) return "";
-    if (!archive || archive.report !== m) {
-      archive?.request.abort();
-      const request = new AbortController();
-      archive = { report: m, request };
-      void history.load(m, data.generatedAt, repo, request.signal).then(
-        (rows) => {
-          if (archive?.request !== request) return;
-          const patterns = history.patterns(rows, m.activity);
-          if (pattern && !patterns.ranked.some((group) => group.key === pattern)) pattern = "";
-          archive.data = { rows, patterns };
-          render();
-        },
-        (error) => {
-          if (archive?.request !== request) return;
-          archive.error = error instanceof Error ? error.message : "Incident history is unavailable.";
-          render();
-        },
-      );
+    if (!loading) {
+      if (!archive) loadHistory(data, m);
+      else if (pending && !printing) loadHistory(pending, calculate(pending, { tool, project: repo, days }));
     }
-    if (archive.error)
+    if (archive?.error)
       return `<section class="card"><p role="alert">${esc(archive.error)} <button class="link" data-retry-history>Retry</button></p></section>`;
-    if (!archive.data) return `<section class="card" role="status"><p>Reading recorded incidents…</p></section>`;
+    if (!archive?.data) return `<section class="card" role="status"><p>Reading recorded incidents…</p></section>`;
 
     const status = (item: Outcome) =>
       item.advisory ? "Advisory" : item.resolvedAt === undefined ? "Unresolved" : "Recovered";
@@ -604,32 +610,36 @@ export function mountDashboard(
   let lastTab = tab;
   let lastMetric: Metric = metric;
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
-  function render() {
-    // Session numbers are local to a snapshot. Keep a drill-down pinned
-    // until the user leaves it, even if older events arrive out of order.
-    if (pending && !session && !printing) {
-      data = pending;
-      pending = undefined;
+  function render(accepted?: Snapshot) {
+    const scopeChanged =
+      previous?.scope.tool !== tool || previous.scope.project !== repo || previous.scope.days !== days;
+    if (scopeChanged || tab !== "Incidents") {
+      loading?.abort();
+      loading = undefined;
+      archive = undefined;
+      history?.clear();
+    }
+    // Keep rows, replay IDs and timestamp together until a replacement is
+    // ready. A newer pending snapshot can load behind the completed one.
+    const next = accepted ?? (!session && !printing && !loading && !archive?.data ? pending : undefined);
+    if (next) {
+      data = next;
+      if (pending === next) pending = undefined;
       const entries = [...data.activity, ...data.fixes];
       agents = [...new Set(entries.map((item) => item.tool))].sort();
       projects = [...new Set(entries.flatMap((item) => (item.project ? [item.project] : [])))].sort();
       get("stamp").textContent = `Generated ${date(data.generatedAt, true)} · ${data.generatedAt.slice(11, 16)} UTC`;
     }
     inspectors.clear();
-    if (
-      previous?.data !== data ||
-      previous.scope.tool !== tool ||
-      previous.scope.project !== repo ||
-      previous.scope.days !== days
-    ) {
+    if (scopeChanged || previous?.data !== data) {
       const scope = { tool, project: repo, days };
-      report = calculate(data, scope);
+      report = accepted && archive ? archive.report : calculate(data, scope);
       previous = { data, scope };
+      if (!accepted) archive = undefined;
     }
     const m = report;
-    if (tab !== "Incidents" || !m.end) {
+    if (!m.end) {
       history?.clear();
-      archive?.request.abort();
       archive = undefined;
     }
     get("nav").innerHTML = tabs
@@ -711,7 +721,9 @@ export function mountDashboard(
     const next = (event as CustomEvent<Snapshot>).detail;
     if (next.generatedAt === data.generatedAt) return;
     pending = next;
-    if (session || printing) return;
+    // Coalesce updates while an accepted batch is in flight. The history
+    // completion or snapshot conflict renders the latest queued report.
+    if (session || printing || loading) return;
     const focus = document.activeElement;
     const id = focus && content.contains(focus) ? focus.id : "";
     const nav = get("nav").contains(focus);

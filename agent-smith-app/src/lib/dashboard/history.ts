@@ -36,6 +36,7 @@ export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batc
     signal: AbortSignal,
     request: (url: string, init: RequestInit) => Promise<Response> = fetch,
   ) {
+    signal.throwIfAborted();
     const compressions = new Map<number, number>();
     const single = new Set<number>();
     for (const day of report.activity) {
@@ -47,12 +48,24 @@ export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batc
       .filter((s) => s.issues >= 2 || single.has(s.name) || (compressions.get(s.name) ?? 0) >= 2)
       .map((s) => s.name)
       .sort((a, b) => a - b);
+    // Publish completed batches as we go. A replacement load owns a fresh
+    // map so late responses can only update their own, detached cache.
     const next = new Map<string, Batch>();
-    const rows: Outcome[] = [];
+    const pending: { batch: number[]; key: string }[] = [];
     for (let i = 0; i < ids.length; i += batchSize) {
       const batch = ids.slice(i, i + batchSize);
       const key = JSON.stringify([report.from, project, batch]);
       const previous = cache.get(key);
+      if (previous) next.set(key, previous);
+      pending.push({ batch, key });
+    }
+    cache = next;
+    // A busy first session can change on every snapshot. Fetch unseen
+    // sessions first, then validate every retained batch against this report.
+    pending.sort((a, b) => Number(next.has(a.key)) - Number(next.has(b.key)));
+    const rows: Outcome[] = [];
+    for (const { batch, key } of pending) {
+      const previous = next.get(key);
       const response = await request("incidents", {
         headers: {
           "X-Smith-Snapshot": generated,
@@ -61,14 +74,15 @@ export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batc
         },
         signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
       });
+      signal.throwIfAborted();
       if (response.status === 304 && previous) {
-        next.set(key, previous);
         for (const item of previous.rows) rows.push(item);
         continue;
       }
       if (!response.ok)
         throw Error(response.status === 409 ? "The report changed." : "Incident history is unavailable.");
       const sessions: MonitorEvent[][] = await response.json();
+      signal.throwIfAborted();
       if (sessions.length !== batch.length) throw Error("Incomplete incident history.");
       const start = rows.length;
       for (const [index, events] of sessions.entries()) {
@@ -78,8 +92,8 @@ export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batc
       }
       const tag = response.headers.get("ETag");
       if (tag) next.set(key, { tag, rows: rows.slice(start) });
+      else next.delete(key);
     }
-    if (!signal.aborted) cache = next;
     return rows.sort(
       (a, b) => b.trigger.at - a.trigger.at || b.trigger.id - a.trigger.id || b.trigger.seq - a.trigger.seq,
     );
@@ -133,5 +147,8 @@ export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batc
     );
     return { ranked, affected: affected.size, recurring: ranked.filter((g) => g.affected > 1).length };
   }
-  return { load, collect, patterns, clear: () => cache.clear() };
+  function clear() {
+    cache = new Map();
+  }
+  return { load, collect, patterns, clear };
 }

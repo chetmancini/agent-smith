@@ -116,6 +116,68 @@ test("revalidate the current outcome cache and discard it when leaving history",
   expect(await load("four", "other")).toEqual([]);
 });
 
+test("interrupted history prioritizes missing batches and revalidates earlier sessions before reuse", async () => {
+  const reader = createHistory(analyzeIncidents, { windowMs: 120000, batchSize: 1 });
+  const report = {
+    from: "",
+    sessions: [1, 2, 3].map((name) => ({ name, issues: 2 })),
+    activity: [],
+  } as unknown as Summary;
+  const pages: [string, number, string | null][] = [];
+  const load = (version: string) => {
+    const controller = new AbortController();
+    let page = 0;
+    return reader.load(report, version, "", controller.signal, async (_, init) => {
+      const headers = new Headers(init.headers);
+      const id = Number(headers.get("X-Smith-Sessions"));
+      const tag = headers.get("If-None-Match");
+      pages.push([headers.get("X-Smith-Snapshot") ?? "", id, tag]);
+      page++;
+      if (page === 2 && version === "a") return new Response(null, { status: 409 });
+      if (page === 2 && version === "b") controller.abort();
+      if (id === 2 && tag) return new Response(null, { status: 304 });
+      const kind = id === 1 && version === "c" ? "stop_failure" : "session_error";
+      return Response.json([[{ ...hit(1, kind, id), id }]], { headers: { ETag: version } });
+    });
+  };
+  await expect(load("a")).rejects.toThrow("report changed");
+  await expect(load("b")).rejects.toThrow();
+  const rows = await load("c");
+  expect(pages).toEqual([
+    ["a", 1, null],
+    ["a", 2, null],
+    ["b", 2, null],
+    ["b", 3, null],
+    ["c", 3, null],
+    ["c", 1, "a"],
+    ["c", 2, "b"],
+  ]);
+  expect(rows.map(({ trigger }) => [trigger.id, trigger.kind])).toEqual([
+    [3, "session_error"],
+    [2, "session_error"],
+    [1, "stop_failure"],
+  ]);
+});
+
+test("late responses cannot replace newer history or repopulate a cleared cache", async () => {
+  const reader = createHistory(analyzeIncidents);
+  const report = { from: "", sessions: [{ name: 1, issues: 2 }], activity: [] } as unknown as Summary;
+  const signal = new AbortController().signal;
+  const response = (tag: string) => Response.json([[hit(1, "session_error")]], { headers: { ETag: tag } });
+  for (const clear of [false, true]) {
+    const late = Promise.withResolvers<Response>();
+    const old = reader.load(report, "old", "", signal, () => late.promise);
+    if (clear) reader.clear();
+    else await reader.load(report, "current", "", signal, async () => response("current"));
+    late.resolve(response("obsolete"));
+    await old;
+    await reader.load(report, "next", "", signal, async (_, init) => {
+      expect(new Headers(init.headers).get("If-None-Match")).toBe(clear ? null : "current");
+      return response("next");
+    });
+  }
+});
+
 test("rank failure patterns by distinct affected sessions and measure only matching recoveries", () => {
   const rows = history.collect(
     [
