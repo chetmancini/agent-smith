@@ -7,6 +7,7 @@ export interface Outcome {
   resolvedAt?: number;
   retries: number;
   advisory?: boolean;
+  pattern: string;
 }
 
 interface Incident {
@@ -35,7 +36,7 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
   }
 
   function record(first: MonitorEvent, trigger: MonitorEvent, reason: string): Outcome {
-    const result = { startedAt: first.at, trigger, reason, retries: 0 };
+    const result = { startedAt: first.at, trigger, reason, pattern: reason, retries: 0 };
     outcomes.push(result);
     return result;
   }
@@ -124,13 +125,14 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
         if (!duplicate && recent.length < 3) return;
         const members = duplicate ? recent.filter((f) => f.key === key) : recent;
         recent = duplicate ? recent.filter((f) => f.key !== key) : [];
-        const outcome = record(members[0].event, e, "");
+        const operation = members.every((f) => operationOf(f.event) === tool) ? tool : "";
+        const outcome = record(members[0].event, e, operation ? `Tool failures · ${operation}` : "Tool failures");
         const pending = new Set(members.map((f) => f.key));
         burst = {
           outcome,
           pending,
           failures: members.length - 1,
-          operation: members.every((f) => operationOf(f.event) === operationOf(e)) ? operationOf(e) : "",
+          operation,
           signature:
             pending.size === 1 && members.every((f) => f.event.signature === e.signature) ? e.signature : undefined,
         };
@@ -196,7 +198,11 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
           }
           denial.last = e;
           denial.count++;
-          denial.outcome ??= record(denial.first, e, "");
+          denial.outcome ??= record(
+            denial.first,
+            e,
+            e.operation ? `Permission denials · ${e.operation}` : "Permission denials",
+          );
           denial.outcome.trigger = e;
           denial.outcome.reason = `${denial.count} permission denials`;
           break;

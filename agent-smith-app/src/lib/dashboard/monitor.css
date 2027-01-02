@@ -690,6 +690,124 @@
   }
 }
 
+.pattern-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+  margin-top: 14px;
+  color: var(--muted);
+}
+.pattern-summary b {
+  color: var(--amber);
+  font: 18px var(--mono);
+}
+.pattern-pages {
+  color: var(--muted);
+  font-size: 12px;
+}
+.pattern-pages button {
+  color: var(--text);
+  border: 1px solid var(--line);
+  padding: 4px 10px;
+  font-size: 16px;
+}
+.patterns td {
+  font: 13px var(--mono);
+  padding-block: 9px;
+}
+.patterns td button {
+  display: block;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 170px;
+  max-width: 300px;
+}
+.patterns td button span {
+  color: var(--mint);
+}
+.patterns td button svg {
+  display: inline;
+  vertical-align: middle;
+}
+.patterns td button:hover span,
+.patterns .selected td button span {
+  color: var(--amber);
+  text-decoration: underline;
+}
+.patterns td small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+.pattern-hit {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+}
+.pattern-hit .bar {
+  width: clamp(60px, 9vw, 145px);
+}
+.patterns .selected {
+  background: #ffc2810e;
+}
+.patterns :focus-visible {
+  outline-offset: -1px;
+}
+.incident-history > .link {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+@media (max-width: 940px) {
+  .patterns thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .patterns table,
+  .patterns tbody {
+    display: block;
+  }
+  .patterns tr {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 1px dotted var(--line);
+    padding-block: 10px;
+    gap: 8px 0;
+  }
+  .patterns td {
+    border: none;
+    padding: 0;
+    text-align: center;
+    font-size: 12px;
+  }
+  .patterns td:first-child {
+    grid-column: span 3;
+    text-align: left;
+  }
+  .patterns td button {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .patterns td[data-label]::before {
+    display: block;
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 10px;
+    text-transform: uppercase;
+  }
+  .pattern-hit {
+    flex-direction: column-reverse;
+    align-items: end;
+    gap: 6px;
+  }
+  .pattern-hit .bar {
+    width: 100%;
+  }
+}
 .history-totals {
   display: flex;
   gap: 8px 26px;

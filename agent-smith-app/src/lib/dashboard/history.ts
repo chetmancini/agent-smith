@@ -84,5 +84,54 @@ export function createHistory(analyze: typeof analyzeIncidents) {
       (a, b) => b.trigger.at - a.trigger.at || b.trigger.id - a.trigger.id || b.trigger.seq - a.trigger.seq,
     );
   }
-  return { load, collect, clear: () => cache.clear() };
+  // Only compare public labels across sessions. Call, target and signature
+  // numbers belong to one session and can mean something else in the next.
+  function patterns(rows: Outcome[], activity: Pick<Summary["activity"][number], "tool" | "project" | "id">[]) {
+    const groups = new Map<string, { label: string; agent: string; project: string; items: Outcome[] }>();
+    const affected = new Set<number>();
+    for (const item of rows) {
+      if (item.advisory) continue;
+      const { agent, project, id } = item.trigger;
+      const key = JSON.stringify([agent, project, item.pattern.toLowerCase()]);
+      let group = groups.get(key);
+      if (!group) {
+        group = { label: item.pattern, agent, project, items: [] };
+        groups.set(key, group);
+      }
+      group.items.push(item);
+      affected.add(id);
+    }
+    if (!groups.size) return { ranked: [], affected: 0, recurring: 0 };
+    const sessions = new Map<string, Set<number>>();
+    for (const row of activity) {
+      const key = JSON.stringify([row.tool, row.project ?? ""]);
+      let ids = sessions.get(key);
+      if (!ids) {
+        ids = new Set();
+        sessions.set(key, ids);
+      }
+      ids.add(row.id);
+    }
+    const ranked = [...groups].map(([key, group]) => {
+      const times: number[] = [];
+      let retries = 0;
+      const ids = new Set<number>();
+      for (const item of group.items) {
+        ids.add(item.trigger.id);
+        retries += item.retries;
+        if (item.resolvedAt !== undefined) times.push(item.resolvedAt - item.startedAt);
+      }
+      times.sort((a, b) => a - b);
+      const mid = Math.floor(times.length / 2);
+      const median = times.length ? (times[mid] + times[Math.floor((times.length - 1) / 2)]) / 2 : null;
+      const total = sessions.get(JSON.stringify([group.agent, group.project]))?.size ?? 0;
+      return { ...group, key, affected: ids.size, total, retries, recovered: times.length, median };
+    });
+    ranked.sort(
+      (a, b) =>
+        b.affected - a.affected || b.items.length - a.items.length || b.items[0].trigger.at - a.items[0].trigger.at,
+    );
+    return { ranked, affected: affected.size, recurring: ranked.filter((g) => g.affected > 1).length };
+  }
+  return { load, collect, patterns, clear: () => cache.clear() };
 }

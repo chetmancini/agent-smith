@@ -115,3 +115,98 @@ test("revalidate the current outcome cache and discard it when leaving history",
   reader.clear();
   expect(await load("four", "other")).toEqual([]);
 });
+
+test("rank failure patterns by distinct affected sessions and measure only matching recoveries", () => {
+  const rows = history.collect(
+    [
+      hit(1, "test_failure_loop"),
+      hit(2, "test_failure_loop"),
+      hit(3, "test_recovered"),
+      hit(4, "test_failure_loop"),
+      hit(5, "session_stop"),
+      hit(6, "session_error"),
+      hit(7, "session_error"),
+      hit(8, "session_error"),
+      hit(9, "session_error"),
+      hit(10, "context_compression"),
+      hit(11, "context_compression"),
+    ],
+    "",
+    "",
+  );
+  const another = history.collect(
+    [hit(1, "test_failure_loop"), hit(2, "test_recovered", 11)].map((e) => ({ ...e, id: 2 })),
+    "",
+    "",
+  );
+  const sessions = [1, 1, 2, 3].map((id) => ({ tool: "opencode", project: "site", id }));
+  const { ranked, affected, recurring } = history.patterns(
+    [...rows, ...another],
+    [...sessions, { tool: "codex", project: "site", id: 4 }, { tool: "opencode", project: "other", id: 5 }],
+  );
+  expect(affected).toBe(2);
+  expect(recurring).toBe(1);
+  expect(ranked).toHaveLength(2);
+  expect(ranked[0]).toMatchObject({ label: "Test failure loop", affected: 2, total: 3, recovered: 2, median: 6000 });
+  expect(ranked[0].items.map((item) => item.trigger.seq)).toEqual([2, 4, 1]);
+  expect(ranked[1]).toMatchObject({ label: "Session error", affected: 1, recovered: 0, median: null });
+});
+
+test("separate operations, agents and projects without treating the last call as a mixed burst's cause", () => {
+  const burst = (id: number, agent: string, project: string, tools: string[]) =>
+    history.collect(
+      tools.map((operation, i) => ({
+        ...hit(i + 1, "tool_failure"),
+        id,
+        agent,
+        project,
+        operation,
+      })),
+      "",
+      "",
+    );
+  const bash = ["Bash", "Bash", "Bash"];
+  const rows = [
+    ...burst(1, "codex", "site", bash),
+    ...burst(2, "codex", "site", ["bash", "bash", "bash", "bash"]),
+    ...burst(2, "codex", "site", ["Edit", "Read", "Bash"]),
+    ...burst(2, "codex", "other", bash),
+    ...burst(3, "opencode", "site", bash),
+    ...history.collect(
+      [hit(1, "permission_denied"), hit(2, "permission_auto_denied"), hit(3, "permission_granted")],
+      "",
+      "",
+    ),
+  ];
+  const { ranked } = history.patterns(
+    rows,
+    rows.map(({ trigger }) => ({ tool: trigger.agent, project: trigger.project, id: trigger.id })),
+  );
+  expect(ranked).toHaveLength(5);
+  expect(ranked[0]).toMatchObject({
+    agent: "codex",
+    project: "site",
+    affected: 2,
+    total: 2,
+    label: "Tool failures · Bash",
+  });
+  expect(ranked.find((g) => g.label === "Tool failures")?.affected).toBe(1);
+  expect(ranked.find((g) => g.label === "Permission denials · bash")).toMatchObject({ recovered: 1, median: 2000 });
+});
+
+test("keep a same-timestamp recovery and possible retries in one pattern after paired failure events", () => {
+  const rows = history.collect(
+    [
+      { ...hit(1, "tool_failure"), signature: 1, call: 1 },
+      { ...hit(2, "command_failure"), signature: 1, call: 1 },
+      { ...hit(3, "tool_attempt"), call: 1 },
+      { ...hit(4, "tool_failure"), signature: 1, call: 2 },
+      { ...hit(5, "tool_success", 4), call: 2 },
+    ],
+    "",
+    "",
+  );
+  const { ranked } = history.patterns(rows, [{ tool: "opencode", project: "site", id: 1 }]);
+  expect(ranked[0]).toMatchObject({ retries: 1, recovered: 1, median: 3000 });
+  expect(ranked[0].items).toHaveLength(1);
+});

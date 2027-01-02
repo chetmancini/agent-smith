@@ -370,16 +370,72 @@ export function mountDashboard(
       ${m.coverage.find((row) => row.key === "usage")?.hosts.some((h) => h.note) ? "<p>Usage requires a compatible transcript and shell rollup.</p>" : ""}
     </section>`;
   }
-  let archive: { report: Summary; request: AbortController; rows?: Outcome[]; error?: string } | undefined;
+  type Patterns = ReturnType<ReturnType<typeof createHistory>["patterns"]>;
+  let pattern = "";
+  let patternPage = 0;
+  let archive:
+    | { report: Summary; request: AbortController; data?: { rows: Outcome[]; patterns: Patterns }; error?: string }
+    | undefined;
+  function elapsed(ms: number) {
+    const seconds = Math.floor(ms / 1000);
+    if (!seconds) return "&lt;1s";
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+    return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
+  }
+  function failurePatterns({ ranked, affected, recurring }: Patterns, sessions: number) {
+    if (!ranked.length) return "";
+    const limit = 5;
+    patternPage = Math.min(patternPage, Math.ceil(ranked.length / limit) - 1);
+    const start = patternPage * limit;
+    const groups = printing ? ranked : ranked.slice(start, start + limit);
+    const pages =
+      printing || ranked.length <= limit
+        ? ""
+        : `<div class="tools pattern-pages">
+      <span>${start + 1}–${start + groups.length} of ${num(ranked.length)}</span>
+      <button data-pattern-page="-1" ${!start ? "disabled" : ""} aria-label="Previous patterns">←</button>
+      <button data-pattern-page="1" ${start + limit >= ranked.length ? "disabled" : ""} aria-label="Next patterns">→</button></div>`;
+    return `<section class="card patterns" aria-labelledby="patterns-title">
+      <div class="row"><h2 id="patterns-title" tabindex="-1">Failure patterns</h2>${pages}</div>
+      <div class="pattern-summary"><span><b>${num(affected)} / ${num(sessions)}</b> sessions affected</span>
+        <span><b>${num(recurring)} / ${num(ranked.length)}</b> patterns across multiple sessions</span></div>
+      ${table(
+        [
+          "Pattern / agent / project",
+          "Affected sessions",
+          "Incidents",
+          "Possible retries",
+          "Recovered",
+          "Median recovery",
+        ],
+        groups
+          .map((g) => {
+            const identity = `${agent(g.agent)} / ${project(g.project || null)}`;
+            return `<tr class="${g.key === pattern ? "selected" : ""}">
+          <td><button data-pattern="${esc(g.key)}" aria-pressed="${g.key === pattern}"><span>${esc(g.label)} ${icon("right", 13)}</span><small>${identity}</small></button></td>
+          <td><div class="pattern-hit">${bar(g.affected, g.total, colors[3])}${num(g.affected)} / ${num(g.total)}</div></td>
+          <td data-label="Incidents">${num(g.items.length)}</td><td data-label="Retries?">${g.retries ? num(g.retries) : "—"}</td>
+          <td data-label="Recovered">${g.recovered ? num(g.recovered) : "—"}</td><td data-label="Median">${g.median === null ? "—" : elapsed(g.median)}</td>
+        </tr>`;
+          })
+          .join(""),
+      )}
+      <p>Select a pattern to filter the log. Each bar shows the share of sessions affected for that agent and project. Medians include confirmed recoveries only. A dash means no evidence was recorded.</p>
+    </section>`;
+  }
   function incidentHistory(m: Summary) {
+    if (!history) return "";
     if (!archive || archive.report !== m) {
       archive?.request.abort();
       const request = new AbortController();
       archive = { report: m, request };
-      void history?.load(m, data.generatedAt, repo, request.signal).then(
+      void history.load(m, data.generatedAt, repo, request.signal).then(
         (rows) => {
           if (archive?.request !== request) return;
-          archive.rows = rows;
+          const patterns = history.patterns(rows, m.activity);
+          if (pattern && !patterns.ranked.some((group) => group.key === pattern)) pattern = "";
+          archive.data = { rows, patterns };
           render();
         },
         (error) => {
@@ -391,23 +447,20 @@ export function mountDashboard(
     }
     if (archive.error)
       return `<section class="card"><p role="alert">${esc(archive.error)} <button class="link" data-retry-history>Retry</button></p></section>`;
-    if (!archive.rows) return `<section class="card" role="status"><p>Reading recorded incidents…</p></section>`;
+    if (!archive.data) return `<section class="card" role="status"><p>Reading recorded incidents…</p></section>`;
 
     const status = (item: Outcome) =>
       item.advisory ? "Advisory" : item.resolvedAt === undefined ? "Unresolved" : "Recovered";
     const counts = { Unresolved: 0, Recovered: 0, Advisory: 0 };
-    for (const item of archive.rows) counts[status(item)]++;
-    const matching = archive.rows.filter((item) => !state || status(item) === state);
+    const { patterns, rows: all } = archive.data;
+    const selected = patterns.ranked.find((group) => group.key === pattern);
+    const incidents = selected?.items ?? all;
+    for (const item of incidents) counts[status(item)]++;
+    const matching = incidents.filter((item) => !state || status(item) === state);
     const { rows, pager } = paginate(matching);
-    const elapsed = (ms: number) => {
-      const seconds = Math.floor(ms / 1000);
-      if (!seconds) return "&lt;1s";
-      if (seconds < 60) return `${seconds}s`;
-      if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-      return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
-    };
-    return `<section class="card incident-history">
-      <div class="row"><h2>Incident log · ${num(matching.length)}</h2>${select("Outcome", "All outcomes", Object.keys(counts), state)}</div>
+    return `${failurePatterns(patterns, m.sessions.length)}<section class="card incident-history">
+      <div class="row"><h2 id="incident-log" tabindex="-1">Incident log · ${num(matching.length)}</h2>${select("Outcome", "All outcomes", Object.keys(counts), state)}</div>
+      ${selected ? `<button class="link" data-pattern="">${esc(selected.label)} · ${agent(selected.agent)} / ${project(selected.project || null)} ×</button>` : ""}
       <div class="history-totals">${Object.entries(counts)
         .map(([label, n]) => `<span>${label} <b>${num(n)}</b></span>`)
         .join("")}</div>
@@ -599,7 +652,7 @@ export function mountDashboard(
       : "No matching records";
     const title = `<div class="row title"><div class="heading"><h1 aria-label="${heading}">${tab === "Overview" ? "Snapshot" : heading}</h1><p>${period}</p></div>
       <div class="tools">
-      ${tool || repo || days || state || session || category ? '<button class="link clear" id="clear" aria-keyshortcuts="Escape">Reset ×</button>' : ""}
+      ${tool || repo || days || state || session || category || pattern ? '<button class="link clear" id="clear" aria-keyshortcuts="Escape">Reset ×</button>' : ""}
       ${select("Agent", data.scope.tool ? agent(data.scope.tool) : "All agents", data.scope.tool ? [] : agents, tool)}
       ${select("Project", data.scope.project ? project(data.scope.project) : "All projects", data.scope.project ? [] : projects, repo)}
       ${select("Period", data.scope.days ? `${data.scope.days} day${data.scope.days === 1 ? "" : "s"}` : "All time", range.map(String), days ? String(days) : "")}
@@ -668,6 +721,8 @@ export function mountDashboard(
     if (nav) document.querySelector<HTMLButtonElement>("nav [aria-current]")?.focus({ preventScroll: true });
   });
   function reset() {
+    pattern = "";
+    patternPage = 0;
     category = "";
     state = "";
     session = 0;
@@ -715,6 +770,22 @@ export function mountDashboard(
     }
     if (button.id === "clear") return clearScope();
     const attrs = button.dataset;
+    if (attrs.patternPage !== undefined) {
+      patternPage += Number(attrs.patternPage);
+      render();
+      get("patterns-title").focus();
+      return;
+    }
+    if (attrs.pattern !== undefined) {
+      pattern = attrs.pattern === pattern ? "" : attrs.pattern;
+      page = 0;
+      state = "";
+      render();
+      const target = get(pattern ? "incident-log" : "patterns-title");
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+      return;
+    }
     if (attrs.retryHistory !== undefined) {
       archive = undefined;
       render();

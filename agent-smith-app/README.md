@@ -123,6 +123,12 @@ A matching tool success, test recovery or permission grant closes the correspond
 
 Open **Incidents** in the live dashboard or press **6**. Filter by agent, project, period or outcome. Select ▶ beside a session to jump to the event that triggered the incident, even when several events share a timestamp.
 
+**Failure patterns** ranks incidents by the number of distinct sessions affected, then by incident count. Each row groups one agent and project by incident type and, when known, operation. A burst involving several operations stays together. Select a pattern to filter the log, then choose a session to replay it. Select the same pattern again to clear the filter.
+
+- **Affected sessions** compares sessions with that pattern to all sessions for the same agent and project in the selected period. Repeated incidents and sessions spanning several days count once toward that share.
+- **Median recovery** measures the time from the first failure in each recovered incident to the matching success, grant or test recovery. A dash indicates no recorded evidence. Hosts differ in which successes and retries they report.
+- **Outcome** filters the log only. The pattern summary covers the whole selected agent, project and period. Compaction advisories appear only in the log.
+
 The dashboard reconstructs incidents on demand from the local rollup. History survives dashboard restarts and includes older runs beyond the live buffer. It covers the events retained in the selected report window. Removing those records also removes their history. Saved HTML reports retain session replay and the issue log. The Incidents tab requires the live dashboard.
 
 - **Recovered** shows the elapsed time from the first recorded failure to matching recovery evidence in the same run.

@@ -416,7 +416,14 @@ async function checkService() {
     const headers = { "X-Smith-Snapshot": report.generatedAt, "X-Smith-Sessions": String(id) };
     const evidence = await (await fetch(`${url}incidents`, { headers })).text();
     assert(!evidence.includes("private"));
-    const outcomes = createHistory(analyzeIncidents).collect(JSON.parse(evidence)[0], "", "");
+    const history = createHistory(analyzeIncidents);
+    const outcomes = history.collect(JSON.parse(evidence)[0], "", "");
+    const { ranked } = history.patterns(outcomes, report.activity);
+    assert.equal(ranked.length, 1);
+    assert.equal(ranked[0].affected, 1);
+    assert.equal(ranked[0].total, 2);
+    assert.equal(ranked[0].recovered, 1);
+    assert.equal(ranked[0].items[0].trigger.seq, 4);
     assert.equal(outcomes.length, 1);
     assert.equal(outcomes[0].reason, "2 identical bash failures");
     assert.equal(outcomes[0].retries, 1);
