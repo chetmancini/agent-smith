@@ -330,6 +330,18 @@ EOF
     assert_output "opencode"
 }
 
+@test "tool-failure ignores indented Bash probes but records failed test commands with flags" {
+    local command
+    for command in ' \ttest -f missing' '  which missing' 'bun test -t smoke'; do
+        printf '{"tool_name":"Bash","tool_input":{"command":"%s"},"error":"failed"}' "$command" | \
+            env AGENT_SMITH_TOOL=claude bash "$HOOKS_DIR/tool-failure.sh"
+    done
+
+    run jq -r '[.event_type, .metadata.command] | join(" ")' "$METRICS_FILE"
+    assert_success
+    assert_output $'tool_failure bun test -t smoke\ncommand_failure bun test -t smoke'
+}
+
 @test "tool-failure detects OpenCode Bash failures from post-tool-use payloads" {
     printf '{"tool_name":"Bash","tool_input":{"command":"npm test"},"tool_response":{"exit_code":1,"stderr":"boom"}}' | \
         env AGENT_SMITH_TOOL=opencode \

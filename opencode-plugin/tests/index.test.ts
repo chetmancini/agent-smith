@@ -196,6 +196,20 @@ describe("AgentSmithPlugin", () => {
     expect(output.context[0]).toContain("Permission requests tracked: 0 pending")
   })
 
+  test("ignores indented Bash probes but records failed test commands with flags", async () => {
+    const { hooks } = await createPluginHarness(tempDir)
+    for (const command of [" \ttest -f missing", "  which missing", "bun test -t smoke"]) {
+      await hooks["tool.execute.after"]?.(
+        { tool: "bash", sessionID: "shell", args: { command } },
+        { title: "bash", output: "", metadata: { exitCode: 1 } }
+      )
+    }
+    expect(readEvents(metricsFile)).toMatchObject([
+      { event_type: "tool_failure", metadata: { command: "bun test -t smoke" } },
+      { event_type: "command_failure", metadata: { command: "bun test -t smoke" } },
+    ])
+  })
+
   test("preserves a single call ID on both records of a failed Bash invocation", async () => {
     const { hooks } = await createPluginHarness(tempDir)
     for (const [ids, expected] of [
