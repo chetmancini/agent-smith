@@ -1,6 +1,8 @@
 // The ABI bridge owns no SQL or application state. Handles live until close/finalize.
 // Blood slices have explicit lengths; sqlite3_bind_text64 copies them before return.
 #include <sqlite3.h>
+#include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -13,6 +15,8 @@
 _Static_assert(sizeof(uintptr_t) == sizeof(uint64_t), "64-bit host required");
 
 void smith_private_umask(void) { umask(0077); }
+int smith_protect_event(int fd) { return fchmod(fd, 0600); }
+int smith_missing_pid(int pid) { return pid > 0 && kill(pid, 0) == -1 && errno == ESRCH; }
 int smith_protect(const char *path, unsigned mode) {
     return fchmodat(AT_FDCWD, path, mode, AT_SYMLINK_NOFOLLOW);
 }

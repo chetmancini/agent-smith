@@ -232,7 +232,11 @@ emit_metric() {
 	local line
 	line="{\"ts\":\"${ts}\",\"tool\":\"${tool}\",\"session_id\":\"${session_id}\",\"event_type\":\"${event_type}\",\"metadata\":${metadata}}"
 
+	# Capture this shell's PID before command substitution starts another process.
+	local writer pid="${BASHPID:-$$}"
+	writer=$(mktemp "$METRICS_DIR/.events-writer.$pid.XXXXXXXXXX" 2>/dev/null) || return 0
 	printf '%s\n' "$line" >>"$METRICS_FILE" 2>/dev/null || true
+	rm -f "$writer" 2>/dev/null || true
 	_harden_path "$METRICS_FILE" 600
 }
 

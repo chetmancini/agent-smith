@@ -3,7 +3,8 @@ import fs, { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEvent } from "../src/lib/events";
-import { readEventsSince, readWatchTail, watchProject } from "../src/lib/store";
+import { resolvePaths } from "../src/lib/paths";
+import { appendEvent, readEventsSince, readWatchTail, watchProject } from "../src/lib/store";
 
 describe("incremental JSONL reads", () => {
   let dir: string;
@@ -15,6 +16,16 @@ describe("incremental JSONL reads", () => {
   });
 
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("append removes writer registrations on success and failure", () => {
+    const paths = resolvePaths({ METRICS_DIR: dir });
+    const event = createEvent({ eventType: "session_end" });
+    const markers = () => fs.readdirSync(dir).filter((name) => name.startsWith(".events-writer."));
+    appendEvent(paths, event);
+    expect(markers()).toEqual([]);
+    expect(() => appendEvent({ ...paths, eventsFile: dir }, event)).toThrow();
+    expect(markers()).toEqual([]);
+  });
 
   test("idle polls read no data and appends read only the new range", () => {
     const prefix = "old data\n".repeat(20000);

@@ -176,6 +176,8 @@ teardown() {
 @test "emit_metric writes valid JSONL" {
     emit_metric "claude" "test_event" '{"key":"value"}'
     [ -f "$METRICS_FILE" ]
+    run compgen -G "$METRICS_DIR/.events-writer.*"
+    [ "$status" -eq 1 ]
 
     run jq -e . "$METRICS_FILE"
     assert_success

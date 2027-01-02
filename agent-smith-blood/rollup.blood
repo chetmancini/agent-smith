@@ -43,6 +43,25 @@ priv fn can_claim(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.read_at(fd, n - 1, 1, mut byte)? == 1 && byte.view_of()[0] == 10
 }
 
+// External writers must also register before open and unregister after close.
+// Only a confirmed missing process makes an abandoned registration safe to remove.
+priv fn has_pending_writer(dir: str) -> bool needs { Sql, std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.starts_with(".events-writer.") { continue }
+        let parts = entry.name.split(".")
+        if parts.len() != 4 || parts[3].is_empty() || parts[2].starts_with("0") { continue }
+        let pid = std.num.parse_u64(parts[2]) ?? 0
+        if pid == 0 || pid > 2147483647 { continue }
+        let marker = std.path.join(dir, entry.name)
+        if Sql.missing_pid(pid.to_i32()) != 0 {
+            if (try std.sys.Fs.remove(marker)) is .Err(e) {
+                if e.kind != .NotFound { fail e }
+            }
+        } else if std.sys.Fs.exists(marker)? { return true }
+    }
+    false
+}
+
 priv fn ingest(db: u64, dir: str, drain: bool, mut processed: Vec<str>) -> Scan
     needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, Error } {
     initialize_schema(db)?
@@ -54,7 +73,8 @@ priv fn ingest(db: u64, dir: str, drain: bool, mut processed: Vec<str>) -> Scan
         }
     }
     batches.sort()
-    if drain && can_claim(file)? {
+    let claim = drain && batches.is_empty() && can_claim(file)?
+    if claim {
         let path = "$file.processing.${std.sys.Clock.wall().ns}.${std.os.current_pid()}"
         std.sys.Fs.rename(file, path)?
         let fd = std.sys.Fs.open(file, .Append)?
@@ -65,7 +85,15 @@ priv fn ingest(db: u64, dir: str, drain: bool, mut processed: Vec<str>) -> Scan
         if delay > 0.0 && delay <= 60.0 {
             std.time.sleep(std.time.millis((delay * 1000.0).to_i64()))
         }
-    } else { batches.push(file.clone()) }
+    }
+    // Snapshot after rename. Writers registering later can only open the new log.
+    // A previous process may have left claims tied to the live cursor, so ordinary
+    // rollups must defer the whole scan as well.
+    if !batches.is_empty() && has_pending_writer(dir)? {
+        let (offset, _) = stored_cursor(db, file)?
+        return Scan { offset }
+    }
+    if !claim { batches.push(file.clone()) }
 
     db_exec(db, aggregate_event_sql())?
     let event = db_prepare(db, insert_event_sql())?

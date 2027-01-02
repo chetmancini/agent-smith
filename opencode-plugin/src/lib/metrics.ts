@@ -6,8 +6,8 @@
  * Never throws — all operations are wrapped in try/catch
  */
 
-import { existsSync, mkdirSync, appendFileSync, writeFileSync, readFileSync, chmodSync, unlinkSync } from "node:fs"
-import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, appendFileSync, writeFileSync, readFileSync, chmodSync, unlinkSync, rmSync } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { dispatchMetric } from "./native"
@@ -150,7 +150,14 @@ export function emitMetric(eventType: string, metadata: Record<string, unknown>,
       metadata: sanitizeMetricValue(metadata),
     }
     if (dispatchMetric(event, getMetricsDir()) === "fallback") {
-      appendFileSync(getMetricsFile(), JSON.stringify(event) + "\n", { mode: 0o600 })
+      const line = JSON.stringify(event) + "\n"
+      const marker = join(getMetricsDir(), `.events-writer.${process.pid}.${randomUUID()}`)
+      writeFileSync(marker, "", { flag: "wx", mode: 0o600 })
+      try {
+        appendFileSync(getMetricsFile(), line, { mode: 0o600 })
+      } finally {
+        rmSync(marker, { force: true })
+      }
     }
   } catch {
     // Silently ignore — never block the agent

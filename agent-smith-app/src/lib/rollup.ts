@@ -114,6 +114,29 @@ function canClaim(file: string): boolean {
   }
 }
 
+// Only registered writers are covered. External appenders must also register before
+// open and unregister after close, or a drain can miss writes to a renamed log.
+function hasPendingWriter(dir: string): boolean {
+  for (const name of readdirSync(dir)) {
+    const match = /^\.events-writer\.([1-9]\d*)\.[^.]+$/.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (pid > 0x7fffffff) continue;
+    const marker = join(dir, name);
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        rmSync(marker, { force: true });
+        continue;
+      }
+    }
+    // A live or inaccessible owner may have closed its descriptor since the snapshot.
+    if (statSync(marker, { throwIfNoEntry: false })) return true;
+  }
+  return false;
+}
+
 export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): RollupResult {
   const db = openDatabase(paths);
   const processed: string[] = [];
@@ -126,7 +149,7 @@ export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): Ro
           .filter((name) => name.startsWith("events.jsonl.processing."))
           .sort()
           .map((name) => join(paths.metricsDir, name));
-        const claim = drain && canClaim(paths.eventsFile);
+        const claim = drain && batches.length === 0 && canClaim(paths.eventsFile);
         if (claim) {
           const batch = `${paths.eventsFile}.processing.${Date.now()}.${process.pid}`;
           renameSync(paths.eventsFile, batch);
@@ -137,6 +160,13 @@ export function rollupEvents(paths = resolvePaths(), { drain = false } = {}): Ro
         }
 
         const result = { ingestedEvents: 0, skippedLines: 0, nextOffset: 0 };
+        // Snapshot after rename, even for leftover claims on ordinary rollups.
+        // Later writers can only open the new log. The saved cursor still belongs
+        // to the first unprocessed claim, so defer both it and the live log.
+        if (batches.length && hasPendingWriter(paths.metricsDir)) {
+          result.nextOffset = storedCursor(db, paths.eventsFile).nextOffset;
+          return result;
+        }
         const writeEvent = prepareEventWriter(db);
         const save = db.query(storageSql.save_offset);
         for (const file of claim ? batches : [...batches, paths.eventsFile]) {

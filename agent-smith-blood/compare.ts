@@ -3,15 +3,18 @@ import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import {
   appendFileSync,
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   renameSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -374,6 +377,73 @@ function checkMigrationAndDrain() {
   console.log("✓ legacy views and costs, partial drain, failed claim recovery with concurrent appends");
 }
 
+function checkPendingAppend() {
+  const row = (id: string) =>
+    `${JSON.stringify({ ts: "2026-01-01T00:00:00Z", tool: "claude", session_id: id, event_type: "tool_attempt", metadata: {} })}\n`;
+  for (const system of systems) {
+    const other = system === "blood" ? "typescript" : "blood";
+    const store = dir(system);
+    const file = log(system);
+    const claims = () => readdirSync(store).filter((name) => name.startsWith("events.jsonl.processing."));
+    const writers = () => readdirSync(store).filter((name) => name.startsWith(".events-writer."));
+    const ids = () => database(system, (db) => db.query("SELECT session_id FROM events ORDER BY id").values().flat());
+    const cursor = () =>
+      database(system, (db) =>
+        db.query("SELECT byte_offset, checkpoint FROM ingestion_state WHERE file_path=?").get(file),
+      );
+
+    rmSync(store, { recursive: true });
+    mkdirSync(store);
+    writeFileSync(file, row("saved"));
+    run(system, ["rollup"]);
+    const saved = cursor();
+    appendFileSync(file, row("pending"));
+    const marker = join(store, `.events-writer.${process.pid}.held`);
+    writeFileSync(marker, "", { flag: "wx" });
+    const fd = openSync(file, "a");
+    try {
+      run(system, ["rollup", "--drain"]);
+      assert.equal(claims().length, 1, `${system} must retain the open claim`);
+      run(system, ["emit", "tool_attempt", "--session-id", "new"]);
+      assert.deepEqual(writers(), [`.events-writer.${process.pid}.held`]);
+      const deferred = JSON.parse(run(other, ["rollup", "--json"], true, "", store).stdout);
+      assert.deepEqual(deferred, { ingestedEvents: 0, skippedLines: 0, nextOffset: Buffer.byteLength(row("saved")) });
+      run(other, ["rollup", "--drain"], true, "", store);
+      assert.equal(claims().length, 1);
+      assert.deepEqual(cursor(), saved);
+      assert.deepEqual(ids(), ["saved"]);
+      appendFileSync(fd, row("late"));
+    } finally {
+      closeSync(fd);
+      rmSync(marker);
+    }
+
+    const child = Bun.spawnSync([process.execPath, "-e", ""]);
+    assert.equal(child.exitCode, 0);
+    writeFileSync(join(store, `.events-writer.${child.pid}.dead`), "", { flag: "wx" });
+    run(other, ["rollup"], true, "", store);
+    assert.deepEqual(ids(), ["saved", "pending", "late", "new"]);
+    assert.deepEqual(writers(), []);
+    assert.deepEqual(claims(), []);
+    run(system, ["rollup", "--drain"]);
+    assert.deepEqual(ids(), ["saved", "pending", "late", "new"]);
+    assert.deepEqual(claims(), []);
+    assert.equal(statSync(file).size, 0);
+    if (system === "blood") {
+      const target = join(store, "linked-target");
+      writeFileSync(target, "unchanged", { mode: 0o644 });
+      const mode = statSync(target).mode;
+      rmSync(file);
+      symlinkSync(target, file);
+      run(system, ["emit", "tool_attempt", "--session-id", "linked"], false);
+      assert.equal(statSync(target).mode, mode);
+      assert.equal(readFileSync(target, "utf8"), "unchanged");
+      assert.deepEqual(writers(), []);
+    }
+  }
+  console.log("✓ held append descriptors, cross-runtime drain retries and abandoned writer cleanup");
+}
+
 function checkCostRecovery() {
   const store = dir("blood");
   const queue = join(store, ".transcript_paths");
@@ -461,6 +531,7 @@ try {
     checkLogReplacement();
     checkMigrationAndDrain();
     checkCostRecovery();
+    checkPendingAppend();
     checkDefaultStore();
   }
 } finally {

@@ -4,7 +4,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test"
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { spawnSync } from "node:child_process"
@@ -163,6 +163,18 @@ describe("metrics", () => {
   // ============================================================================
 
   describe("emitMetric", () => {
+    test("fallback appends clean up writer registrations even on write errors", () => {
+      process.env.AGENT_SMITH_RUNTIME = "typescript"
+      const markers = () => readdirSync(metricsDir).filter(name => name.startsWith(".events-writer."))
+      emitMetric("test_event", {})
+      expect(readEvents(metricsFile)).toHaveLength(1)
+      expect(markers()).toEqual([])
+      rmSync(metricsFile)
+      mkdirSync(metricsFile)
+      emitMetric("test_event", {})
+      expect(markers()).toEqual([])
+    })
+
     test("creates metrics directory", () => {
       rmSync(metricsDir, { recursive: true, force: true })
       emitMetric("test_event", { key: "value" })

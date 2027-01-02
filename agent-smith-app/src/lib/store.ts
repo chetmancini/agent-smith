@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs, { type BigIntStats, appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
+import { join } from "node:path";
 
 import { type AgentSmithEvent, parseEventLine, projectFromEvent } from "./events";
 import { type AgentSmithPaths, ensureMetricsLayout, hardenPrivateFile } from "./paths";
@@ -18,10 +19,15 @@ export interface EventChunk {
 
 export function appendEvent(paths: AgentSmithPaths, event: AgentSmithEvent): void {
   ensureMetricsLayout(paths);
-  appendFileSync(paths.eventsFile, `${JSON.stringify(event)}\n`, {
-    mode: 0o600,
-  });
-  hardenPrivateFile(paths.eventsFile);
+  const line = `${JSON.stringify(event)}\n`;
+  const marker = join(paths.metricsDir, `.events-writer.${process.pid}.${randomUUID()}`);
+  fs.writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+  try {
+    appendFileSync(paths.eventsFile, line, { mode: 0o600 });
+    hardenPrivateFile(paths.eventsFile);
+  } finally {
+    fs.rmSync(marker, { force: true });
+  }
 }
 
 function openEvents(eventsFile: string): number | null {

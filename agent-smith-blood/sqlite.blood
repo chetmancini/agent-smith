@@ -7,6 +7,8 @@ pub struct Error {
 pub extern service Sql {
     fn private_umask() = "smith_private_umask"
     fn protect(path: std.ffi.CStr, mode: u32) -> i32 = "smith_protect"
+    fn protect_event(fd: i32) -> i32 = "smith_protect_event"
+    fn missing_pid(pid: i32) -> i32 = "smith_missing_pid"
     fn open(path: std.ffi.CStr) -> u64 = "smith_open"
     fn close(db: u64) = "smith_close"
     fn exec(db: u64, sql: std.ffi.CStr) -> i32 = "smith_exec"
