@@ -131,40 +131,63 @@ priv fn dashboard_login(dir: str, stop: bool)
     }
 }
 
+priv fn dashboard_notify(dir: str, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/.dashboard-notify"
+    if enabled && !std.sys.Fs.exists(path)? { dashboard_save(path, "enabled\n")? }
+    if !enabled && std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
 priv fn dashboard_service(args: Vec<str>, dir: str) -> u8
     needs { Sql, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals }
     fails { std.sys.IoError, Error, std.json.Bad } {
     let stop = args[0] == "down"
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
-        std.sys.Stdio.write_out("agent-smith up [--no-open] [--login] | up --foreground\nStart or reopen the local dashboard. Use --no-open to skip the browser or --foreground to run under a supervisor.\nagent-smith down [--login]\nStop the local dashboard. On macOS, --login also enables or disables startup at login.\n")?
+        std.sys.Stdio.write_out("""
+            agent-smith up [--no-open] [--login] [--notify|--no-notify]
+            agent-smith up --foreground [--notify|--no-notify]
+            Start or reopen the local dashboard. Use --no-open to skip the browser or --foreground to run under a supervisor.
+            Enable desktop alerts with --notify or disable them with --no-notify. Remember this choice across restarts.
+            agent-smith down [--login]
+            Stop the local dashboard. On macOS, --login also enables or disables startup at login.
+
+            """)?
         return 0
     }
     let login = args.contains("--login")
     if login && !std.os.macos() { fail Error { message: "--login requires macOS. Use up --foreground with your service manager." } }
+    let notify = args.contains("--notify")
+    let configure = notify || args.contains("--no-notify")
+    let foreground = args.contains("--foreground")
+    if notify && args.contains("--no-notify") { fail Error { message: "Choose --notify or --no-notify" } }
     for i in 1..args.len() {
-        if args[i] == "--login" || (!stop && args[i] == "--no-open") { continue }
-        if !stop && args[i] == "--foreground" && args.len() == 2 { continue }
+        if !foreground && (args[i] == "--login" || (!stop && args[i] == "--no-open")) { continue }
+        if !stop && (args[i] == "--foreground" || args[i] == "--notify" || args[i] == "--no-notify") { continue }
         fail Error { message: "Invalid arguments. See agent-smith ${args[0]} --help" }
     }
+    if notify && notice_launcher().is_none() {
+        fail Error { message: "Desktop notifications require ${notice_program()} on PATH. Run agent-smith up without --notify to start without configuring alerts." }
+    }
     ensure_layout(dir)?
-    if args.contains("--foreground") {
+    if foreground {
         return std.sys.Fs.with_lock("$dir/.dashboard.lock", .ExclusiveNonBlocking) {
+            if configure { dashboard_notify(dir, notify)? }
             dashboard_live(dir, ReportOptions { live: true, format: "html" }, true)?
         }?
     }
     // Serialize concurrent CLI calls, including the handoff to a detached child.
     let result = std.sys.Fs.with_lock("$dir/.dashboard-control.lock", .Exclusive) {
-        let was_running = login && !stop && dashboard_running(dir)?
+        let was_running = (login || configure) && !stop && dashboard_running(dir)?
         let message = dashboard_control(dir, stop)?
-        if login {
-            errdefer { if !stop && !was_running { let _ : Option<str> = try dashboard_control(dir, true) } }
-            dashboard_login(dir, stop)?
-        }
+        errdefer { if !stop && !was_running { let _ : Option<str> = try dashboard_control(dir, true) } }
+        if login { dashboard_login(dir, stop)? }
+        if configure { dashboard_notify(dir, notify)? }
         message
     }?
     if login { std.sys.Stdio.write_out(if stop { "Login startup disabled.\n" } else { "Login startup enabled.\n" })? }
     if stop { std.sys.Stdio.write_out("$result\n")?; return 0 }
     std.sys.Stdio.write_out("Dashboard: $result\nStop with agent-smith down.\n")?
+    if host_exists("$dir/.dashboard-notify") { std.sys.Stdio.write_out("Desktop notifications enabled. Disable with agent-smith up --no-notify.\n")? }
+    else if configure { std.sys.Stdio.write_out("Desktop notifications disabled.\n")? }
     if !args.contains("--no-open") { dashboard_browse(result) }
     0
 }

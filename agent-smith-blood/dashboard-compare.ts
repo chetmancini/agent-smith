@@ -468,6 +468,77 @@ async function checkService() {
   console.log("✓ native up, concurrent reuse, private stable URL, browser launch, restart and down");
 }
 
+async function checkNotifications() {
+  const folder = join(root, "notification test");
+  mkdirSync(folder);
+  const env = { HOME: root, PATH: folder, METRICS_DIR: folder };
+  const helper = join(folder, process.platform === "darwin" ? "osascript" : "notify-send");
+  const alerts = join(folder, "alerts");
+  const file = join(folder, "events.jsonl");
+  const cli = (args: string[], ok = true) => {
+    const result = Bun.spawnSync([...programs.blood, ...args], { cwd: root, env, timeout: 10000 });
+    assert.equal(result.exitCode === 0, ok, result.stderr.toString());
+    return result.stdout.toString();
+  };
+  const up = (...flags: string[]) => cli(["up", "--no-open", ...flags]);
+  const emit = (event_type: string, session_id: string) =>
+    appendFileSync(
+      file,
+      `${JSON.stringify({
+        ts: new Date().toISOString(),
+        tool: "opencode",
+        session_id,
+        event_type,
+        metadata: {
+          cwd: "/private/site",
+          error: "Rate limit exceeded for private account",
+          command: "private command",
+        },
+      })}\n`,
+    );
+  const read = () => (readdirSync(folder).includes("alerts") ? readFileSync(alerts, "utf8") : "");
+  cli(["up", "--notify", "--no-open"], false);
+  cli(["up", "--notify", "--no-notify"], false);
+  cli(["down", "--notify"], false);
+  writeFileSync(helper, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$METRICS_DIR/alerts"\nexec /bin/sleep 30\n', {
+    mode: 0o700,
+  });
+  try {
+    const output = up();
+    const url = output.match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+\//)?.[0];
+    assert(url);
+    emit("session_error", "private-before");
+    await Bun.sleep(800);
+    assert.equal(read(), "");
+    assert(up("--notify").includes(url));
+    assert.equal(statSync(join(folder, ".dashboard-notify")).mode & 0o777, 0o600);
+    emit("session_error", "private-run");
+    emit("session_stop", "private-run");
+    for (let i = 0; i < 40 && !read(); i++) await Bun.sleep(100);
+    const first = read();
+    assert(first.includes("OpenCode · site\nSession error · Rate limit reached. Wait before retrying."));
+    assert(!first.includes("private") && !first.includes("/site") && !first.includes(url));
+    // The child is still running. Serving a request or stopping must not wait for it.
+    assert.equal((await fetch(`${url}signals`, { signal: AbortSignal.timeout(2000) })).status, 200);
+    cli(["down"]);
+    assert(up().includes("Desktop notifications enabled"));
+    await Bun.sleep(900);
+    assert.equal(read(), first, "startup must not alert on the tail");
+    emit("stop_failure", "private-stop");
+    for (let i = 0; i < 40 && read() === first; i++) await Bun.sleep(100);
+    assert(read().includes("Stop failure"));
+    assert(up("--no-notify").includes(url));
+    const last = read();
+    emit("session_error", "private-disabled");
+    await Bun.sleep(1000);
+    assert.equal(read(), last);
+    assert(!readdirSync(folder).includes(".dashboard-notify"));
+  } finally {
+    cli(["down"]);
+  }
+  console.log("✓ opt-in desktop alerts without a browser, private arguments, slow helper, restart and opt-out");
+}
+
 function checkOpen() {
   const launcher = process.platform === "darwin" ? "open" : "xdg-open";
   const temp = join(root, "private & temporary");
@@ -573,6 +644,7 @@ try {
   setup("blood");
   checkOpen();
   await checkService();
+  await checkNotifications();
   await Promise.all([checkLive("blood"), checkLive("reference")]);
   console.log("✓ live dashboard filters, private fields, incremental updates and shutdown");
   for (const args of [

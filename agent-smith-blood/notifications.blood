@@ -1,0 +1,372 @@
+namespace smith
+
+// Pending alerts refer to positions in the existing monitor ring. Never
+// retain a command, error, project or session identifier for delivery.
+priv struct Notifications {
+    after: u64 = 0,
+    since: i64 = 0,
+    deadline: u64 = 0,
+    pending: Vec<u64> = [],
+    sent: Map<str, i64> = Map.new(),
+    wake: i64 = 0,
+    ready: i64 = 0,
+}
+
+priv struct Notice {
+    title: str = "",
+    body: str = "",
+}
+
+priv enum NoticeDetail { None, Tests(u64), RateLimit, OutputLimit, Timeout, Authentication }
+
+// Reduce metadata to facts that can safely appear on a lock screen.
+priv fn notice_detail(event: Event) -> NoticeDetail {
+    if event.event_type == "test_failure_loop" {
+        let count = std.num.parse_u64(hook_field(event.metadata, ["failure_count"], "")) ?? 0
+        if count >= 2 && count <= 999999 { return .Tests(count) }
+    }
+    if event.event_type != "session_error" && event.event_type != "stop_failure" { return .None }
+    let kind = event_field(event, "error_type") ?? ""
+    match kind {
+        "rate_limit" | "rate_limit_error" => return .RateLimit,
+        "max_output_tokens" => return .OutputLimit,
+        "authentication_error" | "authentication_failed" => return .Authentication,
+        "timeout" | "request_timeout" => return .Timeout,
+        _ => {},
+    }
+    if event.event_type == "session_error" {
+        let error = std.text.ascii_lower_str(event_field(event, "error") ?? "")
+        if error.contains("rate limit exceeded") || error.contains("too many requests") { return .RateLimit }
+        if error.contains("request timed out") || error.contains("connection timed out") { return .Timeout }
+        if error.contains("authentication failed") || error.contains("invalid api key") { return .Authentication }
+    }
+    .None
+}
+
+priv fn notice_title(hit: MonitorEvent) -> str {
+    let label = if (try host_definition(hit.agent)) is .Ok(host) { host.label } else { "Agent" }
+    let name = hit.project.trim()
+    let fallback = "$label · CH ${hit.id}"
+    if name.is_empty() || name.len() > 40 || name == "." || name == ".." { return fallback }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 95 && c != 45 && c != 46 && c != 32 { return fallback }
+    }
+    "$label · $name"
+}
+
+priv fn notice_tool(operation: str) -> str {
+    match operation {
+        "bash" | "exec_command" | "shell" | "shell_command" => "Bash",
+        "edit" | "apply_patch" => "Edit",
+        "read" => "Read",
+        "write" => "Write",
+        "grep" => "Grep",
+        "glob" => "Glob",
+        "webfetch" => "WebFetch",
+        "websearch" => "WebSearch",
+        _ => "Tool",
+    }
+}
+
+priv fn notice_span(ms: i64) -> str {
+    if ms < 1000 { return "under 1s" }
+    watch_duration((ms / 1000).to_u64())
+}
+
+priv fn notice_delay(kind: str) -> i64 {
+    match kind {
+        "session_error" | "stop_failure" => 0,
+        "test_failure_loop" | "permission_denied" | "permission_auto_denied" => 15000,
+        "tool_failure" | "command_failure" => 120000,
+        _ => -1,
+    }
+}
+
+priv fn notice_operation(hit: MonitorEvent) -> str {
+    if hit.operation.is_empty() && hit.kind == "command_failure" { return "bash" }
+    std.text.ascii_lower_str(hit.operation)
+}
+
+priv fn notice_pair(first: MonitorEvent, second: MonitorEvent) -> bool {
+    if first.project != second.project || (second.kind != "command_failure" && second.kind != "tool_failure") { return false }
+    if first.call != 0 { return first.call == second.call }
+    first.kind == "tool_failure" && second.kind == "command_failure" && second.call == 0 &&
+        first.seq + 1 == second.seq && first.at == second.at && notice_operation(first) == "bash"
+}
+
+// When the host supplies no recognized cause, describe recent activity
+// without claiming that the last tool caused the session error.
+priv fn notice_context(m: Monitor, hit: MonitorEvent) -> str {
+    let index = hit.seq - 1
+    while index > m.sequence - m.ring.len() {
+        index -= 1
+        let e = m.ring[index % monitor_capacity()].hit
+        if e.id != hit.id { continue }
+        if e.kind == "session_start" || e.kind == "session_stop" || e.kind == "session_end" { break }
+        if e.at > hit.at || hit.at - e.at > 120000 || e.project != hit.project { continue }
+        let result = match e.kind {
+            "tool_failure" | "command_failure" => "failed",
+            "tool_success" => "succeeded",
+            "tool_attempt" => "started",
+            _ => continue,
+        }
+        let tool = notice_tool(notice_operation(e))
+        if tool == "Tool" { break }
+        return " · Last tool was $tool ($result)"
+    }
+    ""
+}
+
+priv fn notice_advice(entry: MonitorEntry) -> str {
+    match entry.detail {
+        .RateLimit => "Wait before retrying.",
+        .OutputLimit => "Split the task into smaller steps.",
+        .Timeout => "Check the connection.",
+        .Authentication => "Check your sign-in.",
+        _ => match entry.hit.kind {
+            "permission_denied" | "permission_auto_denied" => "Check permissions.",
+            "test_failure_loop" => "No recovery recorded.",
+            _ => "",
+        },
+    }
+}
+
+// Prefer fewer desktop alerts than live warnings. Only flag a possible
+// stall after a matching attempt, repeated failures and two quiet minutes.
+priv fn notice_reason(m: Monitor, hit: MonitorEvent, now: i64) -> str {
+    let detail = m.ring[(hit.seq - 1) % monitor_capacity()].detail
+    if hit.kind == "session_error" || hit.kind == "stop_failure" {
+        let issue = if hit.kind == "session_error" { "Session error" } else { "Stop failure" }
+        return match detail {
+            .RateLimit => "$issue · Rate limit reached",
+            .OutputLimit => "$issue · Output limit reached",
+            .Timeout => "$issue · Request timed out",
+            .Authentication => "$issue · Authentication failed",
+            _ => "$issue${notice_context(m, hit)}",
+        }
+    }
+    let denial = hit.kind == "permission_denied" || hit.kind == "permission_auto_denied"
+    let tests = hit.kind == "test_failure_loop"
+    if !tests && !denial {
+        // Most candidates in a busy channel already have newer activity.
+        let key = m.ring[(hit.seq - 1) % monitor_capacity()].key
+        if m.ids.lookup(key) is .Some(latest) {
+            if latest.last > hit.seq && !notice_pair(hit, m.ring[(latest.last - 1) % monitor_capacity()].hit) { return "" }
+        }
+    }
+    let operation = notice_operation(hit)
+    let attempted = false
+    let calls: Map<u64, bool> = Map.new()
+    let failures: u64 = 0
+    let identical = false
+    let earliest = hit.at
+    let start = m.sequence - m.ring.len()
+    for index in start..m.sequence {
+        let e = m.ring[index % monitor_capacity()].hit
+        if e.id != hit.id || e.seq == hit.seq { continue }
+        let later = e.at > hit.at || (e.at == hit.at && e.seq > hit.seq)
+        if later {
+            if e.kind == "session_start" || e.kind == "session_end" || e.kind == "session_stop" { return "" }
+            if !tests && !denial {
+                if !notice_pair(hit, e) { return "" }
+            } else if e.project == hit.project {
+                if tests && e.kind == "test_recovered" { return "" }
+                if denial && e.kind == "permission_granted" && e.operation == hit.operation { return "" }
+            }
+            continue
+        }
+        if tests || hit.at - e.at > 120000 { continue }
+        if e.kind == "session_start" || e.kind == "session_end" || e.kind == "session_stop" {
+            failures = 0
+            identical = false
+            attempted = false
+            earliest = hit.at
+            calls = Map.new()
+            continue
+        }
+        if e.project != hit.project { continue }
+        if denial {
+            if e.operation != hit.operation { continue }
+            if e.kind == "permission_granted" { failures = 0; earliest = hit.at }
+            if e.kind == "permission_denied" || e.kind == "permission_auto_denied" {
+                failures += 1
+                earliest = std.num.min(earliest, e.at)
+            }
+            continue
+        }
+        if operation.is_empty() || notice_operation(e) != operation { continue }
+        if e.kind == "tool_attempt" && (e.target == 0 || e.target == hit.target) { attempted = true }
+        if e.kind == "tool_success" && ((e.call == 0 && e.target == hit.target) ||
+            (e.call != 0 && calls.contains(e.call) && (e.target == 0 || e.target == hit.target))) {
+            failures = 0
+            earliest = hit.at
+            identical = false
+            calls = Map.new()
+        }
+        if e.kind != "tool_failure" && e.kind != "command_failure" { continue }
+        if notice_pair(e, hit) { return "" }
+        if e.target != hit.target { continue }
+        if e.call != 0 {
+            if calls.contains(e.call) { continue }
+            calls.insert(e.call, true)
+        } else if index > start && e.kind == "command_failure" {
+            let prior = m.ring[(index - 1) % monitor_capacity()].hit
+            if prior.id == hit.id && prior.project == hit.project && notice_pair(prior, e) { continue }
+        }
+        failures += 1
+        earliest = std.num.min(earliest, e.at)
+        if hit.signature != 0 && e.signature == hit.signature { identical = true }
+    }
+    if tests {
+        if detail is .Tests(count) { return "$count consecutive test runs failed" }
+        return "Tests keep failing"
+    }
+    let tool = notice_tool(operation)
+    let span = notice_span(hit.at - earliest)
+    if denial && failures > 0 { return "$tool access denied ${failures + 1} times in $span" }
+    if attempted && (identical || failures >= 2) {
+        return "$tool failed ${failures + 1} times in $span. No activity for ${notice_span(now - hit.at)}"
+    }
+    ""
+}
+
+priv fn notice_batch(mut state: Notifications, m: Monitor, now: i64) -> Notice {
+    if now < state.ready || (m.sequence == state.after && now < state.wake) { return Notice {} }
+    let first = m.sequence - m.ring.len()
+    for index in std.num.max(first, state.after)..m.sequence {
+        let e = m.ring[index % monitor_capacity()].hit
+        if notice_delay(e.kind) >= 0 && e.at >= state.since && e.at <= now && now - e.at < 120000 {
+            state.pending.push(e.seq)
+        }
+    }
+    state.after = m.sequence
+    state.wake = std.i64.MAX
+    let waiting: Vec<u64> = []
+    let message = Notice {}
+    let advice = ""
+    let count: u64 = 0
+    // Use the latest eligible count in a burst, then restore queue order.
+    state.pending.reverse()
+    for seq in state.pending {
+        if seq <= first { continue }
+        let hit = m.ring[(seq - 1) % monitor_capacity()].hit
+        let due = hit.at + notice_delay(hit.kind)
+        if due > now {
+            waiting.push(seq)
+            state.wake = std.num.min(state.wake, due)
+            continue
+        }
+        if now - due >= 120000 { continue }
+        let family = match hit.kind {
+            "tool_failure" | "command_failure" => "stall",
+            "permission_denied" | "permission_auto_denied" => "denial",
+            _ => hit.kind.clone(),
+        }
+        let key = "${hit.id}:$family"
+        if state.sent.lookup(key) is .Some(at) {
+            if now - at < 300000 { continue }
+        }
+        let reason = notice_reason(m, hit, now)
+        if reason.is_empty() { continue }
+        state.sent.insert(key, now)
+        count += 1
+        if count == 1 {
+            message = Notice { title: notice_title(hit), body: move reason }
+            advice = notice_advice(m.ring[(seq - 1) % monitor_capacity()])
+        } else if count == 2 {
+            message.body = "${message.title} · ${message.body}\n${notice_title(hit)} · $reason"
+        }
+    }
+    waiting.reverse()
+    state.pending = move waiting
+    if count == 0 { return Notice {} }
+    for key in state.sent.keys() {
+        if now - (state.sent.lookup(key) ?? now) >= 300000 || state.sent.len() > monitor_capacity() {
+            let _ = state.sent.remove(key)
+        }
+    }
+    state.ready = now + 5000
+    if count > 1 {
+        message.title = "Agent Smith · $count incidents"
+        if count > 2 { message.body.push("\n+${count - 2} more in Incidents.") }
+    } else {
+        message.body.push(".")
+        if !advice.is_empty() { message.body.push(" $advice") }
+        message.body.push(" Review Incidents in Agent Smith.")
+    }
+    message
+}
+
+priv fn notice_program() -> str {
+    if std.os.macos() { "osascript" } else { "notify-send" }
+}
+
+priv fn notice_launcher() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = std.sys.which(notice_program(), .BinaryOnly) else { return .None }
+    if !std.path.is_abs(path) { return .None }
+    .Some(move path)
+}
+
+priv fn notice_command(move program: str, move message: Notice, mac: bool) -> std.sys.Command {
+    // Both helpers take the title and body as data, never as source code.
+    if mac {
+        return std.sys.argv_command([program, "-e", "on run argv", "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", message.title, message.body])
+    }
+    std.sys.argv_command([program, "--app-name=Agent Smith", "--expire-time=10000", message.title, message.body])
+}
+
+priv fn notice_close(move pending: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move pending is .Some(child) { std.sys.IoChild.abort(move child) }
+}
+
+// Keep at most one helper alive. Poll it without blocking the HTTP reactor,
+// and give up on a hung notification service after ten seconds.
+priv fn notice_tick(mut state: Notifications, mut pending: Option<std.sys.IoChild>, m: Monitor, path: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let marker: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let enabled = if marker is .Some(file) && file.kind == .File { file.modified.ns / 1000000 } else { 0 }
+    if enabled == 0 {
+        if pending.is_some() { notice_close(std.mem.replace(mut pending, .None)) }
+        if state.since != 0 { state = Notifications {} }
+        state.after = m.sequence
+        return
+    }
+    if enabled != state.since {
+        state = Notifications { after: state.after, since: enabled }
+    }
+    let tick = std.sys.Clock.now()
+    let previous = std.mem.replace(mut pending, .None)
+    if move previous is .Some(child) {
+        let status = child.try_wait() catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move child)
+                return
+            },
+        }
+        if status is .Some(exit) {
+            let _ = try std.sys.IoChild.wait(move child)
+            if exit != .Code(0) { std.sys.Stdio.eprintln("Desktop notification failed.") }
+        } else if tick >= state.deadline {
+            std.sys.IoChild.abort(move child)
+            std.sys.Stdio.eprintln("Desktop notification timed out.")
+        } else {
+            notice_close(std.mem.replace(mut pending, .Some(move child)))
+            return
+        }
+    }
+    let message = notice_batch(mut state, m, std.sys.Clock.wall().ns / 1000000)
+    if message.body.is_empty() { return }
+    let .Some(program) = notice_launcher() else {
+        std.sys.Stdio.eprintln("Desktop notifications require ${notice_program()} on PATH.")
+        return
+    }
+    let command = notice_command(move program, move message, std.os.macos())
+    let launched: Option<std.sys.IoChild> = try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })
+    if launched.is_none() { std.sys.Stdio.eprintln("Could not start the desktop notification helper.") }
+    state.deadline = tick + 10000000000
+    notice_close(std.mem.replace(mut pending, move launched))
+}

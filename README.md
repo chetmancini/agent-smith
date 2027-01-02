@@ -63,6 +63,7 @@ The launcher, checkout hooks and local OpenCode plugin prefer the built executab
 Run `agent-smith up` to open the live dashboard. The native CLI starts it in the background and prints a private loopback URL. Bookmark it or run `agent-smith up` again to reopen the same dashboard. Select a session to isolate its event tape. Amber [live incidents](agent-smith-app/README.md#live-incidents) flag repeated failures, session errors, permission denials and compactions. Expand **Recovery watch** for possible retries, elapsed time and unresolved incidents. Open [**Incidents**](agent-smith-app/README.md#incident-history) to review older runs and replay the triggering events. Choose **Replay** on a warning to jump to the triggering event. Historical totals refresh as new events arrive.
 
 - `agent-smith up --no-open` starts the dashboard without opening a browser.
+- `agent-smith up --notify` enables [desktop notifications](agent-smith-blood/README.md#desktop-notifications) on macOS and Linux, even with the browser closed. Alerts can show project names on your lock screen. Use `agent-smith up --no-notify` to turn them off.
 - `agent-smith down` stops it. Your bookmark works again after the next start.
 - On macOS, `agent-smith up --login` also enables startup at login. Use `agent-smith down --login` to stop it and disable login startup.
 - For a temporary, filtered dashboard, use `agent-smith open --live --tool codex` and press Ctrl+C to stop it.

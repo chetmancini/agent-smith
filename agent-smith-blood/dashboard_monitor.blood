@@ -1,6 +1,6 @@
 namespace smith
 
-// The monitor retains only the public fields and private routing and correlation keys.
+// The monitor retains public fields, private correlation keys and bounded alert details.
 // Never encode the routing key as part of the browser feed.
 @derive(std.Json)
 priv struct MonitorEvent {
@@ -23,6 +23,7 @@ priv struct MonitorEntry {
     call_key: str = "",
     target_key: str = "",
     failure_key: str = "",
+    detail: NoticeDetail = .None,
     hit: MonitorEvent,
 }
 
@@ -57,7 +58,7 @@ priv fn monitor_entry(event: Event, move project: str) -> Option<MonitorEntry> {
     if hit.agent == "opencode" && hit.kind == "context_compression" && (event_field(event, "trigger") ?? "") == "compacting" {
         hit.compactionStart = .Some(true)
     }
-    let entry = MonitorEntry { key: watch_key(event), hit: move hit }
+    let entry = MonitorEntry { key: watch_key(event), detail: notice_detail(event), hit: move hit }
     let failure = event.event_type == "command_failure" || event.event_type == "tool_failure"
     if failure || event.event_type == "tool_attempt" || event.event_type == "tool_success" {
         let call = event_field(event, if failure { "tool_use_id" } else { "retry_of" }) ?? ""
