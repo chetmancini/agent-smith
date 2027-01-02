@@ -9,6 +9,7 @@ export interface EventFilters {
   tool?: string;
   project?: string;
   since?: string;
+  sessionProject?: (tool: string, sessionId: string) => string | null;
 }
 
 export interface EventChunk {
@@ -151,7 +152,9 @@ export function readWatchTail(file: string, limit: number, filters: EventFilters
         oldest = (oldest + 1) % limit;
       }
     });
-    for (const event of events) inheritProject(event, projects);
+    if (!filters.project) {
+      for (const event of events) inheritProject(event, filters, projects);
+    }
     return {
       events: oldest ? events.slice(oldest).concat(events.slice(0, oldest)) : events,
       nextOffset,
@@ -189,17 +192,22 @@ export function filterEvents(
   // Match rollup: use the first known project per host/session when cwd is absent.
   // Discover it before filtering or taking the tail, even for out-of-order starts.
   for (const event of events) rememberProject(event, projects);
-  const filtered = events.filter((event) => matchesEvent(event, filters, projects));
-  for (const event of filtered) inheritProject(event, projects);
-  return filtered;
+  return events.filter((event) => {
+    if (!matchesEvent(event, filters, projects)) return false;
+    if (!filters.project) inheritProject(event, filters, projects);
+    return true;
+  });
 }
 
 function matchesEvent(event: WatchedEvent, filters: EventFilters, projects: Map<string, string>) {
   if (filters.since && event.ts < filters.since) return false;
   if (filters.tool && event.tool !== filters.tool) return false;
-  return !filters.project || (projectFromEvent(event) ?? projects.get(sessionKey(event))) === filters.project;
+  return !filters.project || inheritProject(event, filters, projects) === filters.project;
 }
 
-function inheritProject(event: WatchedEvent, projects: Map<string, string>) {
-  if (!projectFromEvent(event)) event[inheritedProject] = projects.get(sessionKey(event));
+function inheritProject(event: WatchedEvent, filters: EventFilters, projects: Map<string, string>) {
+  const explicit = projectFromEvent(event);
+  if (explicit) return explicit;
+  event[inheritedProject] = filters.sessionProject?.(event.tool, event.session_id) ?? projects.get(sessionKey(event));
+  return event[inheritedProject];
 }

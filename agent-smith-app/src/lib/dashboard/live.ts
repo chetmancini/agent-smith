@@ -1,4 +1,6 @@
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { resolvePaths } from "../paths";
 import { watchEvents } from "../watch-stream";
 import { collectLiveDashboard } from "./data";
 import { createMonitorBuffer, incidentBatch } from "./evidence";
@@ -83,16 +85,21 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
     },
   });
   const controller = new AbortController();
+  const db = new Database(resolvePaths().dbFile, { readonly: true });
   const stop = () => controller.abort();
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const signal of signals) process.once(signal, stop);
   try {
+    const project = db.query<{ project: string | null }, [string, string]>(
+      "SELECT project FROM sessions WHERE tool=? AND session_id=?",
+    );
     launch(server.url.origin + path);
     const day = 86400000;
     const since = scope.days ? new Date(Date.now() - (scope.days - 1) * day).toISOString().slice(0, 10) : undefined;
     for await (const event of watchEvents(undefined, {
       tool: scope.tool,
       project: scope.project,
+      sessionProject: (tool, id) => project.get(tool, id)?.project ?? null,
       since,
       tail: monitorCapacity,
       pollMs: 500,
@@ -101,6 +108,7 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
       monitor.record(event);
     }
   } finally {
+    db.close();
     for (const signal of signals) process.off(signal, stop);
     await server.stop(true);
   }

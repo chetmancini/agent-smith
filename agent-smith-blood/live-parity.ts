@@ -101,6 +101,68 @@ async function watch(command: string[], metrics: string) {
   }
 }
 
+async function rotatedDashboard(runtime: keyof typeof systems, filtered: boolean) {
+  const metrics = join(root, `${runtime}-rotated-${filtered}`);
+  mkdirSync(metrics);
+  const file = join(metrics, "events.jsonl");
+  const env = { HOME: root, PATH: metrics, METRICS_DIR: metrics };
+  const command = systems[runtime];
+  const event = (tool: string, event_type: string, cwd?: string) =>
+    `${JSON.stringify({
+      ts: new Date().toISOString(),
+      tool,
+      session_id: "private-shared",
+      event_type,
+      metadata: { cwd, command: "private command" },
+    })}\n`;
+  writeFileSync(file, event("codex", "session_start", "/private/site") + event("pi", "session_start", "/private/docs"));
+  const rollup = Bun.spawnSync([...command, "rollup"], { env, cwd: root });
+  assert.equal(rollup.exitCode, 0, rollup.stderr.toString());
+  renameSync(file, `${file}.old`);
+  writeFileSync(
+    file,
+    event("codex", "tool_attempt") + event("pi", "tool_failure") + event("codex", "tool_failure", "/private/elsewhere"),
+  );
+  const scope = filtered ? ["--project", "site"] : [];
+  const child = Bun.spawn([...command, "open", "--live", ...scope], {
+    env,
+    cwd: root,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const kill = setTimeout(() => child.kill("SIGKILL"), 12000);
+  try {
+    const { value } = await child.stdout.getReader().read();
+    const url = new TextDecoder().decode(value).match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+\//)?.[0];
+    assert(url, "missing loopback URL");
+    const read = async () => {
+      const res = await fetch(`${url}signals`, { signal: AbortSignal.timeout(3000) });
+      assert.equal(res.status, 200);
+      const body = await res.text();
+      assert(!body.includes("private"));
+      return JSON.parse(body).map((e: { agent: string; project: string; kind: string; id: number }) => [
+        e.agent,
+        e.project,
+        e.kind,
+        e.id,
+      ]);
+    };
+    const expected = [["codex", "site", "tool_attempt", 1]];
+    if (!filtered) expected.push(["pi", "docs", "tool_failure", 2], ["codex", "elsewhere", "tool_failure", 1]);
+    assert.deepEqual(await read(), expected, `${runtime} lost the project of a rotated session start`);
+    appendFileSync(file, event("pi", "session_stop") + event("codex", "session_stop"));
+    if (!filtered) expected.push(["pi", "docs", "session_stop", 2]);
+    expected.push(["codex", "site", "session_stop", 1]);
+    for (let i = 0; i < 30 && (await read()).length < expected.length; i++) await Bun.sleep(100);
+    assert.deepEqual(await read(), expected);
+  } finally {
+    child.kill("SIGTERM");
+    await child.exited;
+    clearTimeout(kill);
+  }
+  assert.equal(child.exitCode, 0);
+}
+
 // Switch engines during a session without reseeding the native state. The shell
 // writes the same hidden files a user will have on the first native invocation.
 function hooks() {
@@ -205,6 +267,11 @@ function demo(command: string[], path: string) {
 }
 
 try {
+  for (const filtered of [true, false]) {
+    await rotatedDashboard("typescript", filtered);
+    await rotatedDashboard("blood", filtered);
+  }
+  console.log("✓ dashboard inherits per-host projects across restart after rotation, with and without filters");
   const ts = await watch(systems.typescript, join(root, "ts-watch"));
   const blood = await watch(systems.blood, join(root, "blood-watch"));
   assert.deepEqual(blood, ts);

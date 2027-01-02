@@ -3,7 +3,7 @@ import type { AgentSmithEvent } from "./events";
 import { resolvePaths } from "./paths";
 import { type EventFilters, filterEvents, type LogCursor, readWatchTail, scanLog } from "./store";
 
-export interface WatchOptions extends Pick<EventFilters, "tool" | "project" | "since"> {
+export interface WatchOptions extends EventFilters {
   tail?: number;
   pollMs?: number;
   signal?: AbortSignal;

@@ -137,8 +137,14 @@ priv fn monitor_events(m: Monitor, after: u64) -> str {
     out
 }
 
-priv fn monitor_lookup(db: u64, stmt: u64, key: str) -> str needs { Sql } fails { Error } {
-    db_bind(db, stmt, 1, key)?
+priv fn monitor_lookup(db: u64, stmt: u64, entry: MonitorEntry) -> str needs { Sql } fails { Error } {
+    db_bind(db, stmt, 1, entry.key)?
+    if Sql.params(stmt) == 3 {
+        let tool = entry.hit.agent
+        let prefix = channel_key(tool, "")
+        db_bind(db, stmt, 2, tool)?
+        db_bind(db, stmt, 3, entry.key[prefix.len()..].clone())?
+    }
     let project = if db_next(db, stmt)? { db_column(stmt, 0) } else { "" }
     if Sql.reset(stmt) != 0 { fail db_error(db) }
     project
@@ -152,7 +158,15 @@ priv fn monitor_read(db: u64, mut m: Monitor, fd: std.os.Fd, size: u64, start: u
     errdefer { let _ = try db_exec(db, "ROLLBACK") }
     let save = db_prepare(db, "INSERT OR IGNORE INTO monitor_projects VALUES (?,?)")?
     defer Sql.finish(save)
-    let lookup = db_prepare(db, "SELECT project FROM monitor_projects WHERE key=?")?
+    // Startup seeds the monitor before the first rollup initializes a fresh database.
+    // An earlier rollup may already know the first project from a rotated log.
+    let query = if db_exists(db, "SELECT 1 FROM sqlite_master WHERE name='idx_sessions_tool_id'", [])? {
+        """
+        SELECT coalesce((SELECT project FROM sessions WHERE tool=?2 AND session_id=?3),
+                        (SELECT project FROM monitor_projects WHERE key=?1))
+        """
+    } else { "SELECT project FROM monitor_projects WHERE key=?" }
+    let lookup = db_prepare(db, query)?
     defer Sql.finish(lookup)
     let learn_in_tail = seed && opts.project.is_empty()
     let previous = ""
@@ -168,7 +182,7 @@ priv fn monitor_read(db: u64, mut m: Monitor, fd: std.os.Fd, size: u64, start: u
         if !opts.since.is_empty() && std.text.cmp(event.ts, opts.since) == .Less { return }
         let .Some(entry) = monitor_entry(event, event_project(event)) else { return }
         if !learn_in_tail && entry.hit.project.is_empty() {
-            entry.hit.project = monitor_lookup(db, lookup, entry.key)?
+            entry.hit.project = monitor_lookup(db, lookup, entry)?
         }
         if !opts.project.is_empty() && entry.hit.project != opts.project { return }
         if !seed { monitor_record(mut m, move entry) }
@@ -181,7 +195,7 @@ priv fn monitor_read(db: u64, mut m: Monitor, fd: std.os.Fd, size: u64, start: u
     for i in 0..tail.len() {
         let entry = tail[(oldest + i) % tail.len()].clone()
         if learn_in_tail && entry.hit.project.is_empty() {
-            entry.hit.project = monitor_lookup(db, lookup, entry.key)?
+            entry.hit.project = monitor_lookup(db, lookup, entry)?
         }
         monitor_record(mut m, move entry)
     }
