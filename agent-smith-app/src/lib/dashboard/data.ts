@@ -53,7 +53,7 @@ function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
   });
 }
 
-function readSnapshot(db: Database, scope: Scope, details: boolean, projection: Projection) {
+export function readSnapshot(db: Database, scope: Scope, details: boolean, projection: Projection) {
   const params = [scope.tool, scope.project].filter((value): value is string => !!value);
   const rows = db
     .query(`
