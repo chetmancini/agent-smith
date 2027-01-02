@@ -91,6 +91,15 @@ priv fn monitor_label(mut m: Monitor, scope: str, mut key: str) -> u64 {
     id
 }
 
+priv fn monitor_identify(mut m: Monitor, mut entry: MonitorEntry, id: u64) {
+    entry.hit.id = id
+    entry.hit.seq = m.sequence
+    let scope = "$id:${entry.hit.project.len()}:${entry.hit.project}"
+    entry.hit.call = monitor_label(mut m, "$scope:c:", mut entry.call_key)
+    entry.hit.target = monitor_label(mut m, "$scope:t:", mut entry.target_key)
+    entry.hit.signature = monitor_label(mut m, "$scope:f:", mut entry.failure_key)
+}
+
 priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
     let index = m.sequence % monitor_capacity()
     m.sequence += 1
@@ -98,13 +107,8 @@ priv fn monitor_record(mut m: Monitor, move entry: MonitorEntry) {
         m.next_id += 1
         m.next_id
     }
-    entry.hit.id = id
-    entry.hit.seq = m.sequence
     m.ids.insert(entry.key.clone(), MonitorRef { id, last: m.sequence })
-    let scope = "$id:${entry.hit.project.len()}:${entry.hit.project}"
-    entry.hit.call = monitor_label(mut m, "$scope:c:", mut entry.call_key)
-    entry.hit.target = monitor_label(mut m, "$scope:t:", mut entry.target_key)
-    entry.hit.signature = monitor_label(mut m, "$scope:f:", mut entry.failure_key)
+    monitor_identify(mut m, mut entry, id)
     if m.ring.len() < monitor_capacity() { m.ring.push(move entry); return }
     // Evict a channel only as its last event leaves the ring. Never recycle
     // channel numbers, even if the same session later returns.

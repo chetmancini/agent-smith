@@ -14,7 +14,7 @@ priv fn live_cache_open(db: u64, opts: ReportOptions) needs { Sql } fails { Erro
         CREATE TEMP TABLE history(seq INTEGER PRIMARY KEY,sid,project,at);
         CREATE UNIQUE INDEX history_sid ON history(sid,coalesce(project,''),project IS NULL);
         CREATE TEMP TABLE days(seq INTEGER PRIMARY KEY,sid,tool,project,firstAt,at,events,calls,
-          issues,subagents,clarifications,compressions,signals,tools,recorded,lastCall);
+          issues,subagents,clarifications,compressions,signals,tools,recorded,lastCall,revision);
         CREATE INDEX days_sid ON days(sid);
         CREATE TEMP TABLE problems(seq INTEGER PRIMARY KEY,sid,tool,project,at,issue,operation,detail);
         CREATE INDEX problems_sid ON problems(sid);
@@ -78,7 +78,7 @@ priv fn live_cache_update(db: u64, opts: ReportOptions) needs { Sql } fails { Er
     // id as the stable tie-breaker when merging batches into the next snapshot.
     db_exec(db, """
         INSERT INTO days SELECT r.eid,a.sid,a.tool,a.project,a.firstAt,a.at,a.events,a.calls,
-          a.issues,a.subagents,a.clarifications,a.compressions,a.signals,a.tools,a.recorded,a.lastCall
+          a.issues,a.subagents,a.clarifications,a.compressions,a.signals,a.tools,a.recorded,a.lastCall,$high
           FROM decorated a JOIN raw r ON r.seq=a.seq;
         INSERT INTO problems SELECT eid,sid,tool,project,at,issue,operation,detail
           FROM raw WHERE issue IS NOT NULL;
@@ -131,6 +131,10 @@ priv fn live_projection_close(db: u64) needs { Sql } fails { Error } {
 // Resolve the public id against the last committed snapshot. The upper bound
 // excludes events ingested by another process before the next live refresh.
 priv fn live_replay(db: u64, key: str) -> Option<str> needs { Sql } fails { Error } {
+    live_session(db, key, false)?
+}
+
+priv fn live_session(db: u64, key: str, evidence: bool) -> Option<str> needs { Sql } fails { Error } {
     let id = std.num.parse_u64(key) ?? 0
     if id == 0 || "$id" != key { return .None }
     db_exec(db, "BEGIN")?
@@ -154,6 +158,7 @@ priv fn live_replay(db: u64, key: str) -> Option<str> needs { Sql } fails { Erro
         """)?
     dashboard_deduplicate(db)?
     db_exec(db, "DELETE FROM raw WHERE at<(SELECT first FROM period)")?
+    if evidence { return .Some(incident_evidence(db, id)?) }
     let stmt = dashboard_tapes(db)?
     defer Sql.finish(stmt)
     if !db_next(db, stmt)? { return .None }

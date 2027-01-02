@@ -60,7 +60,7 @@ The launcher, checkout hooks and local OpenCode plugin prefer the built executab
 
 ## Activity dashboard
 
-Run `agent-smith up` to open the live dashboard. The native CLI starts it in the background and prints a private loopback URL. Bookmark it or run `agent-smith up` again to reopen the same dashboard. Select a session to isolate its event tape. Amber [live incidents](agent-smith-app/README.md#live-incidents) flag repeated failures, session errors, permission denials and compactions. Expand **Recovery watch** for possible retries, elapsed time and unresolved incidents. Choose **Replay** on a warning to jump to the triggering event. Historical totals refresh as new events arrive.
+Run `agent-smith up` to open the live dashboard. The native CLI starts it in the background and prints a private loopback URL. Bookmark it or run `agent-smith up` again to reopen the same dashboard. Select a session to isolate its event tape. Amber [live incidents](agent-smith-app/README.md#live-incidents) flag repeated failures, session errors, permission denials and compactions. Expand **Recovery watch** for possible retries, elapsed time and unresolved incidents. Open [**Incidents**](agent-smith-app/README.md#incident-history) to review older runs and replay the triggering events. Choose **Replay** on a warning to jump to the triggering event. Historical totals refresh as new events arrive.
 
 - `agent-smith up --no-open` starts the dashboard without opening a browser.
 - `agent-smith down` stops it. Your bookmark works again after the next start.

@@ -1,3 +1,5 @@
+import type { createHistory } from "./history";
+import type { Outcome } from "./incidents";
 import type { createReplay } from "./replay";
 import type { Scope, Snapshot, Summary, summarize } from "./model";
 
@@ -7,6 +9,7 @@ export function mountDashboard(
   calculate: typeof summarize,
   replay: ReturnType<typeof createReplay>,
   monitor?: HTMLElement,
+  history?: ReturnType<typeof createHistory>,
 ) {
   const get = (id: string) => document.getElementById(id) as HTMLElement;
   const esc = (value: unknown) =>
@@ -51,6 +54,7 @@ export function mountDashboard(
   const empty = (name: string, title: string, note: string) =>
     `<div class="empty">${icon(name, 27)}<h3>${title}</h3><p>${note}</p></div>`;
   const tabs = ["Overview", "Issues", "Fixes", "Sessions", "Coverage"];
+  if (history) tabs.push("Incidents");
   let agents: string[] = [];
   let projects: string[] = [];
   let pending: Snapshot | undefined = data;
@@ -366,6 +370,68 @@ export function mountDashboard(
       ${m.coverage.find((row) => row.key === "usage")?.hosts.some((h) => h.note) ? "<p>Usage requires a compatible transcript and shell rollup.</p>" : ""}
     </section>`;
   }
+  let archive: { report: Summary; request: AbortController; rows?: Outcome[]; error?: string } | undefined;
+  function incidentHistory(m: Summary) {
+    if (!archive || archive.report !== m) {
+      archive?.request.abort();
+      const request = new AbortController();
+      archive = { report: m, request };
+      void history?.load(m, data.generatedAt, repo, request.signal).then(
+        (rows) => {
+          if (archive?.request !== request) return;
+          archive.rows = rows;
+          render();
+        },
+        (error) => {
+          if (archive?.request !== request) return;
+          archive.error = error instanceof Error ? error.message : "Incident history is unavailable.";
+          render();
+        },
+      );
+    }
+    if (archive.error)
+      return `<section class="card"><p role="alert">${esc(archive.error)} <button class="link" data-retry-history>Retry</button></p></section>`;
+    if (!archive.rows) return `<section class="card" role="status"><p>Reading recorded incidents…</p></section>`;
+
+    const status = (item: Outcome) =>
+      item.advisory ? "Advisory" : item.resolvedAt === undefined ? "Unresolved" : "Recovered";
+    const counts = { Unresolved: 0, Recovered: 0, Advisory: 0 };
+    for (const item of archive.rows) counts[status(item)]++;
+    const matching = archive.rows.filter((item) => !state || status(item) === state);
+    const { rows, pager } = paginate(matching);
+    const elapsed = (ms: number) => {
+      const seconds = Math.floor(ms / 1000);
+      if (!seconds) return "&lt;1s";
+      if (seconds < 60) return `${seconds}s`;
+      if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+      return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`;
+    };
+    return `<section class="card incident-history">
+      <div class="row"><h2>Incident log · ${num(matching.length)}</h2>${select("Outcome", "All outcomes", Object.keys(counts), state)}</div>
+      <div class="history-totals">${Object.entries(counts)
+        .map(([label, n]) => `<span>${label} <b>${num(n)}</b></span>`)
+        .join("")}</div>
+      <p>Select a session to replay the trigger. Unresolved means no recovery was recorded.</p>
+      ${
+        rows.length
+          ? rows
+              .map((item) => {
+                const { trigger, reason, retries, startedAt, resolvedAt } = item;
+                const stamp = new Date(trigger.at).toISOString();
+                const result = status(item);
+                const tone = item.advisory ? colors[2] : result === "Recovered" ? colors[0] : colors[3];
+                return `<article class="history-entry" style="--tone:${tone}">
+          <time datetime="${stamp}" title="${stamp}">${date(stamp, true)} <b>${stamp.slice(11, 19)}</b></time>
+          <div><strong>${esc(reason)}</strong><small>${agent(trigger.agent)} / ${project(trigger.project || null)}${retries ? ` · ${num(retries)} possible ${retries === 1 ? "retry" : "retries"}` : ""}</small></div>
+          <span>${result}${resolvedAt === undefined ? "" : ` in ${elapsed(resolvedAt - startedAt)}`}</span>
+          <button class="replay-link" data-replay="${trigger.id}" data-step="${trigger.seq}" aria-label="Replay session ${trigger.id} at ${esc(reason)}">▶ #${trigger.id}</button>
+        </article>`;
+              })
+              .join("")
+          : empty("Issues", "No matching incidents", "Try a broader time range or a different outcome.")
+      }
+      ${pager}</section>`;
+  }
   const replayLink = (id: number, issue?: number) =>
     `<button class="replay-link" data-replay="${id}" ${issue !== undefined ? `data-issue="${issue}"` : ""} aria-label="Replay session ${id}${issue !== undefined ? " at this issue" : ""}">▶ #${id}</button>`;
   function details(m: Summary) {
@@ -509,13 +575,25 @@ export function mountDashboard(
       previous = { data, scope };
     }
     const m = report;
+    if (tab !== "Incidents" || !m.end) {
+      history?.clear();
+      archive?.request.abort();
+      archive = undefined;
+    }
     get("nav").innerHTML = tabs
       .map(
         (name, i) =>
           `<button aria-keyshortcuts="${i + 1}" data-tab="${name}" ${tab === name ? 'aria-current="page"' : ""}><kbd>${i + 1}</kbd>${name}</button>`,
       )
       .join("");
-    const heading = tab === "Overview" ? "Activity overview" : tab === "Fixes" ? "Fix history" : tab;
+    const heading =
+      tab === "Incidents"
+        ? "Incident history"
+        : tab === "Overview"
+          ? "Activity overview"
+          : tab === "Fixes"
+            ? "Fix history"
+            : tab;
     const period = m.end
       ? `${date(m.from, true)}${m.from === m.end ? "" : ` – ${date(m.end, true)}`} · UTC`
       : "No matching records";
@@ -547,7 +625,9 @@ export function mountDashboard(
       (m.end
         ? tab === "Overview"
           ? overview()
-          : stats(m) + details(m)
+          : tab === "Incidents"
+            ? incidentHistory(m)
+            : stats(m) + details(m)
         : `<section class="card">${empty("activity", "No matching activity", agents.length ? "Try a different project or agent." : "Check the report filters or run <code>agent-smith doctor</code> to verify collection.")}</section>`);
     if (monitor) monitor.hidden = tab !== "Overview";
     bindSliders();
@@ -605,7 +685,7 @@ export function mountDashboard(
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape" && get("clear")) return clearScope();
     if (event.target instanceof HTMLSelectElement) return;
-    if (/^[1-5]$/.test(event.key)) {
+    if (/^[1-9]$/.test(event.key) && Number(event.key) <= tabs.length) {
       event.preventDefault();
       get("nav").querySelectorAll("button")[Number(event.key) - 1].click();
     }
@@ -635,6 +715,11 @@ export function mountDashboard(
     }
     if (button.id === "clear") return clearScope();
     const attrs = button.dataset;
+    if (attrs.retryHistory !== undefined) {
+      archive = undefined;
+      render();
+      return;
+    }
     if (attrs.replay) {
       const id = Number(attrs.replay);
       const row = report.sessions.find((s) => s.name === id);
@@ -646,6 +731,7 @@ export function mountDashboard(
             : { kind: "offline", steps: data.replay?.[id] ?? [] },
           project: repo,
           from: report.from,
+          step: attrs.step === undefined ? undefined : Number(attrs.step),
           issueFromEnd: attrs.issue === undefined ? undefined : Number(attrs.issue),
         });
       return;

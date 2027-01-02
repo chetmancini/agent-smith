@@ -151,6 +151,15 @@ test "live aggregates replace only changed host sessions and commit together wit
         assert !first.snapshot.contains("private-session")
         assert !first.snapshot.contains("\"replay\"")
         assert live_replay(db, "01")?.is_none()
+        assert live_incidents(db, "1,99")?.is_none()
+        let revision = history_tag(db, "boot", "1,2")? ?? ""
+        assert !revision.is_empty()
+        assert history_tag(db, "boot", "1,2")? == .Some(revision.clone())
+        assert history_tag(db, "boot", "01")?.is_none()
+        let history = live_incidents(db, "1,2")? ?? ""
+        assert !history.contains("private-session") && !history.contains("sensitive")
+        assert history.contains("tool_failure") && !history.contains("command_failure")
+        assert history.contains("tool_attempt") && history.contains("session_start")
         let original = live_replay(db, "1")? ?? ""
         assert original.contains("tool_failure")
         assert !original.contains("command_failure")
@@ -172,6 +181,7 @@ test "live aggregates replace only changed host sessions and commit together wit
         db_exec(db, "DROP TRIGGER abort_update")?
         let second = dashboard_refresh(db, opts, Monitor {})?
         assert second.snapshot.contains("\"calls\":2")
+        assert history_tag(db, "boot", "1,2")? != .Some(revision.clone())
         let updated = live_replay(db, "1")? ?? ""
         assert updated.contains("command_failure")
         assert !updated.contains("tool_failure")

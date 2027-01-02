@@ -119,6 +119,16 @@ Expand **Recovery watch** to see unresolved and recovered incidents, possible re
 
 A matching tool success, test recovery or permission grant closes the corresponding incident. Every affected target in a mixed burst needs a success. OpenCode reports a successful Bash retry when the same command and working directory produce an explicit zero exit after a recorded failure. The live feed uses opaque numbers to compare commands, paths, errors and call IDs. Some hosts omit targets or successful calls. **Unresolved** means the monitor has no matching recovery evidence. A retry, quiet period or stop alone cannot establish success.
 
+### Incident history
+
+Open **Incidents** in the live dashboard or press **6**. Filter by agent, project, period or outcome. Select ▶ beside a session to jump to the event that triggered the incident, even when several events share a timestamp.
+
+The dashboard reconstructs incidents on demand from the local rollup. History survives dashboard restarts and includes older runs beyond the live buffer. It covers the events retained in the selected report window. Removing those records also removes their history. Saved HTML reports retain session replay and the issue log. The Incidents tab requires the live dashboard.
+
+- **Recovered** shows the elapsed time from the first recorded failure to matching recovery evidence in the same run.
+- **Unresolved** means there was no matching recovery in scope. The agent may have finished, stopped or continued in another run.
+- **Advisory** groups repeated context compactions. These have no recovery signal.
+
 ### Session replay
 
 Select an agent in the monitor and choose **Replay**. For older sessions, open **Sessions** and choose a numbered ▶ button. Choose the session number beside an issue in **Issues** to start at that exact event. Drag the timeline or use the arrow keys to step through the frozen recording. **Play** advances by event, skipping idle time. The speed selector sets events per second. **Next issue** cycles through failures and denials. Press **Esc** to return to the dashboard.

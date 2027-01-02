@@ -41,6 +41,20 @@ priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]
         }
         return http.Response.ok(std.json.encode(rows)).with_content_type("application/json")
     }
+    if path == "${server.path}incidents" {
+        if (http.header_str_opt(req, rx, "x-smith-snapshot") ?? "") != server.report.generated {
+            return http.Response.status(409)
+        }
+        let keys = http.header_str_opt(req, rx, "x-smith-sessions") ?? ""
+        let version = history_tag(server.db, server.boot, keys) catch { Error { .. } => return http.Response.status(503) }
+        let .Some(tag) = move version else { return http.Response.status(404) }
+        if http.header_str_opt(req, rx, "if-none-match") == .Some(tag.clone()) {
+            return http.Response.status(304).with_header("ETag", tag)
+        }
+        let result = live_incidents(server.db, keys) catch { Error { .. } => return http.Response.status(503) }
+        let .Some(rows) = move result else { return http.Response.status(404) }
+        return http.Response.ok(move rows).with_content_type("application/json").with_header("ETag", tag)
+    }
     if path == "${server.path}replay" {
         let key = if http.header_str_opt(req, rx, "x-smith-channel") is .Some(channel) {
             if (http.header_str_opt(req, rx, "x-smith-instance") ?? "") != server.boot { return http.Response.status(409) }

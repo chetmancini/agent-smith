@@ -1,0 +1,117 @@
+import { expect, test } from "bun:test";
+import type { MonitorEvent } from "../src/lib/dashboard/feed";
+import { createHistory } from "../src/lib/dashboard/history";
+import { analyzeIncidents } from "../src/lib/dashboard/incidents";
+import { replayFrames } from "../src/lib/dashboard/replay";
+import type { Summary } from "../src/lib/dashboard/model";
+
+const history = createHistory(analyzeIncidents);
+const start = Date.parse("2026-12-25T00:00:00Z");
+const hit = (seq: number, kind: string, seconds = seq): MonitorEvent => ({
+  id: 1,
+  agent: "opencode",
+  project: "site",
+  at: start + seconds * 1000,
+  operation: "bash",
+  seq,
+  kind,
+});
+
+test("history restores old runs, late recoveries and repeated failures without crossing stops", () => {
+  const events = [
+    { ...hit(1, "tool_failure"), target: 1, signature: 1, call: 1 },
+    { ...hit(2, "tool_attempt"), call: 1 },
+    { ...hit(3, "tool_failure"), target: 1, signature: 1, call: 3 },
+    { ...hit(4, "tool_success"), target: 9 },
+    { ...hit(5, "tool_success", 4000), call: 3 },
+    hit(6, "session_stop", 4001),
+    hit(7, "test_failure_loop", 4010),
+    { ...hit(8, "session_end", 4020), project: "elsewhere" },
+    hit(9, "test_recovered", 4030),
+    hit(10, "session_error", 4040),
+  ];
+  const rows = history.collect(events, "2026-12-25", "site");
+  expect(rows.map((row) => [row.trigger.seq, row.reason, row.retries, row.resolvedAt])).toEqual([
+    [3, "2 identical bash failures", 1, start + 4000000],
+    [7, "Test failure loop", 0, undefined],
+    [10, "Session error", 0, undefined],
+  ]);
+  expect(history.collect(events, "2026-12-26", "")).toEqual([]);
+  expect(history.collect(events, "", "elsewhere")).toEqual([]);
+});
+
+test("compaction history groups completions into separate advisories", () => {
+  const compact = (seq: number, seconds = seq) => hit(seq, "context_compression", seconds);
+  const events = [
+    { ...compact(1), compactionStart: true },
+    compact(2),
+    compact(3),
+    compact(4),
+    compact(5, 200),
+    compact(6, 201),
+  ];
+  expect(
+    history.collect(events, "", "").map((row) => [row.reason, row.startedAt, row.trigger.seq, row.advisory]),
+  ).toEqual([
+    ["3 context compactions", start + 2000, 4, true],
+    ["2 context compactions", start + 200000, 6, true],
+  ]);
+});
+
+test("session replay honors exact historical positions before filtering identical timestamps", () => {
+  const tied = ["2026-12-25T06:00:00Z", "site", "session_error", ""] as const;
+  const view = { step: 2, project: "site" };
+  const tape = replayFrames(
+    [[tied[0], "other", "tool_attempt", ""], [...tied], [...tied]],
+    new Set(["session_error"]),
+    view,
+  );
+  expect(tape.start).toBe(0);
+  expect(tape.frames).toHaveLength(2);
+  expect(replayFrames([[...tied]], new Set(), view).start).toBe(-1);
+});
+
+test("history requests only candidate sessions, batches evidence and rejects stale snapshots", async () => {
+  const report = {
+    from: "2026-12-25",
+    sessions: Array.from({ length: 20 }, (_, i) => ({ name: i + 1, issues: i < 17 ? 1 : 0 })),
+    activity: [
+      ...Array.from({ length: 16 }, (_, i) => ({ id: i + 1, recorded: { session_error: 1 } })),
+      { id: 18, compressions: 1, recorded: {} },
+      { id: 18, compressions: 1, recorded: {} },
+    ],
+  } as unknown as Summary;
+  const pages: string[] = [];
+  const signal = new AbortController().signal;
+  const rows = await history.load(report, "v1", "", signal, async (url, init) => {
+    const headers = new Headers(init.headers);
+    expect(url).toBe("incidents");
+    expect(headers.get("X-Smith-Snapshot")).toBe("v1");
+    const batch = headers.get("X-Smith-Sessions") ?? "";
+    pages.push(batch);
+    return Response.json(batch.split(",").map((key) => [{ ...hit(1, "session_error", Number(key)), id: Number(key) }]));
+  });
+  expect(pages).toEqual(["1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16", "18"]);
+  expect(rows[0].trigger.id).toBe(18);
+  expect(rows).toHaveLength(17);
+  await expect(history.load(report, "v1", "", signal, async () => new Response(null, { status: 409 }))).rejects.toThrow(
+    "report changed",
+  );
+});
+
+test("revalidate the current outcome cache and discard it when leaving history", async () => {
+  const reader = createHistory(analyzeIncidents);
+  const report = { from: "", sessions: [{ name: 1, issues: 2 }], activity: [] } as unknown as Summary;
+  const signal = new AbortController().signal;
+  const load = (version: string, project = "", expected: string | null = null) =>
+    reader.load(report, version, project, signal, async (_, init) => {
+      expect(new Headers(init.headers).get("If-None-Match")).toBe(expected);
+      if (expected) return new Response(null, { status: 304 });
+      return Response.json([[hit(1, "session_error")]], { headers: { ETag: '"v1"' } });
+    });
+  const rows = await load("one");
+  expect(await load("two", "", '"v1"')).toEqual(rows);
+  expect(await load("three", "other")).toEqual([]);
+  reader.clear();
+  expect(await load("four", "other")).toEqual([]);
+});
