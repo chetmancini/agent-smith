@@ -11,6 +11,8 @@ priv struct MonitorEvent {
     signature: u64 = 0,
     @std.Json(omit_empty)
     compactionStart: Option<bool> = .None,
+    @std.Json(omit_empty)
+    runStart: Option<bool> = .None,
     at: i64,
     agent: str,
     project: str,

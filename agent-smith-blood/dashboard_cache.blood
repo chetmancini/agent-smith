@@ -143,11 +143,13 @@ priv fn live_session(db: u64, key: str, evidence: bool) -> Option<str> needs { S
         SELECT i.sid FROM ids i WHERE i.id=? AND EXISTS(
           SELECT 1 FROM days d WHERE d.sid=i.sid AND d.firstAt>=(SELECT first FROM period))
         """, [key.clone()])? else { return .None }
+    // A hidden lifecycle event still separates runs in incident history.
+    let boundaries = if evidence { "OR e.event_type IN ('session_start','session_stop','session_end')" } else { "" }
     dashboard_raw(db,
         "sessions s CROSS JOIN event_fields e ON e.tool=s.tool AND e.session_id=s.session_id",
         """
         WHERE s.id=$sid AND e.id<=(SELECT last FROM watermark)
-          AND e.event_type NOT IN ('demo_note','analysis_run') AND (c.project='' OR e.project=c.project)
+          AND e.event_type NOT IN ('demo_note','analysis_run') AND (c.project='' OR e.project=c.project $boundaries)
         ORDER BY e.ts,e.id
         """)?
     // A later rollup may have filled a previously unknown project.

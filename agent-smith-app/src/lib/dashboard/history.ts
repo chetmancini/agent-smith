@@ -15,6 +15,7 @@ export function createHistory(analyze: typeof analyzeIncidents, { windowMs, batc
       run = [];
     }
     for (const event of events) {
+      if (event.runStart) finish();
       if (event.kind === "session_start" || event.kind === "session_stop" || event.kind === "session_end") {
         finish();
       } else if (event.at >= start && (!project || project === event.project)) {

@@ -95,7 +95,16 @@ export function incidentBatch(report: LiveReport, instance: string, sessions: st
   for (const key of keys) {
     const id = Number(key);
     if (!/^[1-9]\d*$/.test(key) || !report.replay[id]) return;
-    hash.update(JSON.stringify([key, report.eventIds.get(id), report.replay[id].map((step) => step[1])]));
+    const ids = report.eventIds.get(id);
+    if (!ids) return;
+    hash.update(
+      JSON.stringify([
+        key,
+        ids,
+        ids.filter((eid) => report.runStarts.has(eid)),
+        report.replay[id].map((step) => step[1]),
+      ]),
+    );
   }
   return { tag: `"${hash.digest("hex")}"`, read: () => incidentEvidence(report, keys) };
 }
@@ -121,6 +130,7 @@ function incidentEvidence(report: LiveReport, keys: string[]) {
             evidence(
               {
                 seq: index + 1,
+                runStart: (events.length > 0 && report.runStarts.has(ids[index])) || undefined,
                 id,
                 agent,
                 project: project ?? "",

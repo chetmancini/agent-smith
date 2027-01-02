@@ -40,6 +40,22 @@ test("history restores old runs, late recoveries and repeated failures without c
   expect(history.collect(events, "", "elsewhere")).toEqual([]);
 });
 
+test("a filtered boundary starts a new run without dropping its first visible incident", () => {
+  const rows = history.collect(
+    [
+      hit(1, "test_failure_loop", 1),
+      { ...hit(3, "test_failure_loop", 1), runStart: true },
+      hit(4, "test_recovered", 1),
+    ],
+    "",
+    "site",
+  );
+  expect(rows.map((row) => [row.trigger.seq, row.resolvedAt])).toEqual([
+    [1, undefined],
+    [3, start + 1000],
+  ]);
+});
+
 test("compaction history groups completions into separate advisories", () => {
   const compact = (seq: number, seconds = seq) => hit(seq, "context_compression", seconds);
   const events = [

@@ -7,6 +7,7 @@ export interface MonitorEvent {
   target?: number; // Same command or file within this channel and project.
   signature?: number; // Matching failure evidence. Private values never leave the server.
   compactionStart?: boolean; // Older OpenCode plugins recorded both lifecycle phases.
+  runStart?: boolean; // A filtered lifecycle event separated this hit from the preceding run.
   id: number;
   agent: string;
   project: string;

@@ -361,6 +361,104 @@ async function checkLive(program: Program) {
   assert.equal(child.exitCode, 0, `${program} failed to shut down cleanly`);
 }
 
+async function checkFilteredRuns(program: Program) {
+  const folder = join(root, `runs-${program}`);
+  mkdirSync(folder);
+  const file = join(folder, "events.jsonl");
+  // Keep all rows in one UTC day, even when the test runs at midnight.
+  const start = Math.floor(Date.now() / 60000) * 60000 - 60000;
+  const event = (kind: string, offset: number, project = "site", tool = "codex", session = "private-session") =>
+    JSON.stringify({
+      ts: new Date(start + offset).toISOString(),
+      tool,
+      session_id: session,
+      event_type: kind,
+      metadata: { cwd: `/private/${project}`, tool_name: project === "site" ? "Edit" : "privateOperation" },
+    });
+  writeFileSync(
+    file,
+    [
+      event("test_failure_loop", 0),
+      event("session_stop", 0, "hidden"),
+      event("session_start", 0, "hidden"),
+      event("file_edited", 0),
+      event("test_recovered", 0),
+      event("test_failure_loop", 1000),
+      event("session_end", 1500, "hidden", "pi"),
+      event("session_end", 1500, "hidden", "codex", "private-other"),
+      event("test_recovered", 3000),
+      "",
+    ].join("\n"),
+  );
+  const child = Bun.spawn([...programs[program], "open", "--live", "--project", "site", "--days", "2"], {
+    env: { HOME: root, PATH: folder, METRICS_DIR: folder },
+    cwd: root,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const kill = setTimeout(() => child.kill("SIGKILL"), 20000);
+  try {
+    const { value } = await child.stdout.getReader().read();
+    const url = new TextDecoder().decode(value).match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+\//)?.[0];
+    assert(url);
+    const request = (path: string, headers: Record<string, string> = {}) =>
+      fetch(url + path, { headers, signal: AbortSignal.timeout(3000) });
+    const snapshot = await (await request("snapshot")).json();
+    assert.equal(snapshot.activity.length, 1);
+    assert.equal(snapshot.activity[0].events, 5);
+    const id = String(snapshot.activity[0].id);
+    const inspect = async (generated: string, tag?: string) => {
+      const headers = {
+        "X-Smith-Snapshot": generated,
+        "X-Smith-Sessions": id,
+        ...(tag ? { "If-None-Match": tag } : {}),
+      };
+      const response = await request("incidents", headers);
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert(!text.includes("hidden") && !text.includes("private") && !text.includes(String(start + 2000)));
+      const [hits] = JSON.parse(text);
+      const rows = createHistory(analyzeIncidents).collect(hits, "", "site");
+      assert.deepEqual(
+        rows.map((row) => [row.trigger.seq, row.resolvedAt]),
+        [
+          [1, undefined],
+          [4, tag ? undefined : start + 3000],
+        ],
+        program,
+      );
+      const tape = await (await request("replay", { "X-Smith-Snapshot": generated, "X-Smith-Session": id })).json();
+      assert.deepEqual(
+        tape.map((step: string[]) => step[2]),
+        ["test_failure_loop", "file_edited", "test_recovered", "test_failure_loop", "test_recovered"],
+      );
+      assert.deepEqual(
+        hits.map((hit: { seq: number }) => hit.seq),
+        [1, 3, 4, 5],
+      );
+      return response.headers.get("ETag");
+    };
+    const tag = await inspect(snapshot.generatedAt);
+    assert(tag);
+    // Wake both monitors without changing the visible tape for this session.
+    appendFileSync(file, `${event("session_end", 2000, "hidden")}\n${event("tool_attempt", 4000, "site", "pi")}\n`);
+    for (let i = 0; i < 90; i++) {
+      await request("signals");
+      const fresh = await (await request("snapshot")).json();
+      if (fresh.activity.length === 2) {
+        assert.notEqual(await inspect(fresh.generatedAt, tag), tag);
+        return;
+      }
+      await Bun.sleep(100);
+    }
+    assert.fail("filtered history failed to refresh");
+  } finally {
+    child.kill("SIGTERM");
+    await child.exited;
+    clearTimeout(kill);
+  }
+}
+
 async function checkService() {
   const folder = join(root, "service & test");
   mkdirSync(folder);
@@ -652,6 +750,7 @@ try {
   checkOpen();
   await checkService();
   await checkNotifications();
+  await Promise.all([checkFilteredRuns("blood"), checkFilteredRuns("reference")]);
   await Promise.all([checkLive("blood"), checkLive("reference")]);
   console.log("✓ live dashboard filters, private fields, incremental updates and shutdown");
   for (const args of [

@@ -5,23 +5,32 @@ namespace smith
 // scoped to this session and discarding them before reading the next one.
 priv fn incident_evidence(db: u64, id: u64) -> str needs { Sql } fails { Error } {
     let stmt = db_bound(db, """
-        WITH tape AS (
-          SELECT row_number() OVER (ORDER BY seq) AS step, eid, at, tool, project, kind FROM raw
+        WITH scoped AS (
+          SELECT r.seq,r.eid,r.at,r.tool,r.project,r.kind,c.project='' OR r.project IS c.project AS visible
+          FROM raw r CROSS JOIN scope c
           WHERE issue IS NOT NULL OR kind NOT IN ('tool_failure','command_failure')
+        ), tape AS (
+          SELECT *,sum(visible) OVER (ORDER BY seq) AS step FROM scoped
         )
-        SELECT t.step,t.at,t.tool,t.project,t.kind,e.metadata FROM tape t
+        SELECT t.step,t.at,t.tool,t.project,t.kind,CASE WHEN t.visible THEN e.metadata END,t.visible FROM tape t
           CROSS JOIN events e ON e.id=t.eid
           WHERE t.kind IN (SELECT value FROM json_each(?))
-          ORDER BY t.step
+          ORDER BY t.seq
         """, [incident_kinds()])?
     defer Sql.finish(stmt)
     let out = "["
     let labels = Monitor {}
+    let boundary = false
     while db_next(db, stmt)? {
+        if Sql.integer(stmt, 6) == 0 {
+            boundary = out.len() > 1
+            continue
+        }
         let metadata = std.json.Value.parse(db_column(stmt, 5)) catch { std.json.Bad { .. } => std.json.Value.Null }
         let event = Event { ts: db_column(stmt, 1), tool: db_column(stmt, 2), session_id: "",
             event_type: db_column(stmt, 4), metadata: move metadata }
         let .Some(entry) = monitor_entry(event, db_column(stmt, 3)) else { continue }
+        if boundary { entry.hit.runStart = .Some(true); boundary = false }
         labels.sequence = std.num.parse_u64(db_column(stmt, 0)) ?? 0
         monitor_identify(mut labels, mut entry, id)
         if out.len() > 1 { out.push(",") }

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { capabilitiesFor, isMetric, issueCategories } from "./coverage";
+import { incidentKinds } from "./incidents";
 import { projectFromPath } from "../events";
 import { type AgentSmithPaths, resolvePaths } from "../paths";
 import { signalByEvent } from "../signals";
@@ -55,6 +56,8 @@ function attempts(db: Database, scope: Scope, details: boolean): Fix[] {
 
 export function readSnapshot(db: Database, scope: Scope, details: boolean, projection: Projection) {
   const params = [scope.tool, scope.project].filter((value): value is string => !!value);
+  const boundaries =
+    projection.format === "live" ? "OR e.event_type IN ('session_start','session_stop','session_end')" : "";
   const rows = db
     .query(`
     SELECT e.id AS eid, s.id, ${projection.format === "live" ? "s.session_id" : "''"} AS session_id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
@@ -63,7 +66,7 @@ export function readSnapshot(db: Database, scope: Scope, details: boolean, proje
         json_extract(metadata,'$.stderr_snippet'),snippet) FROM events WHERE id=e.id AND json_valid(metadata)) END AS detail
     FROM event_fields e JOIN sessions s ON s.tool=e.tool AND s.session_id=e.session_id
     WHERE e.event_type NOT IN ('demo_note','analysis_run')
-      ${scope.tool ? "AND e.tool=?" : ""} ${scope.project ? "AND e.project=?" : ""}
+      ${scope.tool ? "AND e.tool=?" : ""} ${scope.project ? `AND (e.project=? ${boundaries})` : ""}
     ORDER BY e.ts, e.id
   `)
     .iterate(Number(details), ...params) as Iterable<EventRow>;
@@ -75,9 +78,17 @@ export function readSnapshot(db: Database, scope: Scope, details: boolean, proje
   const lastCalls = new Map<string, string>();
   const replay: NonNullable<Snapshot["replay"]> = {};
   const eventIds = new Map<number, number[]>();
+  const pendingBoundary = new Set<number>();
+  const runStarts = new Set<number>();
   const record = projection.format === "html" || projection.format === "live";
   for (const row of rows) {
     const { tool, project, at, kind } = row;
+    // Only lifecycle rows may cross the SQL project filter. Save the break,
+    // without allocating a public session or a replay step for the hidden row.
+    if (scope.project && project !== scope.project) {
+      if (first.has(row.id)) pendingBoundary.add(row.id);
+      continue;
+    }
     const id = first.get(row.id)?.id ?? first.size + 1;
     const key = JSON.stringify([id, project, at.slice(0, 10)]);
     let item = activity.get(key);
@@ -134,6 +145,7 @@ export function readSnapshot(db: Database, scope: Scope, details: boolean, proje
     }
     if (record) {
       if (projection.format === "live") {
+        if (incidentKinds.has(kind) && pendingBoundary.delete(row.id)) runStarts.add(row.eid);
         if (!eventIds.has(id)) eventIds.set(id, []);
         eventIds.get(id)?.push(row.eid);
       }
@@ -190,7 +202,7 @@ export function readSnapshot(db: Database, scope: Scope, details: boolean, proje
       if (!replay[id].length) delete replay[id];
     }
   }
-  return { snapshot, replay, sessions, lastCalls, eventIds };
+  return { snapshot, replay, sessions, lastCalls, eventIds, runStarts };
 }
 
 function collectReport(paths: AgentSmithPaths, scope: Scope, details: boolean, projection: Projection) {
