@@ -1,4 +1,5 @@
 // Run both command lines against disposable logs and simulated demo repositories.
+import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import {
   appendFileSync,
@@ -101,6 +102,46 @@ async function watch(command: string[], metrics: string) {
   }
 }
 
+async function lateUsage(url: string, metrics: string, runtime: string) {
+  const signals = async () => {
+    const response = await fetch(`${url}signals`, {
+      headers: { "X-Smith-After": "3" },
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.deepEqual(await response.json(), []);
+    assert.equal(response.headers.get("X-Smith-Revision"), "3");
+    return response.headers.get("X-Smith-Snapshot");
+  };
+  const snapshot = async () => (await fetch(`${url}snapshot`, { signal: AbortSignal.timeout(3000) })).json();
+  const before = await snapshot();
+  const db = new Database(join(metrics, "rollup.db"));
+  try {
+    db.exec("UPDATE sessions SET input_tokens=3, output_tokens=7, estimated_cost_usd=0.15 WHERE tool='pi'");
+    const version = db.query("PRAGMA data_version");
+    const saved = version.get();
+    let generation = await signals();
+    for (let i = 0; i < 75 && (!generation || generation === before.generatedAt); i++) {
+      await Bun.sleep(100);
+      generation = await signals();
+    }
+    const after = await snapshot();
+    assert.deepEqual(
+      after.activity.find((row: { tool: string }) => row.tool === "pi").usage,
+      { input: 3, output: 7, cost: 0.15 },
+      `${runtime} missed late session cost`,
+    );
+    assert.equal(generation, after.generatedAt);
+    assert.notEqual(generation, before.generatedAt);
+    await Bun.sleep(5500);
+    assert.equal(await signals(), generation);
+    await Bun.sleep(750);
+    assert.equal(await signals(), generation);
+    assert.deepEqual(version.get(), saved, "database-only refresh wrote to the database");
+  } finally {
+    db.close();
+  }
+}
+
 async function rotatedDashboard(runtime: keyof typeof systems, filtered: boolean) {
   const metrics = join(root, `${runtime}-rotated-${filtered}`);
   mkdirSync(metrics);
@@ -130,7 +171,7 @@ async function rotatedDashboard(runtime: keyof typeof systems, filtered: boolean
     stdout: "pipe",
     stderr: "inherit",
   });
-  const kill = setTimeout(() => child.kill("SIGKILL"), 12000);
+  const kill = setTimeout(() => child.kill("SIGKILL"), 25000);
   try {
     const { value } = await child.stdout.getReader().read();
     const url = new TextDecoder().decode(value).match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+\//)?.[0];
@@ -150,11 +191,21 @@ async function rotatedDashboard(runtime: keyof typeof systems, filtered: boolean
     const expected = [["codex", "site", "tool_attempt", 1]];
     if (!filtered) expected.push(["pi", "docs", "tool_failure", 2], ["codex", "elsewhere", "tool_failure", 1]);
     assert.deepEqual(await read(), expected, `${runtime} lost the project of a rotated session start`);
+    if (!filtered) await lateUsage(url, metrics, runtime);
     appendFileSync(file, event("pi", "session_stop") + event("codex", "session_stop"));
     if (!filtered) expected.push(["pi", "docs", "session_stop", 2]);
     expected.push(["codex", "site", "session_stop", 1]);
     for (let i = 0; i < 30 && (await read()).length < expected.length; i++) await Bun.sleep(100);
     assert.deepEqual(await read(), expected);
+    if (!filtered) {
+      const revision = async () => {
+        const response = await fetch(`${url}signals`, { signal: AbortSignal.timeout(3000) });
+        await response.text();
+        return response.headers.get("X-Smith-Revision");
+      };
+      for (let i = 0; i < 70 && (await revision()) !== "5"; i++) await Bun.sleep(100);
+      assert.equal(await revision(), "5");
+    }
   } finally {
     child.kill("SIGTERM");
     await child.exited;
@@ -268,8 +319,12 @@ function demo(command: string[], path: string) {
 
 try {
   for (const filtered of [true, false]) {
-    await rotatedDashboard("typescript", filtered);
-    await rotatedDashboard("blood", filtered);
+    const results = await Promise.allSettled([
+      rotatedDashboard("typescript", filtered),
+      rotatedDashboard("blood", filtered),
+    ]);
+    for (const result of results) if (result.status === "rejected") console.error(result.reason);
+    assert(results.every((result) => result.status === "fulfilled"));
   }
   console.log("✓ dashboard inherits per-host projects across restart after rotation, with and without filters");
   const ts = await watch(systems.typescript, join(root, "ts-watch"));

@@ -6,6 +6,7 @@ priv struct DashboardReport {
     snapshot: str = "",
     generated: str = "",
     revision: u64 = 0,
+    data_version: i64 = 0,
     channels: Map<str, str> = Map.new(),
 }
 
@@ -75,6 +76,7 @@ priv fn dashboard_reply(server: DashboardServer, req: http.WireRequest, rx: [u8]
     let after = std.num.parse_u64(http.header_str_opt(req, rx, "x-smith-after") ?? "") ?? 0
     http.Response.ok(monitor_events(server.state.monitor, after)).with_content_type("application/json")
         .with_header("X-Smith-Instance", server.boot)
+        .with_header("X-Smith-Snapshot", server.report.generated)
         .with_header("X-Smith-Revision", "${server.report.revision}")
 }
 
@@ -103,14 +105,20 @@ priv fn dashboard_browse(url: str) needs { std.sys.Process, std.sys.Stdio } {
     if !reason.is_empty() { std.sys.Stdio.eprintln("Browser launch failed ($reason). Open the URL above.") }
 }
 
+priv fn dashboard_data_version(db: u64) -> i64 needs { Sql } fails { Error } {
+    db_scalar_i64(db, "PRAGMA main.data_version", [])? ?? fail Error { message: "missing database version" }
+}
+
 priv fn dashboard_refresh(db: u64, opts: ReportOptions, monitor: Monitor) -> DashboardReport
     needs { Sql, std.sys.Clock } fails { Error, std.json.Bad } {
     db_exec(db, "BEGIN")?
     errdefer { let _ = try db_exec(db, "ROLLBACK") }
+    // Sample before reading so a concurrent commit cannot be acknowledged unseen.
+    let data_version = dashboard_data_version(db)?
     live_projection(db, opts)?
     let generated = now_iso()
     let snapshot = live_publish(db, dashboard_snapshot(db, opts, generated)?)?
-    let report = DashboardReport { generated: move generated, snapshot: move snapshot, revision: monitor.sequence }
+    let report = DashboardReport { generated: move generated, snapshot: move snapshot, revision: monitor.sequence, data_version }
     if monitor.ids.len() > 0 {
         let stmt = db_prepare(db, """
             SELECT DISTINCT a.id,s.tool,s.session_id FROM activity a JOIN sessions s ON s.id=a.sid
@@ -203,10 +211,15 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
             if cooldown > 0 { cooldown -= 1 }
             if server.requested.load(.Relaxed) && cooldown == 0 {
                 server.requested.store(false, .Relaxed)
-                if server.report.revision != server.state.monitor.sequence {
+                let ingest = server.report.revision != server.state.monitor.sequence
+                let version: Option<i64> = try dashboard_data_version(db)
+                if ingest || version != .Some(server.report.data_version) {
                     cooldown = 10
-                    let ingested: Option<Scan> = try rollup(dir, false)
-                    if ingested.is_some() {
+                    let ready_to_read = if ingest {
+                        let ingested: Option<Scan> = try rollup(dir, false)
+                        ingested.is_some()
+                    } else { true }
+                    if ready_to_read {
                         let fresh: Option<DashboardReport> = try dashboard_refresh(db, opts, server.state.monitor)
                         if fresh is .Some(report) { server.report = move report }
                     }

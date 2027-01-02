@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { resolvePaths } from "../paths";
+import { rollupEvents } from "../rollup";
 import { watchEvents } from "../watch-stream";
-import { collectLiveDashboard } from "./data";
+import { readSnapshot } from "./data";
 import { createMonitorBuffer, incidentBatch } from "./evidence";
 import { monitorCapacity } from "./feed";
 import { telemetryHealth } from "./health";
@@ -16,7 +17,16 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
   let retryAt = 0;
   const path = `/${randomUUID()}/`;
   const monitor = createMonitorBuffer(monitorCapacity);
-  const refresh = () => ({ ...collectLiveDashboard(scope, details, monitor.channelFor), revision: monitor.sequence });
+  const paths = resolvePaths();
+  rollupEvents(paths);
+  using db = new Database(paths.dbFile, { readonly: true });
+  const version = db.query<{ data_version: number }, []>("PRAGMA main.data_version");
+  // Observe the version before reading. A concurrent commit must trigger another refresh.
+  const refresh = db.transaction(() => ({
+    version: version.get()?.data_version,
+    ...readSnapshot(db, scope, details, { format: "live", channelFor: monitor.channelFor }),
+    revision: monitor.sequence,
+  }));
   let report = refresh();
   const headers = {
     "Cache-Control": "no-store",
@@ -70,22 +80,31 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
           headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
         });
       if (url.pathname !== `${path}signals`) return new Response(null, { status: 404 });
-      if (monitor.sequence !== report.revision && Date.now() >= retryAt) {
-        retryAt = Date.now() + 5000;
+      if (Date.now() >= retryAt) {
         try {
-          report = refresh();
+          const ingest = monitor.sequence !== report.revision;
+          if (ingest || version.get()?.data_version !== report.version) {
+            retryAt = Date.now() + 5000;
+            if (ingest) rollupEvents(paths);
+            report = refresh();
+          }
         } catch {
           // Keep the previous snapshot while SQLite is busy.
+          retryAt = Date.now() + 5000;
         }
       }
       const after = Number(req.headers.get("x-smith-after")) || 0;
       return Response.json(monitor.after(after), {
-        headers: { ...headers, "X-Smith-Revision": String(report.revision), "X-Smith-Instance": instance },
+        headers: {
+          ...headers,
+          "X-Smith-Revision": String(report.revision),
+          "X-Smith-Snapshot": report.snapshot.generatedAt,
+          "X-Smith-Instance": instance,
+        },
       });
     },
   });
   const controller = new AbortController();
-  const db = new Database(resolvePaths().dbFile, { readonly: true });
   const stop = () => controller.abort();
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const signal of signals) process.once(signal, stop);
@@ -96,7 +115,7 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
     launch(server.url.origin + path);
     const day = 86400000;
     const since = scope.days ? new Date(Date.now() - (scope.days - 1) * day).toISOString().slice(0, 10) : undefined;
-    for await (const event of watchEvents(undefined, {
+    for await (const event of watchEvents(paths, {
       tool: scope.tool,
       project: scope.project,
       sessionProject: (tool, id) => project.get(tool, id)?.project ?? null,
@@ -108,7 +127,6 @@ export async function serveDashboard(scope: Scope, details: boolean, launch: (ur
       monitor.record(event);
     }
   } finally {
-    db.close();
     for (const signal of signals) process.off(signal, stop);
     await server.stop(true);
   }

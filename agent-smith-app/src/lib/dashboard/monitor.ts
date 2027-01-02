@@ -435,7 +435,7 @@ export function monitor(
   };
 
   let instance: string | null = null;
-  let revision: string | null = null;
+  let published: string | null = null;
   async function poll() {
     try {
       const res = await fetch("signals", {
@@ -449,7 +449,7 @@ export function monitor(
         // elements before the restarted server reuses those numbers.
         highlighted = undefined;
         paint(feed.reset(Date.now()));
-        revision = null;
+        published = null;
         instance = boot;
         return;
       }
@@ -457,12 +457,12 @@ export function monitor(
       const batch: MonitorEvent[] = await res.json();
       const { data, fresh } = feed.receive(batch, Date.now());
       paint(data, fresh);
-      const next = res.headers.get("X-Smith-Revision");
-      if (next && next !== revision) {
+      const next = res.headers.get("X-Smith-Snapshot") ?? res.headers.get("X-Smith-Revision");
+      if (next && next !== published) {
         const snapshot = await fetch("snapshot", { signal: AbortSignal.timeout(10000) });
         if (!snapshot.ok) throw Error("Report unavailable");
         panel.dispatchEvent(new CustomEvent("snapshot", { detail: await snapshot.json() }));
-        revision = next;
+        published = next;
       }
     } catch {
       feed.disconnect();
