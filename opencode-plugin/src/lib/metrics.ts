@@ -161,6 +161,8 @@ export function emitMetric(eventType: string, metadata: Record<string, unknown>,
  * Set the current session ID and persist start timestamp
  */
 export function setSessionId(sessionId: string): void {
+  if (!isMetricsEnabled()) return
+
   metricsSessionId = deriveSessionId(sessionId)
   const sessionStartTs = Date.now()
   sessionStartTsBySessionId.set(metricsSessionId, sessionStartTs)
@@ -193,9 +195,7 @@ export function metricsOnSessionStart(
 ): void {
   if (!isMetricsEnabled()) return
 
-  if (sessionHint !== undefined) {
-    setSessionId(sessionHint)
-  }
+  setSessionId(sessionHint ?? "")
 
   const transcriptHash = transcriptPath ? deriveSessionId(transcriptPath) : ""
 
@@ -203,7 +203,7 @@ export function metricsOnSessionStart(
     cwd,
     project_type: projectType,
     transcript_hash: transcriptHash,
-  }, sessionHint)
+  })
 }
 
 /**

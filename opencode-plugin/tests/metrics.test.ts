@@ -226,9 +226,12 @@ describe("metrics", () => {
       expect(existsSync(metricsFile)).toBe(false)
     })
 
-    test("metricsOnSessionStart is a no-op when disabled", () => {
+    test("disabled session setup leaves existing session state untouched", () => {
       process.env.AGENT_METRICS_ENABLED = "0"
-      metricsOnSessionStart("/tmp", "nodejs")
+      setSessionId("disabled")
+      metricsOnSessionStart("/tmp", "nodejs", "disabled")
+      expect(readFileSync(join(metricsDir, ".current_session_opencode"), "utf8")).toBe(deriveSessionId("test-session-001"))
+      expect(existsSync(join(metricsDir, `.session_start_ts_${deriveSessionId("disabled")}`))).toBe(false)
       expect(existsSync(metricsFile)).toBe(false)
     })
 
@@ -257,8 +260,18 @@ describe("metrics", () => {
       const event = JSON.parse(content.trim())
       
       expect(event.event_type).toBe("session_start")
+      expect(event.session_id).toBe(deriveSessionId("transcript-123"))
+      expect(readFileSync(join(metricsDir, ".current_session_opencode"), "utf8")).toBe(event.session_id)
       expect(event.metadata.cwd).toBe("/home/user/project")
       expect(event.metadata.project_type).toBe("nodejs")
+    })
+
+    test("a missing session ID replaces the previous session with a persisted fallback", () => {
+      metricsOnSessionStart("/tmp")
+      const sessionId = readFileSync(join(metricsDir, ".current_session_opencode"), "utf8")
+      expect(sessionId).toMatch(/^\d{14}-\d+$/)
+      expect(existsSync(join(metricsDir, `.session_start_ts_${sessionId}`))).toBe(true)
+      expect(readEvents(metricsFile)).toMatchObject([{ event_type: "session_start", session_id: sessionId }])
     })
 
     test("includes transcript_hash in metadata", () => {

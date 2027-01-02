@@ -130,6 +130,21 @@ describe("AgentSmithPlugin", () => {
     }
   })
 
+  test("session.created still logs the start without creating metrics state when disabled", async () => {
+    process.env.AGENT_METRICS_ENABLED = "0"
+    const { hooks, logs } = await createPluginHarness(tempDir)
+    expect(existsSync(metricsDir)).toBe(false)
+
+    await hooks.event?.({
+      event: { type: "session.created", properties: { info: { id: "disabled-session" } } },
+    })
+
+    expect(logs).toContainEqual(expect.objectContaining({
+      body: expect.objectContaining({ message: "Session started" }),
+    }))
+    expect(existsSync(metricsDir)).toBe(false)
+  })
+
   test("tool attempts retain the invoking session without recording inputs", async () => {
     const { hooks } = await createPluginHarness(tempDir)
     await hooks["tool.execute.before"]?.(
