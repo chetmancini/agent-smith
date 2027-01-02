@@ -64,6 +64,32 @@ The server targets 1 MiB each for the main and temporary SQLite page caches. It 
 
 Use `agent-smith open --days 7` to save a private HTML snapshot in the temporary directory and launch it with `open` on macOS or `xdg-open` on Linux. The snapshot includes its own replay data and remains available at the printed path. Remove it when finished. For a headless export, use `agent-smith dashboard --output activity.html`.
 
+### Desktop notifications
+
+Run `agent-smith up --notify --no-open` to receive alerts without opening a browser. Run `agent-smith up --no-notify --no-open` to turn them off. Both commands update an existing dashboard in place. Notifications start off by default. The dashboard remembers your choice per `METRICS_DIR` in `.dashboard-notify` across restarts, upgrades and login startup.
+
+The persistent dashboard watches new events while the browser is closed. It skips history at startup. Temporary `open --live` dashboards stay silent, so opening extra tabs or filtered dashboards won't duplicate alerts. Use `agent-smith down` to stop the watcher.
+
+| Signal | When to expect an alert |
+| --- | --- |
+| Session error or stop failure | Immediately, even if the host then reports a stop |
+| Test failure loop | After 15 seconds without test recovery or a run boundary |
+| Permission denials | After two denials for the same operation and project in two minutes, with 15 seconds for a grant or a run boundary |
+| Possible stall | After a matching attempt and two identical failures or three failures of the same operation and recorded target in two minutes, followed by two quiet minutes |
+
+The watcher groups simultaneous alerts, sends at most one notification every five seconds, and suppresses repeats of the same alert type on a channel for five minutes. The most recent 2,048 monitor events supply the evidence. Ordinary silence, single tool failures and context compactions stay quiet.
+
+Alerts show the agent and short project name, which can appear on your lock screen. A temporary channel number replaces missing names, names over 40 bytes and names containing characters outside ASCII letters, digits, spaces, dots, hyphens and underscores. Grouped alerts summarize up to two incidents and count the rest.
+
+| Example title | Notification text |
+| --- | --- |
+| Codex · agent-smith | Bash failed 3 times in 25s. No activity for 2m. Review Incidents in Agent Smith. |
+| OpenCode · tubeless | 4 consecutive test runs failed. No recovery recorded. Review Incidents in Agent Smith. |
+
+Recognized errors include rate limits, output limits, timeouts and authentication failures. Other session errors can show the last known tool outcome from the same project and run within two minutes. Commands, full paths, raw error text, session IDs and the dashboard URL stay off the notification. Open **Incidents** in the dashboard to review the recorded event and replay the session.
+
+macOS uses `osascript`. Linux requires `notify-send` and a running desktop notification service. The helper must be on the dashboard process's `PATH`. OS notification permissions and focus settings can affect delivery. Use `agent-smith up --foreground --notify` with a stopped dashboard to see helper errors.
+
 ## Select a checkout runtime
 
 ```sh

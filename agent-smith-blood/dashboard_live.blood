@@ -186,12 +186,19 @@ priv fn dashboard_live(dir: str, opts: ReportOptions, persistent: bool) -> u8
     defer { if persistent { let _ = try std.sys.Fs.remove(ready) } }
     std.sys.Stdio.write_out("Live dashboard: $url\nPress Ctrl+C to stop.\n")?
     if !persistent { dashboard_browse(url) }
+    let preference = "$dir/.dashboard-notify"
+    let notifications = Notifications { after: server.state.monitor.sequence }
+    let notifier: Option<std.sys.IoChild> = .None
+    defer notice_close(move notifier)
     let cooldown: u64 = 0
     while !reactor.is_drained() {
         let now = cycle.begin(mut reactor, mut transport, signals)?
         if cycle.due(reactor, now.ms).is_some() {
             if persistent && !std.sys.Fs.exists(ready)? { break }
             watch_poll(mut server.state, mut held, log, watch, false)?
+            if persistent {
+                notice_tick(mut notifications, mut notifier, server.state.monitor, preference)
+            }
             // Coalesce busy streams and avoid database work while no tab is watching.
             if cooldown > 0 { cooldown -= 1 }
             if server.requested.load(.Relaxed) && cooldown == 0 {

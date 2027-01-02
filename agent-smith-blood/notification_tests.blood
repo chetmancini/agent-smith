@@ -1,0 +1,188 @@
+namespace smith
+
+priv fn notice_hit(mut m: Monitor, kind: str, at: i64, call: u64, signature: u64) {
+    monitor_record(mut m, MonitorEntry {
+        key: "private-session", hit: MonitorEvent { agent: "codex", project: "agent-smith", kind: kind.clone(), at, operation: "Bash" },
+        call_key: if call == 0 { "" } else { "$call" },
+        failure_key: if signature == 0 { "" } else { "$signature" },
+    })
+}
+
+test "notifications ignore startup history and throttle repeats even after an error stops the session" {
+    let m = Monitor {}
+    notice_hit(mut m, "session_error", 1000, 0, 0)
+    let state = Notifications { after: m.sequence }
+    assert notice_batch(mut state, m, 1000).body.is_empty()
+    notice_hit(mut m, "session_error", 2000, 0, 0)
+    notice_hit(mut m, "session_stop", 2001, 0, 0)
+    let text = notice_batch(mut state, m, 2100)
+    assert text.title == "Codex · agent-smith" && text.body.contains("Session error") && !text.body.contains("private")
+    notice_hit(mut m, "session_error", 4000, 0, 0)
+    assert notice_batch(mut state, m, 7200).body.is_empty()
+    notice_hit(mut m, "session_error", 303000, 0, 0)
+    assert !notice_batch(mut state, m, 303000).body.is_empty()
+    notice_hit(mut m, "stop_failure", 4000, 0, 0)
+    assert notice_batch(mut state, m, 310000).body.is_empty()
+}
+
+test "notifications cancel resolved test loops and permission denials during the grace period" {
+    let m = Monitor {}
+    let state = Notifications {}
+    notice_hit(mut m, "test_failure_loop", 100, 0, 0)
+    notice_hit(mut m, "permission_denied", 200, 0, 0)
+    notice_hit(mut m, "permission_auto_denied", 300, 0, 0)
+    assert notice_batch(mut state, m, 400).body.is_empty()
+    notice_hit(mut m, "test_recovered", 510, 0, 0)
+    notice_hit(mut m, "permission_granted", 520, 0, 0)
+    assert notice_batch(mut state, m, 16000).body.is_empty()
+    notice_hit(mut m, "permission_denied", 17000, 0, 0)
+    assert notice_batch(mut state, m, 33000).body.is_empty()
+    notice_hit(mut m, "permission_denied", 34000, 0, 0)
+    assert notice_batch(mut state, m, 49000).body.contains("Bash access denied 2 times in 17s. Check permissions.")
+    notice_hit(mut m, "test_failure_loop", 51000, 0, 0)
+    assert notice_batch(mut state, m, 65999).body.is_empty()
+    assert notice_batch(mut state, m, 66000).body.contains("Tests")
+}
+
+test "stall notices require repeated calls, an attempt and two quiet minutes" {
+    let m = Monitor {}
+    let state = Notifications {}
+    notice_hit(mut m, "tool_attempt", 500, 0, 0)
+    notice_hit(mut m, "tool_failure", 1000, 1, 1)
+    notice_hit(mut m, "command_failure", 1000, 1, 1)
+    assert notice_batch(mut state, m, 1200).body.is_empty()
+    assert notice_batch(mut state, m, 121000).body.is_empty()
+    notice_hit(mut m, "tool_attempt", 122000, 0, 0)
+    notice_hit(mut m, "tool_failure", 123000, 2, 1)
+    notice_hit(mut m, "command_failure", 123001, 2, 1)
+    notice_hit(mut m, "tool_failure", 125000, 3, 1)
+    notice_hit(mut m, "command_failure", 125001, 3, 1)
+    assert notice_batch(mut state, m, 126000).body.is_empty()
+    assert notice_batch(mut state, m, 244999).body.is_empty()
+    assert notice_batch(mut state, m, 245000).body.contains("Bash failed 2 times in 2s. No activity for 2m.")
+    assert notice_batch(mut state, m, 252000).body.is_empty()
+}
+
+test "a later retry, grant, stop or success suppresses a possible stall even with the failure call id" {
+    for kind in ["tool_attempt", "tool_success", "session_end", "permission_granted"] {
+        let state = Notifications {}
+        let m = Monitor {}
+        notice_hit(mut m, "tool_attempt", 100, 0, 0)
+        notice_hit(mut m, "tool_failure", 200, 1, 1)
+        notice_hit(mut m, "tool_failure", 300, 2, 1)
+        notice_hit(mut m, kind, 400, 2, 0)
+        assert notice_batch(mut state, m, 500).body.is_empty()
+        assert notice_batch(mut state, m, 121000).body.is_empty()
+    }
+}
+
+test "notifications coalesce simultaneous alerts and never display raw host or payload strings" {
+    let state = Notifications { since: 300 }
+    let m = Monitor {}
+    notice_hit(mut m, "stop_failure", 200, 0, 0)
+    assert notice_batch(mut state, m, 310).body.is_empty()
+    notice_hit(mut m, "stop_failure", 450, 0, 0)
+    notice_hit(mut m, "session_error", 500, 0, 0)
+    let batch = notice_batch(mut state, m, 600)
+    assert batch.title == "Agent Smith · 2 incidents"
+    assert batch.body.contains("Codex · agent-smith · Session error") && batch.body.contains("Stop failure")
+    monitor_record(mut m, MonitorEntry {
+        key: "sensitive", hit: MonitorEvent { agent: "unknown-private-host", project: "/private/<name>", kind: "session_error", at: 7000, operation: "private" },
+    })
+    let text = notice_batch(mut state, m, 7100)
+    assert text.title == "Agent · CH 2" && !text.body.contains("private")
+}
+
+test "notification commands pass a separate argument to each native helper" {
+    let mac = notice_command("osascript", Notice { title: "Codex · site", body: "sample" }, true)
+    let linux = notice_command("notify-send", Notice { title: "Codex · site", body: "sample" }, false)
+    assert mac.program == "osascript" && mac.args[mac.args.len() - 1] == "sample"
+    assert mac.args[3].contains("item 1 of argv") && mac.args[3].contains("item 2 of argv")
+    assert mac.args[mac.args.len() - 2] == "Codex · site" && linux.args[linux.args.len() - 2] == "Codex · site"
+    assert linux.program == "notify-send" && linux.args[linux.args.len() - 1] == "sample"
+}
+
+test "stalls do not count anonymous shell pairs twice or join different runs" {
+    let m = Monitor {}
+    let state = Notifications {}
+    notice_hit(mut m, "tool_attempt", 500, 0, 0)
+    notice_hit(mut m, "tool_failure", 1000, 0, 0)
+    notice_hit(mut m, "command_failure", 1000, 0, 0)
+    notice_hit(mut m, "tool_failure", 1200, 0, 0)
+    assert notice_batch(mut state, m, 2000).body.is_empty()
+    assert notice_batch(mut state, m, 121200).body.is_empty()
+    notice_hit(mut m, "tool_attempt", 130000, 0, 0)
+    notice_hit(mut m, "tool_failure", 130100, 1, 1)
+    notice_hit(mut m, "session_stop", 130500, 0, 0)
+    notice_hit(mut m, "tool_attempt", 131000, 0, 0)
+    notice_hit(mut m, "tool_failure", 131200, 2, 1)
+    assert notice_batch(mut state, m, 140000).body.is_empty()
+    assert notice_batch(mut state, m, 252000).body.is_empty()
+}
+
+test "three distinct failures qualify only with a matching attempt and retained evidence" {
+    for attempt in [true,false] {
+        let state = Notifications {}
+        let m = Monitor {}
+        if attempt { notice_hit(mut m, "tool_attempt", 100, 0, 0) }
+        for index in 1..4 {
+            notice_hit(mut m, "tool_failure", index.to_i64() * 1000, index, index)
+        }
+        assert notice_batch(mut state, m, 4000).body.is_empty()
+        assert notice_batch(mut state, m, 123000).body.contains("Bash failed 3 times in 2s. No activity for 2m.") == attempt
+    }
+    let state = Notifications {}
+    let m = Monitor {}
+    notice_hit(mut m, "test_failure_loop", 1000, 0, 0)
+    assert notice_batch(mut state, m, 2000).body.is_empty()
+    for _ in 0..monitor_capacity() { notice_hit(mut m, "file_edited", 3000, 0, 0) }
+    assert notice_batch(mut state, m, 17000).body.is_empty()
+    assert state.pending.is_empty()
+}
+
+test "notices show the latest test streak and ignore changing counts during cooldown" {
+    let state = Notifications {}
+    let m = Monitor {}
+    let event = Event { ts: "2026-01-01T00:00:00.000Z", tool: "opencode", session_id: "private-session",
+        event_type: "test_failure_loop", metadata: .Null }
+    for count in 3..6 {
+        event.metadata = std.json.Value.parse("{\"failure_count\":$count,\"test_command\":\"private\"}")?
+        monitor_record(mut m, monitor_entry(event, "tubeless") ?? fail Error { message: "bad event" })
+        if count == 4 {
+            let alert = notice_batch(mut state, m, m.ring[0].hit.at + 15000)
+            assert alert.title == "OpenCode · tubeless"
+            assert alert.body == "4 consecutive test runs failed. No recovery recorded. Review Incidents in Agent Smith."
+        }
+    }
+    assert notice_batch(mut state, m, m.ring[0].hit.at + 21000).body.is_empty()
+}
+
+test "grouped alerts include safe error categories and omit extra payloads" {
+    let state = Notifications {}
+    let m = Monitor {}
+    notice_hit(mut m, "session_error", 1000, 0, 0)
+    let event = Event { ts: "1970-01-01T00:00:01.000Z", tool: "opencode", session_id: "private-session",
+        event_type: "session_error", metadata: std.json.Value.parse(r#"{"error":"Request timed out at private endpoint"}"#)? }
+    monitor_record(mut m, monitor_entry(event, "site") ?? fail Error { message: "bad event" })
+    event.tool = "codex"
+    event.event_type = "stop_failure"
+    event.metadata = std.json.Value.parse(r#"{"error_type":"rate_limit","error":"private"}"#)?
+    monitor_record(mut m, monitor_entry(event, "docs") ?? fail Error { message: "bad event" })
+    let alert = notice_batch(mut state, m, 1100)
+    assert alert.title == "Agent Smith · 3 incidents"
+    assert alert.body.contains("Codex · docs · Stop failure · Rate limit reached")
+    assert alert.body.contains("OpenCode · site · Session error · Request timed out")
+    assert alert.body.contains("+1 more in Incidents.") && !alert.body.contains("private")
+}
+
+test "unknown session errors show recent tool outcomes only within the same run" {
+    let m = Monitor {}
+    let state = Notifications {}
+    notice_hit(mut m, "tool_failure", 1000, 1, 1)
+    notice_hit(mut m, "session_error", 2000, 0, 0)
+    let alert = notice_batch(mut state, m, 2000)
+    assert alert.body == "Session error · Last tool was Bash (failed). Review Incidents in Agent Smith."
+    notice_hit(mut m, "session_start", 3000, 0, 0)
+    notice_hit(mut m, "stop_failure", 4000, 0, 0)
+    assert notice_batch(mut state, m, 8000).body == "Stop failure. Review Incidents in Agent Smith."
+}
