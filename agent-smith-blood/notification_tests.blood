@@ -63,6 +63,29 @@ test "stall notices require repeated calls, an attempt and two quiet minutes" {
     assert notice_batch(mut state, m, 252000).body.is_empty()
 }
 
+test "only success for the latest distinct failure clears a stall streak" {
+    for latest in [true, false] {
+        for anonymous in [true, false] {
+            let state = Notifications {}
+            let m = Monitor {}
+            notice_hit(mut m, "tool_attempt", 500, 0, 0)
+            notice_hit(mut m, "tool_failure", 1000, 1, 1)
+            let second: u64 = if anonymous { 0 } else { 2 }
+            notice_hit(mut m, "tool_failure", 2000, second, 2)
+            notice_hit(mut m, "command_failure", 2000, second, 2)
+            // A delayed paired record must not make the first failure current again.
+            notice_hit(mut m, "command_failure", 2100, 1, 1)
+            notice_hit(mut m, "tool_success", 2500, if latest { second } else { 1 }, 0)
+            if !anonymous { notice_hit(mut m, "command_failure", 2600, second, 2) }
+            notice_hit(mut m, "tool_failure", 3000, 3, 2)
+            assert notice_batch(mut state, m, 4000).body.is_empty()
+            let alert = notice_batch(mut state, m, 123000)
+            if latest { assert alert.body.is_empty() }
+            else { assert alert.body.contains("Bash failed 3 times in 2s. No activity for 2m.") }
+        }
+    }
+}
+
 test "a later retry, grant, stop or success suppresses a possible stall even with the failure call id" {
     for kind in ["tool_attempt", "tool_success", "session_end", "permission_granted"] {
         let state = Notifications {}

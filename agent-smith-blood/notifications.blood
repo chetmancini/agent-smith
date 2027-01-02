@@ -158,6 +158,7 @@ priv fn notice_reason(m: Monitor, hit: MonitorEvent, now: i64) -> str {
     let operation = notice_operation(hit)
     let attempted = false
     let calls: Map<u64, bool> = Map.new()
+    let latest_call: u64 = 0
     let failures: u64 = 0
     let identical = false
     let earliest = hit.at
@@ -183,6 +184,7 @@ priv fn notice_reason(m: Monitor, hit: MonitorEvent, now: i64) -> str {
             attempted = false
             earliest = hit.at
             calls = Map.new()
+            latest_call = 0
             continue
         }
         if e.project != hit.project { continue }
@@ -198,11 +200,11 @@ priv fn notice_reason(m: Monitor, hit: MonitorEvent, now: i64) -> str {
         if operation.is_empty() || notice_operation(e) != operation { continue }
         if e.kind == "tool_attempt" && (e.target == 0 || e.target == hit.target) { attempted = true }
         if e.kind == "tool_success" && ((e.call == 0 && e.target == hit.target) ||
-            (e.call != 0 && calls.contains(e.call) && (e.target == 0 || e.target == hit.target))) {
+            (e.call != 0 && e.call == latest_call && (e.target == 0 || e.target == hit.target))) {
             failures = 0
             earliest = hit.at
             identical = false
-            calls = Map.new()
+            latest_call = 0
         }
         if e.kind != "tool_failure" && e.kind != "command_failure" { continue }
         if notice_pair(e, hit) { return "" }
@@ -214,6 +216,8 @@ priv fn notice_reason(m: Monitor, hit: MonitorEvent, now: i64) -> str {
             let prior = m.ring[(index - 1) % monitor_capacity()].hit
             if prior.id == hit.id && prior.project == hit.project && notice_pair(prior, e) { continue }
         }
+        // Only a distinct failure supersedes the retry, including one with no call ID.
+        latest_call = e.call
         failures += 1
         earliest = std.num.min(earliest, e.at)
         if hit.signature != 0 && e.signature == hit.signature { identical = true }
