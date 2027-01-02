@@ -15,6 +15,20 @@ Example:
 EOF
 }
 
+valid_release_version() {
+	local LC_ALL=C component max=18446744073709551615
+	local number='(0|[1-9][0-9]*)'
+	[[ $1 =~ ^$number\.$number\.$number$ ]] || return 1
+
+	for component in "${BASH_REMATCH[@]:1}"; do
+		# Bash arithmetic is signed. Compare equal-length decimal strings in byte order.
+		# shellcheck disable=SC2071
+		if ((${#component} > ${#max})) || [[ ${#component} == "${#max}" && $component > $max ]]; then
+			return 1
+		fi
+	done
+}
+
 if [[ $# -ne 1 ]]; then
 	usage >&2
 	exit 1
@@ -23,8 +37,8 @@ fi
 version=$1
 tag="v${version}"
 
-if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
-	echo "Version must look like 1.2.3 or 1.2.3-rc1" >&2
+if ! valid_release_version "$version"; then
+	echo "Expected a stable major.minor.patch release with unsigned 64-bit numbers and no leading zeros." >&2
 	exit 1
 fi
 
@@ -57,7 +71,7 @@ if [[ $local_main != "$remote_main" ]]; then
 	exit 1
 fi
 
-if [[ $head_sha != "$remote_main" ]]; then
+if ! branch=$(git symbolic-ref --quiet HEAD) || [[ $branch != refs/heads/main || $head_sha != "$remote_main" ]]; then
 	echo "Release must run from the up-to-date main branch." >&2
 	echo "Run git checkout main && git pull --ff-only origin main, then rerun make release VERSION=${version}." >&2
 	exit 1

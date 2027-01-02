@@ -20,6 +20,12 @@ set -euo pipefail
 printf '%s\n' "$*" >> "${FAKE_GIT_LOG}"
 
 case "$1" in
+symbolic-ref)
+	[[ "$*" == "symbolic-ref --quiet HEAD" ]]
+	branch="${FAKE_GIT_BRANCH-refs/heads/main}"
+	[[ -n "$branch" ]] || exit 1
+	printf '%s\n' "$branch"
+	;;
 diff)
 	if [[ "${FAKE_GIT_DIRTY:-0}" == "1" ]]; then
 		exit 1
@@ -113,6 +119,65 @@ printf '%s\n' "$*" >> "${FAKE_SET_VERSION_LOG}"
 exit "${FAKE_SET_VERSION_EXIT_CODE:-0}"
 EOF
 	chmod 700 "${repo}/scripts/release.sh" "${repo}/scripts/set-version.sh"
+}
+
+prepare_release() {
+	local fakebin="${TEST_TMPDIR}/fakebin"
+	create_release_repo "${TEST_TMPDIR}/repo"
+	create_fake_git "$fakebin"
+	create_fake_gh "$fakebin"
+	create_fake_make "$fakebin"
+	export PATH="$fakebin:$PATH"
+	export FAKE_GIT_LOG="${TEST_TMPDIR}/git.log" FAKE_GH_LOG="${TEST_TMPDIR}/gh.log"
+	export FAKE_MAKE_LOG="${TEST_TMPDIR}/make.log" FAKE_SET_VERSION_LOG="${TEST_TMPDIR}/set-version.log"
+	export FAKE_GIT_LOCAL_MAIN=abc123 FAKE_GIT_REMOTE_MAIN=abc123 FAKE_GIT_HEAD=abc123
+}
+
+assert_release_rejected() {
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"$1"* ]]
+	[ ! -e "$FAKE_MAKE_LOG" ]
+	[ ! -e "$FAKE_GH_LOG" ]
+	[ ! -e "$FAKE_SET_VERSION_LOG" ]
+	if [[ -e "$FAKE_GIT_LOG" ]]; then
+		run grep -E '^(add|commit|tag|push) ' "$FAKE_GIT_LOG"
+		[ "$status" -eq 1 ]
+	fi
+}
+
+@test "release rejects a different branch at the same commit as main" {
+	prepare_release
+	export FAKE_GIT_BRANCH=refs/heads/topic
+	run /bin/bash "$TEST_TMPDIR/repo/scripts/release.sh" 1.2.3
+	assert_release_rejected "Release must run from the up-to-date main branch."
+}
+
+@test "release rejects detached HEAD at the same commit as main" {
+	prepare_release
+	export FAKE_GIT_BRANCH=""
+	run /bin/bash "$TEST_TMPDIR/repo/scripts/release.sh" 1.2.3
+	assert_release_rejected "Release must run from the up-to-date main branch."
+}
+
+@test "release rejects versions the upgrader cannot parse before running tests" {
+	prepare_release
+	local version
+	for version in 1.2.3-rc.1 1.2.3+build 1.2 1.2.3.4 01.2.3 1.02.3 1.2.03 \
+		18446744073709551616.2.3 1.18446744073709551616.3 1.2.100000000000000000000; do
+		run /bin/bash "$TEST_TMPDIR/repo/scripts/release.sh" "$version"
+		assert_release_rejected "Expected a stable major.minor.patch release"
+		[ ! -e "$FAKE_GIT_LOG" ]
+	done
+}
+
+@test "release accepts zero and the largest unsigned 64-bit version component" {
+	prepare_release
+	local version
+	for version in 0.0.0 18446744073709551615.2.3; do
+		run /bin/bash "$TEST_TMPDIR/repo/scripts/release.sh" "$version"
+		[ "$status" -eq 0 ]
+		grep -Fx "release create v$version --generate-notes" "$FAKE_GH_LOG"
+	done
 }
 
 @test "release aborts before mutations when local main is stale" {
