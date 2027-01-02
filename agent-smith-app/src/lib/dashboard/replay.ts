@@ -5,6 +5,8 @@ interface ReplayWindow {
   from?: string;
   // Issues are displayed newest first. Event timestamps need not be unique.
   issueFromEnd?: number;
+  // One-based position in the unfiltered, deduplicated session tape.
+  step?: number;
   trigger?: ReplayStep;
 }
 
@@ -13,8 +15,14 @@ export function replayFrames(steps: ReplayStep[], issues: ReadonlySet<string>, v
   const failed = new Set<string>();
   const positions: number[] = [];
   let anchor = -1;
+  let visible = 0;
   const frames = steps
-    .filter(([at, project]) => (!view.project || project === view.project) && (!view.from || at >= view.from))
+    .filter(([at, project], index) => {
+      if ((view.project && project !== view.project) || (view.from && at < view.from)) return false;
+      if (view.step === index + 1) anchor = visible;
+      visible++;
+      return true;
+    })
     .map(([at, project, kind, operation], index) => {
       const target = view.trigger;
       if (
@@ -42,11 +50,12 @@ export function replayFrames(steps: ReplayStep[], issues: ReadonlySet<string>, v
             : kind.replaceAll("_", " ");
       return { at, project, label, operation, tone, issue };
     });
-  const start = view.trigger
-    ? anchor
-    : view.issueFromEnd === undefined
-      ? 0
-      : (positions.at(-1 - view.issueFromEnd) ?? 0);
+  const start =
+    view.trigger || view.step !== undefined
+      ? anchor
+      : view.issueFromEnd === undefined
+        ? 0
+        : (positions.at(-1 - view.issueFromEnd) ?? 0);
   return { frames, start, count: positions.length };
 }
 

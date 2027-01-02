@@ -1,5 +1,7 @@
 // Cross-check each CLI against the same synthetic events in separate private directories.
 import { Database } from "bun:sqlite";
+import { createHistory } from "../agent-smith-app/src/lib/dashboard/history";
+import { analyzeIncidents } from "../agent-smith-app/src/lib/dashboard/incidents";
 import assert from "node:assert/strict";
 import {
   appendFileSync,
@@ -156,7 +158,7 @@ async function checkLive(program: Program) {
       stderr: "inherit",
     },
   );
-  const kill = setTimeout(() => child.kill("SIGKILL"), 15000);
+  const kill = setTimeout(() => child.kill("SIGKILL"), 25000);
   try {
     const reader = child.stdout.getReader();
     const { value } = await reader.read();
@@ -236,6 +238,26 @@ async function checkLive(program: Program) {
     assert.equal((await request("replay", { ...headers, Origin: "https://example.org" })).status, 403);
     assert.equal((await request("replay", { ...headers, "X-Smith-Snapshot": "stale" })).status, 409);
     assert.equal((await request("replay", { ...headers, "X-Smith-Session": "999" })).status, 404);
+    const archive = { "X-Smith-Snapshot": fresh.generatedAt, "X-Smith-Sessions": String(fresh.activity[0].id) };
+    assert.equal((await request("incidents", { ...archive, Origin: "https://example.org" })).status, 403);
+    assert.equal((await request("incidents", { ...archive, "X-Smith-Snapshot": "stale" })).status, 409);
+    for (const key of ["0", "01", "1,999", Array(17).fill(archive["X-Smith-Sessions"]).join(",")]) {
+      assert.equal((await request("incidents", { ...archive, "X-Smith-Sessions": key })).status, 404);
+    }
+    const historicalResponse = await request("incidents", archive);
+    const tag = historicalResponse.headers.get("ETag");
+    assert(tag);
+    const beforeHistory = await historicalResponse.text();
+    assert.equal((await request("incidents", { ...archive, "If-None-Match": tag })).status, 304);
+    assert(!beforeHistory.includes("private"));
+    assert.deepEqual(
+      JSON.parse(beforeHistory)[0].map((event: { seq: number; kind: string }) => [event.seq, event.kind]),
+      [
+        [1, "session_start"],
+        [2, "tool_attempt"],
+        [3, "session_stop"],
+      ],
+    );
     const tape = await (await request("replay", headers)).text();
     assert(!tape.includes("private") && !tape.includes("2020-01"));
     const steps = JSON.parse(tape);
@@ -277,6 +299,7 @@ async function checkLive(program: Program) {
     }
     assert.deepEqual(await (await request("replay", headers)).json(), steps);
     assert.deepEqual(await (await request("replay", channel)).json(), steps);
+    assert.equal(await (await request("incidents", archive)).text(), beforeHistory);
     const signal = (kind: string, fields: Record<string, string | number>) => {
       const hit = JSON.parse(event(kind));
       return JSON.stringify({ ...hit, metadata: { ...hit.metadata, ...fields } });
@@ -313,6 +336,23 @@ async function checkLive(program: Program) {
         [9, 9, 9],
       ],
     );
+    for (let i = 0; i < 70; i++) {
+      if ((await request("signals")).headers.get("X-Smith-Revision") === "9") break;
+      await Bun.sleep(100);
+    }
+    const updated = await (await request("snapshot")).json();
+    const historical = await (
+      await request("incidents", {
+        "X-Smith-Snapshot": updated.generatedAt,
+        "X-Smith-Sessions": String(updated.activity[0].id),
+      })
+    ).text();
+    assert(!historical.includes("private"));
+    const outcomes = createHistory(analyzeIncidents).collect(JSON.parse(historical)[0], "", "site");
+    assert.equal(outcomes.length, 1);
+    assert.equal(outcomes[0].reason, "2 identical Edit failures");
+    assert.equal(outcomes[0].retries, 1);
+    assert(outcomes[0].resolvedAt);
   } finally {
     child.kill("SIGTERM");
     await child.exited;
@@ -337,6 +377,55 @@ async function checkService() {
     const child = Bun.spawnSync([...programs.blood, "down", ...args], { cwd: root, env });
     assert.equal(child.exitCode, 0, child.stderr.toString());
   };
+  const event = (
+    seconds: number,
+    event_type: string,
+    metadata: Record<string, string> = {},
+    session_id = "private-run",
+  ) =>
+    JSON.stringify({
+      ts: new Date(Date.now() - 86400000 + seconds * 1000).toISOString(),
+      tool: "opencode",
+      session_id,
+      event_type,
+      metadata,
+    });
+  const fail = (id: string) => ({
+    command: "private command",
+    tool_name: "bash",
+    error: "private error",
+    tool_use_id: id,
+  });
+  const archived = [
+    event(0, "session_start"),
+    event(1, "tool_failure", fail("private-first")),
+    event(1, "command_failure", fail("private-first")),
+    event(2, "file_edited"),
+    event(3, "tool_failure", fail("private-second")),
+    event(4, "tool_attempt", { tool_name: "bash", retry_of: "private-second" }),
+    event(10, "tool_success", { tool_name: "bash", retry_of: "private-second" }),
+    event(12, "session_stop"),
+    ...Array(2050).fill(event(300, "file_edited", {}, "private-noise")),
+  ];
+  writeFileSync(join(folder, "events.jsonl"), `${archived.join("\n")}\n`);
+  async function checkArchive(url: string) {
+    const live = await (await fetch(`${url}signals`)).json();
+    assert(!live.some((e: { kind: string }) => e.kind === "tool_failure"));
+    const report = await (await fetch(`${url}snapshot`)).json();
+    const id = report.issues[0].id;
+    const headers = { "X-Smith-Snapshot": report.generatedAt, "X-Smith-Sessions": String(id) };
+    const evidence = await (await fetch(`${url}incidents`, { headers })).text();
+    assert(!evidence.includes("private"));
+    const outcomes = createHistory(analyzeIncidents).collect(JSON.parse(evidence)[0], "", "");
+    assert.equal(outcomes.length, 1);
+    assert.equal(outcomes[0].reason, "2 identical bash failures");
+    assert.equal(outcomes[0].retries, 1);
+    assert(outcomes[0].resolvedAt);
+    const tape = await (await fetch(`${url}replay`, { headers: { ...headers, "X-Smith-Session": String(id) } })).json();
+    assert.equal(outcomes[0].trigger.seq, 4);
+    assert.equal(Date.parse(tape[outcomes[0].trigger.seq - 1][0]), outcomes[0].trigger.at);
+    return outcomes;
+  }
   const launch = join(folder, process.platform === "darwin" ? "open" : "xdg-open");
   const opened = join(folder, "opened");
   writeFileSync(launch, '#!/bin/sh\nprintf "%s" "$1" > "$METRICS_DIR/opened"\n', { mode: 0o700 });
@@ -351,6 +440,7 @@ async function checkService() {
     assert.equal(await start(), url);
     assert.equal(readFileSync(opened, "utf8"), url);
     assert.equal(await instance(), first);
+    const original = await checkArchive(url);
     assert.equal((await fetch(`${url}down`, { method: "POST" })).status, 403);
     stop();
     await assert.rejects(fetch(url, { signal: AbortSignal.timeout(1500) }));
@@ -359,6 +449,7 @@ async function checkService() {
     writeFileSync(join(folder, ".dashboard-ready"), "");
     assert.equal(await start("--no-open"), url);
     assert.notEqual(await instance(), first);
+    assert.deepEqual(await checkArchive(url), original);
     if (process.platform === "darwin") {
       const plist = join(root, "Library/LaunchAgents/com.chetmancini.agent-smith.dashboard.plist");
       for (let i = 0; i < 2; i++) assert.equal(await start("--login", "--no-open"), url);

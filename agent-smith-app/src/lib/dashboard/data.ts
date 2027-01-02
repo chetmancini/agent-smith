@@ -23,6 +23,7 @@ export function safeLabel(value: unknown) {
 }
 
 interface EventRow extends Entry {
+  eid: number;
   session_id: string;
   id: number;
   kind: string;
@@ -55,7 +56,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
   const { where, params } = buildWhere(scope, "e.");
   const rows = db
     .query(`
-    SELECT s.id, ${projection.format === "live" ? "s.session_id" : "''"} AS session_id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
+    SELECT e.id AS eid, s.id, ${projection.format === "live" ? "s.session_id" : "''"} AS session_id, e.tool, e.project, e.ts AS at, e.event_type AS kind,
       e.operation, e.call_id AS invocation,
       CASE WHEN ? THEN (SELECT COALESCE(json_extract(metadata,'$.error'),
         json_extract(metadata,'$.stderr_snippet'),snippet) FROM events WHERE id=e.id AND json_valid(metadata)) END AS detail
@@ -70,6 +71,7 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
   const sessions = new Map<number, number>();
   const lastCalls = new Map<string, string>();
   const replay: NonNullable<Snapshot["replay"]> = {};
+  const eventIds = new Map<number, number[]>();
   const record = projection.format === "html" || projection.format === "live";
   for (const row of rows) {
     const { tool, project, at, kind } = row;
@@ -129,6 +131,10 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
       failures.add(failure);
     }
     if (record) {
+      if (projection.format === "live") {
+        if (!eventIds.has(id)) eventIds.set(id, []);
+        eventIds.get(id)?.push(row.eid);
+      }
       replay[id] ??= [];
       replay[id].push([at, project, safeLabel(kind) || "event", safeLabel(operation)]);
     }
@@ -177,10 +183,12 @@ function readSnapshot(db: Database, scope: Scope, details: boolean, projection: 
     for (const [tool, at] of lastCalls) if (at < window.from) lastCalls.delete(tool);
     for (const id of Object.keys(replay).map(Number)) {
       replay[id] = replay[id].filter(([at]) => at >= window.from);
+      const keys = eventIds.get(id);
+      if (keys) keys.splice(0, keys.length - replay[id].length);
       if (!replay[id].length) delete replay[id];
     }
   }
-  return { snapshot, replay, sessions, lastCalls };
+  return { snapshot, replay, sessions, lastCalls, eventIds };
 }
 
 function collectReport(paths: AgentSmithPaths, scope: Scope, details: boolean, projection: Projection) {

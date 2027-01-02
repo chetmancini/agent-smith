@@ -9,6 +9,7 @@ import mono from "./fonts/ibm-plex-mono-latin-500-normal.woff2.base64" with { ty
 import monoLicense from "./fonts/ibm-plex-mono-OFL.txt" with { type: "text" };
 import portrait from "./intercept.jpg.base64" with { type: "text" };
 import { type Snapshot, selectWindow, summarizeWindow } from "./model";
+import { createHistory } from "./history";
 import { analyzeIncidents } from "./incidents";
 import { createChannels, createFeed, monitorCapacity } from "./feed";
 import { mountHealth } from "./health";
@@ -31,7 +32,9 @@ export function renderHtml(source: Snapshot, live = false): string {
 export function dashboardDocument(serializedSnapshot: string, live = false): string {
   const setup = live
     ? `
-    const feed = (${createFeed.toString()})((${createChannels.toString()})(${analyzeIncidents.toString()}), ${monitorCapacity});
+    const analyze = ${analyzeIncidents.toString()};
+    const historyReader = (${createHistory.toString()})(analyze);
+    const feed = (${createFeed.toString()})((${createChannels.toString()})(analyze), ${monitorCapacity});
     const panel = (${monitor.toString()})(feed, replay);
     (${mountHealth.toString()})(panel);`
     : "";
@@ -63,6 +66,6 @@ const selectWindow = ${selectWindow.toString()};
 const summarizeWindow = ${summarizeWindow.toString()};
 const replay = (${createReplay.toString()})(${replayFrames.toString()}, new Set(${JSON.stringify([...issueCategories.keys()])})${live ? `, ${loadReplay.toString()}` : ""});
 ${setup}
-(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), (source, scope) => summarizeWindow(selectWindow(source, scope), source.capabilities), replay${live ? ", panel" : ""});</script>
+(${mountDashboard.toString()})(JSON.parse(document.getElementById('snapshot').textContent), (source, scope) => summarizeWindow(selectWindow(source, scope), source.capabilities), replay${live ? ", panel, historyReader" : ""});</script>
 </body></html>\n`;
 }

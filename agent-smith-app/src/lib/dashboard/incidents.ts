@@ -1,11 +1,12 @@
 import type { MonitorEvent } from "./feed";
 
-interface Outcome {
+export interface Outcome {
   trigger: MonitorEvent;
   reason: string;
   startedAt: number;
   resolvedAt?: number;
   retries: number;
+  advisory?: boolean;
 }
 
 interface Incident {
@@ -16,16 +17,16 @@ interface Incident {
 
 // Embedded in the page. Rebuild from the bounded channel in event order so
 // late arrivals, buffer gaps and restart boundaries cannot leave stale state.
-export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: number) {
+export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: number, historical = false) {
   const horizon = 900_000;
   const last = events[0];
   const outcomes: Outcome[] = [];
   const warnings: Incident[] = [];
-  if (last.at > now || now - last.at >= horizon) return { outcomes, incident: undefined };
+  if (!last || (!historical && (last.at > now || now - last.at >= horizon))) return { outcomes, incident: undefined };
   const ended = last.kind === "session_stop" || last.kind === "session_end";
   const run: MonitorEvent[] = [];
   for (const e of events) {
-    if (e.kind === "session_start" || now - e.at >= horizon + windowMs) break;
+    if (e.kind === "session_start" || (!historical && now - e.at >= horizon + windowMs)) break;
     if (e.kind === "session_stop" || e.kind === "session_end") {
       if (ended && !run.length) continue;
       break;
@@ -40,7 +41,7 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
   }
 
   function flag({ trigger, reason }: Pick<Outcome, "trigger" | "reason">, canStall = false, terminalError = false) {
-    if (ended && !terminalError) return;
+    if (historical || (ended && !terminalError)) return;
     const stalled = now - last.at >= windowMs;
     if (stalled && !canStall) return;
     if (!canStall && now - trigger.at >= windowMs) return;
@@ -60,6 +61,7 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
     const denials = new Map<string, { first: MonitorEvent; last: MonitorEvent; count: number; outcome?: Outcome }>();
     let compaction: MonitorEvent | undefined;
     let compactCount = 0;
+    let advisory: Outcome | undefined;
     let previous: MonitorEvent | undefined;
     let terminal = last;
 
@@ -208,6 +210,14 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
         case "context_compression":
           if (e.compactionStart) break;
           compactCount = compaction && e.at - compaction.at <= windowMs ? compactCount + 1 : 1;
+          if (historical && compaction && compactCount >= 2) {
+            if (compactCount === 2) advisory = record(compaction, e, "");
+            if (advisory) {
+              advisory.advisory = true;
+              advisory.trigger = e;
+              advisory.reason = `${compactCount} context compactions`;
+            }
+          }
           compaction = e;
           break;
         case "session_error":
@@ -228,5 +238,8 @@ export function analyzeIncidents(events: MonitorEvent[], now: number, windowMs: 
     if (compaction && compactCount >= 2) flag({ trigger: compaction, reason: `${compactCount} context compactions` });
   }
   const incident = warnings.sort((a, b) => b.trigger.at - a.trigger.at || b.trigger.seq - a.trigger.seq)[0];
-  return { incident, outcomes: outcomes.filter((item) => now - (item.resolvedAt ?? item.trigger.at) < horizon) };
+  return {
+    incident,
+    outcomes: historical ? outcomes : outcomes.filter((item) => now - (item.resolvedAt ?? item.trigger.at) < horizon),
+  };
 }
