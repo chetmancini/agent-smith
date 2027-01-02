@@ -172,13 +172,14 @@ priv fn install_toml(original: str, root: str) -> str fails { Error } {
     }
 }
 
-// Publish a complete file in one rename. For an existing file, the exchange
-// retains its original inode next to the destination until the whole install
-// succeeds. Rollback never needs to allocate another copy on a full disk.
+// Keep the original inode next to the destination until the whole install succeeds.
 priv struct InstallEdit {
     path: str,
     changed: bool,
     backup: str = "",
+    identity: Option<std.sys.FileId> = .None,
+    size: u64 = 0,
+    digest: str = "",
 }
 
 priv fn install_publish(path: str, original: str, next: str) -> InstallEdit
@@ -194,22 +195,76 @@ priv fn install_publish(path: str, original: str, next: str) -> InstallEdit
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, next)?
         std.sys.Fs.sync(fd, .Ordered)?
+        edit.identity = std.sys.Fs.stat_fd(fd)?.file_id()
+        edit.size = next.len()
+        edit.digest = std.enc.hex_32(std.crypto.sha256(next))
     }
     if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.lstat(path)?.kind != .File { fail std.sys.io_of(std.os.EINVAL, path) }
         std.sys.Fs.exchange(stage, path)?
         edit.backup = move stage
     } else { std.sys.Fs.rename(stage, path)? }
     edit
 }
 
+priv fn install_owned(edit: InstallEdit, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || edit.identity.is_none() || info.file_id() != edit.identity || info.len != edit.size {
+        return false
+    }
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(fd, 0, edit.size + 1, mut bytes)?
+    count == edit.size && std.enc.hex_32(std.crypto.sha256(bytes.view_of())) == edit.digest
+}
+
+// A writer can replace the file between the ownership check and the rename.
+// Check the displaced inode again before deleting it, even for a new install.
+priv fn install_revert_owned(edit: InstallEdit) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !edit.backup.is_empty() {
+        if std.sys.Fs.lstat(edit.backup)?.kind != .File { fail std.sys.io_of(std.os.EINVAL, edit.backup) }
+        std.sys.Fs.exchange(edit.backup, edit.path)?
+        if !(install_owned(edit, edit.backup) ?? false) {
+            if (try std.sys.Fs.exchange(edit.backup, edit.path)).is_err() {
+                std.sys.Stdio.eprintln("Check ${edit.path}. Displaced settings retained at ${edit.backup}")
+            } else {
+                std.sys.Stdio.eprintln("Check ${edit.path}. Original retained at ${edit.backup}")
+            }
+            return
+        }
+        if (try std.sys.Fs.remove(edit.backup)).is_err() {
+            std.sys.Stdio.eprintln("Restored ${edit.path}. Remove temporary file ${edit.backup}")
+        }
+        return
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(edit.path)
+    let dir = "${edit.path}.rollback-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    defer { let _ = try std.sys.Fs.remove(dir) }
+    let displaced = "$dir/settings"
+    std.sys.Fs.rename(edit.path, displaced)?
+    if !(install_owned(edit, displaced) ?? false) {
+        // Never overwrite a file that appeared while the name was vacant.
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(displaced), std.path.OsPath.from_str(edit.path))).is_err() {
+            std.sys.Stdio.eprintln("Check ${edit.path}. Displaced settings retained at $displaced")
+            return
+        }
+        std.sys.Stdio.eprintln("Settings changed during rollback. Check ${edit.path}")
+    }
+    if (try std.sys.Fs.remove(displaced)).is_err() {
+        std.sys.Stdio.eprintln("Check ${edit.path}. Temporary file retained at $displaced")
+    }
+}
+
 priv fn install_revert(edit: InstallEdit) needs { std.sys.Fs, std.sys.Stdio } {
     if !edit.changed { return }
-    if edit.backup.is_empty() {
-        if (try std.sys.Fs.remove(edit.path)).is_err() {
-            std.sys.Stdio.eprintln("Could not remove new file ${edit.path} during rollback")
+    if !(install_owned(edit, edit.path) ?? false) || (try install_revert_owned(edit)).is_err() {
+        if edit.backup.is_empty() {
+            std.sys.Stdio.eprintln("Could not roll back new settings. Check ${edit.path}")
+        } else {
+            std.sys.Stdio.eprintln("Could not restore ${edit.path}. Check original at ${edit.backup}")
         }
-    } else if (try std.sys.Fs.rename(edit.backup, edit.path)).is_err() {
-        std.sys.Stdio.eprintln("Could not restore ${edit.path}. Original retained at ${edit.backup}")
     }
 }
 
@@ -394,4 +449,77 @@ test "Codex edits preserve comments and unrelated tables" {
     assert text.contains("[other]\nx = true")
     assert text.contains("[projects.\"/tmp/root\"]")
     assert text == install_toml(text, "/tmp/root")?
+}
+
+test "rollback restores original bytes and removes unmodified new files without leftovers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let original = "# old\r\n"
+        std.sys.Fs.make_dir_all("test")?
+        std.sys.write_text("test/config", original)?
+        let previous = install_publish("test/config", original, "published")?
+        let added = install_publish("test/added", "", "published")?
+        install_revert(previous)
+        install_revert(added)
+        assert std.sys.Fs.read_text(previous.path)? == original
+        assert !std.sys.Fs.exists(added.path)?
+        assert std.sys.Fs.list("test")?.len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "rollback preserves in-place edits to existing and new settings and reports recovery paths only" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("config", "private original")?
+        for path in ["config", "added"] {
+            let edit = install_publish(path, if path == "config" { "private original" } else { "" }, "published")?
+            let writer = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move writer)
+            std.sys.Fs.write_all(writer, "user edit")?
+            install_revert(edit)
+            assert std.sys.Fs.read_text(path)? == "user edit"
+            let report = std.sys.Stdio.Capture.stderr_text()?
+            assert report.contains(path)
+            assert !report.contains("private original") && !report.contains("user edit")
+            if path == "config" {
+                assert std.sys.Fs.read_text(edit.backup)? == "private original"
+                assert report.contains(edit.backup)
+            }
+        }
+    }
+}
+
+test "rollback respects deletion, symlink replacement and byte-identical replacement" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        for path in ["deleted", "linked", "replaced"] {
+            std.sys.write_text(path, "original")?
+            let edit = install_publish(path, "original", "published")?
+            std.sys.Fs.remove(path)?
+            if path == "linked" {
+                std.sys.write_text("target", "published")?
+                std.sys.Fs.symlink("target", path)?
+            }
+            if path == "replaced" { std.sys.write_text(path, "published")? }
+            install_revert(edit)
+            if path == "deleted" { assert !std.sys.Fs.exists(path)? }
+            if path == "linked" { assert std.sys.Fs.read_link(path)? == "target" }
+            if path == "replaced" { assert std.sys.Fs.read_text(path)? == "published" }
+            assert std.sys.Fs.read_text(edit.backup)? == "original"
+        }
+    }
+}
+
+test "rollback recovers replacements that arrive after the ownership check" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("test")?
+        std.sys.write_text("test/config", "old")?
+        for path in ["test/config", "test/added"] {
+            let edit = install_publish(path, if path == "test/config" { "old" } else { "" }, "published")?
+            assert install_owned(edit, path)?
+            std.sys.write_text(path, "racing edit")?
+            install_revert_owned(edit)?
+            assert std.sys.Fs.read_text(path)? == "racing edit"
+            if path == "test/config" { assert std.sys.Fs.read_text(edit.backup)? == "old" }
+        }
+        assert std.sys.Fs.list("test")?.len() == 3
+    }
 }

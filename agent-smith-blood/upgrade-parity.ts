@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -234,8 +235,10 @@ export default {
   // A separate host can update this file between discovery and publication.
   write(adapter, source(old));
   write(config, JSON.stringify({ plugin: [join(old, "opencode-plugin")] }));
+  const previousFiles = readdirSync(dirname(adapter)).sort();
   assert.match(run(["upgrade", "--repair"], false, { EDIT_CONFIG: "1" }), /OpenCode could not reconnect/);
   assert.equal(text(adapter), source(old), "failed second edit must restore the first");
+  assert.deepEqual(readdirSync(dirname(adapter)).sort(), previousFiles, "rollback must clean up staging and backups");
   assert.deepEqual(JSON.parse(text(config)), { changed: true });
   // The path also occurs outside the plugin array with different JSON escaping.
   const entry = join(old, "opencode-plugin");
